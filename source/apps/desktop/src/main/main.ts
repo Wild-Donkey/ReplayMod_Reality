@@ -603,8 +603,6 @@ const writeConfirmedFlights = (document: ConfirmedFlightsFile): string => {
 };
 
 ipcMain.handle("flights:confirmed-list", async () => (await readConfirmedFlights()).flights);
-// 旧版渲染进程仍可能只认 confirmed-ids；两个 handler 同源并存，热更新期间不出现空窗。
-ipcMain.handle("flights:confirmed-ids", async () => (await readConfirmedFlights()).flights.map(flight => flight.id));
 let confirmedFlightSaveQueue: Promise<string> = Promise.resolve("");
 ipcMain.handle("flights:confirm", async (_event, value: ConfirmedFlightRecord): Promise<string> => {
   if (!value || typeof value !== "object" || typeof value.id !== "string" || value.id.length > 200

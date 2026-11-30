@@ -1,7 +1,7 @@
 import {LocalSpeechModels} from "./LocalSpeechModels";
 import {useAudioRecording} from "./useAudioRecording";
 import {useEffect, useMemo, useRef, useState} from "react";
-import {audioBlockDuration, audioSequenceDuration, silenceBlock, audioControlBlock, audioControlLabel, resolveAudioBlocks, validateAudioBlocks, type AudioDocument, type AudioBlock} from "../../../../../../packages/media/src/audio-document";
+import {audioBlockDuration, audioSequenceDuration, silenceBlock, audioControlBlock, audioControlLabel, decodeAudioTokens, resolveAudioBlocks, validateAudioBlocks, type AudioDocument, type AudioBlock} from "../../../../../../packages/media/src/audio-document";
 import {AudioTokenCanvas, type AudioTokenCanvasHandle} from "./AudioTokenCanvas";
 
 function TokenInspector({block, disabled, onApply, onSplit, onManualSplit, onPlay}: {block: AudioBlock; disabled: boolean; onApply(block: AudioBlock): void; onSplit(): void; onManualSplit(offset: number, left: string, right: string): void; onPlay(): void}) {
@@ -168,7 +168,6 @@ export function AudioTextEditor({open, onClose}: {open: boolean; onClose: () => 
       <input ref={projectInput} type="file" accept=".json" hidden onChange={e => {
         const file = e.target.files?.[0]; e.target.value = ""; if(!file || !doc) return;
         void task(async () => {
-          const {decodeAudioTokens} = await import("../../../../../../packages/media/src/audio-document");
           const next = decodeAudioTokens(await file.text(), doc.sourcePath, doc.duration, () => crypto.randomUUID()); await window.replaymod!.prepareAudioEdit(doc.sourcePath,next); change(next); setStatus("已恢复声音 token 序列。");
         });
       }}/>

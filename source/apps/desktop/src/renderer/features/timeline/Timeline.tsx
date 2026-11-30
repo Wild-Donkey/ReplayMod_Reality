@@ -1,3 +1,4 @@
+import { isEditableTarget } from "../../shared/keyboard";
 import type { ReplayScene } from "../../render-engine/ReplayScene";
 import { useReplayVisual } from "../../render-engine/useReplayVisual";
 import { densityBinColor, type DensityBins, type TimelineDensity } from "../../render-engine/TimelineDensity";
@@ -64,12 +65,6 @@ const TICK_SCALES: readonly TickScale[] = [
   { unit: "year", step: 2, approximateMilliseconds: 63_113_904_000 },
   { unit: "year", step: 5, approximateMilliseconds: 157_784_760_000 },
 ];
-
-const isEditableTarget = (target: EventTarget | null) =>
-  target instanceof HTMLInputElement ||
-  target instanceof HTMLTextAreaElement ||
-  target instanceof HTMLSelectElement ||
-  (target instanceof HTMLElement && target.isContentEditable);
 
 const clampRange = (
   start: number,

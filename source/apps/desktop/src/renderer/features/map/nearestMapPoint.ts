@@ -1,10 +1,8 @@
+import { normalizeLongitudeDelta } from "../../shared/geography";
 import type {Map as GLMap} from "maplibre-gl";
 import type {PointDataset} from "../../../../../../packages/data/src";
 
 export const POINT_HIT_RADIUS = 12;
-
-const normalizeLongitudeDelta = (longitude: number, reference: number) =>
-  longitude - reference - 360 * Math.floor((longitude - reference + 180) / 360);
 
 type NearestMapPoint = {timestamp: number; coordinate: [number, number]};
 
@@ -38,18 +36,18 @@ export const findNearestMapPoint = (
       const coordinateIndex = index * 2;
       const longitude = coordinates[coordinateIndex];
       const latitude = coordinates[coordinateIndex + 1];
+      const longitudeDelta = normalizeLongitudeDelta(longitude, clickLocation.lng);
 
       if (
         latitude < minimumLatitude ||
         latitude > maximumLatitude ||
-        Math.abs(normalizeLongitudeDelta(longitude, clickLocation.lng)) >
-          maximumLongitudeDelta
+        Math.abs(longitudeDelta) > maximumLongitudeDelta
       ) {
         continue;
       }
 
       // Project the same repeated world that is under the pointer.
-      const projectedPoint = map.project([clickLocation.lng + normalizeLongitudeDelta(longitude, clickLocation.lng), latitude]);
+      const projectedPoint = map.project([clickLocation.lng + longitudeDelta, latitude]);
       const horizontalDistance = projectedPoint.x - point.x;
       const verticalDistance = projectedPoint.y - point.y;
       const distanceSquared =

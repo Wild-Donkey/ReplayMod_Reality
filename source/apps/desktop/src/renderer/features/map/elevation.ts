@@ -4,7 +4,7 @@ import maplibregl from "maplibre-gl";
 import type { ExpressionSpecification } from "maplibre-gl";
 import { updateWaterFallback } from "./water";
 import { maskTerrainWater } from "./terrainWaterMask";
-import { compressedRatio, DEFAULT_OCEAN_DEPTH, type ElevationRange } from "./elevationRange";
+import { compressedRatio, DEFAULT_OCEAN_DEPTH } from "./elevationRange";
 import type { MapCoordinate } from "../../../../../../packages/data/src";
 import { loadMapBytes } from "../../shared/mapResource";
 
@@ -151,7 +151,7 @@ export async function sampleTerrainProfile(coordinates: readonly MapCoordinate[]
   return indexes.map((index,sampleIndex)=>[coordinates[index][0],coordinates[index][1],elevations[sampleIndex]]);
 }
 
-export function elevationRamp(range: ElevationRange, ocean = false): ExpressionSpecification {
+export function elevationRamp(ocean = false): ExpressionSpecification {
   const stops: (number | string)[] = [];
   const extent = ocean ? DEFAULT_OCEAN_DEPTH : 9000;
   // Sample the mild normalized gamma curve into MapLibre color-ramp stops.
@@ -169,13 +169,12 @@ export async function addElevationGlass(map: maplibregl.Map, apiKey: string, sig
   const id = String(++sequence);
   const session: Session = {map,signal};
   sessions.set(id, session);
-  const domain = {minimum:-DEFAULT_OCEAN_DEPTH, maximum:9000};
   let rawFailed = false;
   const restoreLegacy = () => {
     rawFailed = true;
     const raw = session.raw; session.raw = undefined;
     if (raw) queueMicrotask(() => raw.dispose());
-    updateWaterFallback(map,domain,false);
+    updateWaterFallback(map, false);
     for (const ocean of [false,true]) {
       const source = ocean ? "ocean-elevation-glass" : "elevation-glass";
       if (map.getLayer(source)) map.setPaintProperty(source,"color-relief-opacity",1);
@@ -210,7 +209,7 @@ export async function addElevationGlass(map: maplibregl.Map, apiKey: string, sig
     });
     const before = (map.getStyle().layers ?? []).find(layer => layer.id !== "elevation-glass")?.id;
     map.addLayer({id: source, type: "color-relief", source, paint: {
-      "color-relief-color": elevationRamp(domain, dataset === "ocean-rgb"),
+      "color-relief-color": elevationRamp(dataset === "ocean-rgb"),
       "color-relief-opacity": session.raw ? 0 : 1,
     }}, before);
   };
@@ -218,5 +217,5 @@ export async function addElevationGlass(map: maplibregl.Map, apiKey: string, sig
   await addSource("ocean-rgb").catch(error => {
     if (!signal.aborted) map.fire("error", {error, sourceId: "ocean-elevation-glass"});
   });
-  if (!signal.aborted) updateWaterFallback(map, domain);
+  if (!signal.aborted) updateWaterFallback(map);
 }

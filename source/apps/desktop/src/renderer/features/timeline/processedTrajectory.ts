@@ -1,20 +1,11 @@
+import { sortedBound } from "../../shared/sortedBounds";
 import type {PointDataset} from "../../../../../../packages/data/src";
 import type {MotionGpsResult} from "../../../../../../packages/media/src/gps-motion";
-
-function timeBound(times: ArrayLike<number>, time: number, inclusive = false) {
- let low = 0, high = times.length;
- while (low < high) {
-  const middle = (low + high) >>> 1;
-  if (times[middle] < time || (inclusive && times[middle] === time)) low = middle + 1;
-  else high = middle;
- }
- return low;
-}
 
 export function motionInputPoints(dataset: PointDataset, start: number, duration: number) {
  const times = dataset.footprintTimestamps;
  const startMs = Math.round(start * 1000), endMs = startMs + duration * 1000;
- let before = timeBound(times,startMs), after = timeBound(times,endMs,true);
+ let before = sortedBound(times,startMs), after = sortedBound(times,endMs,true);
  // Count distinct fixes so duplicate timestamps cannot consume the context quota.
  for (let count = 0; before > 0 && count < 8; count++) {
   const time = times[--before];
@@ -24,8 +15,8 @@ export function motionInputPoints(dataset: PointDataset, start: number, duration
   const time = times[after++];
   while (after < times.length && times[after] === time) after++;
  }
- const first = Math.min(before, timeBound(times,startMs - 25_000));
- const last = Math.max(after, timeBound(times,endMs + 25_000));
+ const first = Math.min(before, sortedBound(times,startMs - 25_000));
+ const last = Math.max(after, sortedBound(times,endMs + 25_000));
  return Array.from({length:last-first}, (_, index) => ({
   timeSeconds: times[first+index] / 1000,
   longitude: dataset.footprintCoordinates[(first + index) * 2],
@@ -38,7 +29,7 @@ export function withProcessedTrajectory(raw:PointDataset,result:MotionGpsResult)
  if(result.points.length<2)return raw;
  const start=result.points[0].timeSeconds*1000,end=result.points.at(-1)!.timeSeconds*1000;
  const times = raw.timelineTimestamps;
- const first = timeBound(times,start), last = timeBound(times,end,true);
+ const first = sortedBound(times,start), last = sortedBound(times,end,true);
  const length = first + result.points.length + times.length - last;
  const coordinates = new Float64Array(length * 2), timestamps = new Float64Array(length), altitudes = new Float64Array(length);
  let cursor = Math.max(0,first-1), output = 0;

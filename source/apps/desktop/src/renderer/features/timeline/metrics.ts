@@ -1,3 +1,5 @@
+import { sortedBound } from "../../shared/sortedBounds";
+
 interface MetricPositionSamples {
   readonly footprintTimestamps: ArrayLike<number>;
   readonly footprintCoordinates: ArrayLike<number>;
@@ -22,15 +24,8 @@ export const defaultTimelineMetrics: TimelineMetricsSettings = {
  */
 export function continuousDensity(timestamps: ArrayLike<number>, time: number, bandwidth: number): number {
   if (!Number.isFinite(bandwidth) || bandwidth <= 0) return 0;
-  let low = 0;
-  let high = timestamps.length;
-  while (low < high) {
-    const middle = (low + high) >>> 1;
-    if (timestamps[middle] < time - bandwidth) low = middle + 1;
-    else high = middle;
-  }
   let density = 0;
-  for (let i = low; i < timestamps.length && timestamps[i] < time + bandwidth; i++) {
+  for (let i = sortedBound(timestamps, time - bandwidth); i < timestamps.length && timestamps[i] < time + bandwidth; i++) {
     const u = (time - timestamps[i]) / bandwidth;
     density += 15 / 16 * (1 - u * u) ** 2;
   }
@@ -59,15 +54,9 @@ function position(dataset: MetricPositionSamples, index: number): Vector {
 function segmentIndex(times: ArrayLike<number>, time: number, maxGapMs: number) {
   if (times.length < 2 || time < times[0] || time > times[times.length - 1]) return -1;
   // Upper bound selects the last fix when multiple fixes share a timestamp.
-  let low = 0;
-  let high = times.length;
-  while (low < high) {
-    const middle = (low + high) >>> 1;
-    if (times[middle] <= time) low = middle + 1;
-    else high = middle;
-  }
-  let index = low - 1;
-  if (low === times.length) {
+  const upper = sortedBound(times, time, true);
+  let index = upper - 1;
+  if (upper === times.length) {
     while (index > 0 && times[index - 1] === times[index]) index--;
     index--;
   }
@@ -185,16 +174,7 @@ export function speedStepCurve(dataset: MetricDataset, start: number, end: numbe
   const hit = cache.get(key);
   if (hit) return remember(cache, key, hit, 16);
   const times = dataset.footprintTimestamps;
-  const upper = (target: number) => {
-    let low = 0, high = times.length;
-    while (low < high) {
-      const middle = (low + high) >>> 1;
-      if (times[middle] <= target) low = middle + 1;
-      else high = middle;
-    }
-    return low;
-  };
-  const first = upper(start), last = upper(end);
+  const first = sortedBound(times, start, true), last = sortedBound(times, end, true);
   const data: [number, number | null][] = [];
   if (last - first <= count) {
     data.push([start, continuousSpeed(dataset, start)]);
@@ -225,20 +205,11 @@ export function pixelDensity(timestamps: ArrayLike<number>, start: number, end: 
   const key = `${start}:${end}:${width}`;
   const hit = cache.get(key);
   if (hit) return remember(cache, key, hit, 16);
-  const bound = (time: number, inclusive = false) => {
-    let low = 0, high = timestamps.length;
-    while (low < high) {
-      const middle = (low + high) >>> 1;
-      if (timestamps[middle] < time || (inclusive && timestamps[middle] === time)) low = middle + 1;
-      else high = middle;
-    }
-    return low;
-  };
   const counts = new Uint32Array(width);
-  let previous = bound(start);
+  let previous = sortedBound(timestamps, start);
   let peak = 0;
   for (let x = 0; x < width; x++) {
-    const next = bound(start + (x + 1) / width * (end - start), x === width - 1);
+    const next = sortedBound(timestamps, start + (x + 1) / width * (end - start), x === width - 1);
     counts[x] = next - previous;
     peak = Math.max(peak, counts[x]);
     previous = next;

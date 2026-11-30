@@ -69,30 +69,9 @@ export interface SubtitleTrack {
   readonly cues: readonly TimedTextCue[];
 }
 
-export interface SpeechTranscriptionOptions {
-  readonly granularity?: "word" | "phrase" | "token";
-  readonly startTimeSeconds?: number;
-  readonly endTimeSeconds?: number;
-  readonly whisperPath: string;
-  readonly modelPath: string;
-  readonly vadModelPath?: string;
-  readonly ffmpegPath?: string;
-  readonly language?: string;
-}
-
 export interface SavedSubtitleTrack {
   readonly jsonPath: string;
   readonly srtPath: string;
-}
-
-export interface ClockAnchor {
-  readonly sourceTimeSeconds: number;
-  readonly projectTimeSeconds: number;
-}
-
-export interface TimeAlignment {
-  readonly sourceId: string;
-  readonly anchors: readonly ClockAnchor[];
 }
 
 export interface TimedSample {

@@ -1,3 +1,4 @@
+import { sortedBound } from "../../shared/sortedBounds";
 import { useEffect, useMemo, useState } from "react";
 import type { TerrainProfilePoint } from "../map/elevation";
 
@@ -38,10 +39,10 @@ export function ElevationProfile({ scene, coordinates, routeName, onHover }: Pro
     const box = event.currentTarget.getBoundingClientRect();
     const viewX = (event.clientX - box.left) / box.width * width;
     const target = Math.max(0, Math.min(1, (viewX - left) / (width - left - right))) * totalMetres;
-    let low = 0, high = distances.length - 1;
-    while (low < high) { const middle = (low + high) >>> 1; if (distances[middle] < target) low = middle + 1; else high = middle; }
+    const rightIndex = Math.min(sortedBound(distances, target), distances.length - 1);
     const picked = scene.picking.pick({viewId: "elevation", target: "metric", x: event.clientX, y: event.clientY, radius: 5});
-    const nearest = low > 0 && Math.abs(distances[low - 1] - target) < Math.abs(distances[low] - target) ? low - 1 : low;
+    const nearest = rightIndex > 0 && Math.abs(distances[rightIndex - 1] - target) < Math.abs(distances[rightIndex] - target)
+      ? rightIndex - 1 : rightIndex;
     const index = picked?.sampleIndex ?? nearest;
     setHover({profile, index}); onHover(coordinates[index]);
   };

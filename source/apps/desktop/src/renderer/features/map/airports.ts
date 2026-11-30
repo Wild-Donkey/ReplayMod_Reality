@@ -1,3 +1,4 @@
+import { haversineKm } from "../../shared/geography";
 import type { MapCoordinate } from "../../../../../../packages/data/src";
 import bundledAirportsTsv from "./airports-international.tsv?raw";
 import { buildAirportNameZhQueryUrl, pickChineseNameFromCsv } from "../../../shared/airportNameZh";
@@ -49,17 +50,6 @@ export interface AirportDatabase {
   nearest(coordinate: MapCoordinate, maxKm: number): AirportMatch | null;
   /** 按 IATA/ICAO 代码精确取机场（大小写不敏感）。 */
   byCode(code: string): Airport | null;
-}
-
-const EARTH_RADIUS_KM = 6371;
-export function haversineKm(a: MapCoordinate, b: MapCoordinate): number {
-  const toRad = (value: number) => value * Math.PI / 180;
-  const dLat = toRad(b[1] - a[1]);
-  const dLon = toRad(b[0] - a[0]);
-  const lat1 = toRad(a[1]);
-  const lat2 = toRad(b[1]);
-  const h = Math.sin(dLat / 2) ** 2 + Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLon / 2) ** 2;
-  return 2 * EARTH_RADIUS_KM * Math.asin(Math.sqrt(h));
 }
 
 /** 最小 RFC4180 CSV 解析，支持引号、字段内逗号/换行/双引号。 */
@@ -234,12 +224,6 @@ export function loadLocalAirportLayers(): AirportLayer[] {
     });
   }
   return layers;
-}
-
-let localDatabase: AirportDatabase | null = null;
-export function loadLocalAirportDatabase(): AirportDatabase {
-  if (!localDatabase) localDatabase = createAirportDatabase(loadLocalAirportLayers());
-  return localDatabase;
 }
 
 /**

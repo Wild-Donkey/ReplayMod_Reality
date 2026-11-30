@@ -1,9 +1,8 @@
+import { haversineKm } from "../../shared/geography";
 import type { MapCoordinate } from "../../../../../../packages/data/src";
 import type { FlightDetectionResult, FlightTrip } from "./flightDetection";
 import type { MapLanguage } from "../../../shared/settings";
 import type { ConfirmedFlightEndpoint, ConfirmedFlightRecord } from "../../../shared/confirmedFlight";
-
-export const FLIGHT_ROUTE_STYLE_VERSION = 5;
 
 /**
  * 由飞行点区段推断起降机场并汇总航行列表（纯逻辑，不依赖 DOM/网络）。
@@ -63,16 +62,6 @@ export interface InferFlightsOptions {
 }
 
 export type AirportResolver = (coordinate: MapCoordinate) => FlightAirport | null;
-
-const EARTH_RADIUS_KM = 6371;
-export function haversineKm(a: MapCoordinate, b: MapCoordinate): number {
-  const toRad = (value: number) => value * Math.PI / 180;
-  const dLat = toRad(b[1] - a[1]);
-  const dLon = toRad(b[0] - a[0]);
-  const h = Math.sin(dLat / 2) ** 2
-    + Math.cos(toRad(a[1])) * Math.cos(toRad(b[1])) * Math.sin(dLon / 2) ** 2;
-  return 2 * EARTH_RADIUS_KM * Math.asin(Math.sqrt(h));
-}
 
 const DEFAULT_MAX_AIRPORT_KM = 40;
 const DEFAULT_HIGH_CONFIDENCE_KM = 8;

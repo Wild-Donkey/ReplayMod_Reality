@@ -2,15 +2,14 @@ const fs = require('node:fs');
 const assert = require('node:assert/strict');
 const ts = require('typescript');
 const vm = require('node:vm');
+const geography = require('../../apps/desktop/src/renderer/shared/geography.ts');
 
-// flights.ts 仅以 import type 引用 flightDetection，转译为 CJS 后类型导入被
-// 擦除；两个模块分别载入同一沙箱即可。
 function loadModule(relativePath, globalName) {
   const code = ts.transpileModule(fs.readFileSync(relativePath, 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   }).outputText;
   const sandbox = {};
-  vm.runInNewContext(`(function(exports){${code}})(globalThis.${globalName}={});`, { globalThis: sandbox });
+  vm.runInNewContext(`(function(exports){${code}})(globalThis.${globalName}={});`, { globalThis: sandbox, require: () => geography });
   return sandbox[globalName];
 }
 const FD = loadModule('apps/desktop/src/renderer/features/map/flightDetection.ts', 'FD');
@@ -77,7 +76,7 @@ assert.equal(flight.maxHeightAboveGround, 6000);
 assert.equal(flight.startTime, 120000);
 assert.equal(flight.endTime, 900000);
 assert.equal(flight.durationMs, 780000, '时长跨越被桥接的巡航中断');
-const expectedDistance = FL.haversineKm([0.01, 0.01], [0.50, 0.50]);
+const expectedDistance = geography.haversineKm([0.01, 0.01], [0.50, 0.50]);
 assert.ok(Math.abs(flight.legDistanceKm - expectedDistance) < 1e-9);
 
 // 巡航高度阈值可配：放到 0 时低空噪声簇也参与（仅用于验证过滤口径）。

@@ -15,6 +15,8 @@ const sources = Object.fromEntries(['BuildingHeightOverlay', 'basemapStyle', 'ne
   }).outputText,
 ]));
 
+sources['../../shared/geography'] = ts.transpileModule(fs.readFileSync(path.resolve(root, '../../shared/geography.ts'), 'utf8'), {compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022}}).outputText;
+
 sources['../../render-engine/MapFrameBarrier'] = ts.transpileModule(fs.readFileSync(path.resolve(root, '../../render-engine/MapFrameBarrier.ts'), 'utf8'), {compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022}}).outputText;
 
 app.whenReady().then(async () => {

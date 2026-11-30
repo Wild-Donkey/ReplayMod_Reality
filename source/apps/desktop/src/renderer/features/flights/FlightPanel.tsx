@@ -12,7 +12,6 @@ import {
 import {
   airportLabel,
   findConfirmedFlight,
-  FLIGHT_ROUTE_STYLE_VERSION,
   flightArcPaths,
   formatDuration,
   inferFlights,
@@ -162,7 +161,7 @@ export function FlightPanel({ dataset, apiKey, active, mapLanguage, systemLangua
       path: paths[index],
     })));
     onFlightAirportsChange?.([...airportPoints.values()]);
-  }, [confirmedRecords, database, onFlightRoutesChange, onFlightRouteSegmentsChange, onFlightAirportsChange, FLIGHT_ROUTE_STYLE_VERSION]);
+  }, [confirmedRecords, database, onFlightRoutesChange, onFlightRouteSegmentsChange, onFlightAirportsChange]);
 
   const runScreening = useCallback(async (db: AirportDatabase, full = false) => {
     if (!dataset || !apiKey) return;

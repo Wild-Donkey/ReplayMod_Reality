@@ -1,3 +1,5 @@
+import { normalizeLongitudeDelta } from "../../shared/geography";
+import { sortedBound } from "../../shared/sortedBounds";
 import {createPublicBasemap, publicBasemapStyle} from "../map/PublicBasemap";
 import {ROAD_OPACITY_SCALE} from "../map/basemapStyle";
 import {drawMinimapTrail, MINIMAP_TRAIL_MILLISECONDS, type TrailPoint} from "./MinimapTrail";
@@ -69,17 +71,6 @@ const crfPresets = [
 const crfForFormat = (preset: typeof crfPresets[number], format: NonNullable<ExportSettings["format"]>) =>
   format === "transparent" ? preset.value : preset[format];
 
-const lowerBound = (values: ArrayLike<number>, target: number) => {
-  let low = 0;
-  let high = values.length;
-  while (low < high) {
-    const middle = (low + high) >> 1;
-    if (values[middle] < target) low = middle + 1;
-    else high = middle;
-  }
-  return low;
-};
-
 const sample = (dataset: PointDataset, timestamp: number) => {
   const trajectory = exportTrajectory(dataset);
   const shared = trajectory.sample(timestamp);
@@ -94,7 +85,7 @@ const sample = (dataset: PointDataset, timestamp: number) => {
     };
   }
   const index = Math.min(
-    Math.max(lowerBound(dataset.timelineTimestamps, timestamp), 1),
+    Math.max(sortedBound(dataset.timelineTimestamps, timestamp), 1),
     dataset.timelineTimestamps.length - 1,
   );
   const before = index - 1;
@@ -106,7 +97,7 @@ const sample = (dataset: PointDataset, timestamp: number) => {
   const lon1 = dataset.timelineCoordinates[index * 2];
   const lat1 = dataset.timelineCoordinates[index * 2 + 1];
   const latitudeRadians = ((lat0 + lat1) / 2) * Math.PI / 180;
-  const dx = (((lon1 - lon0 + 540) % 360) - 180) * 111_320 * Math.cos(latitudeRadians);
+  const dx = normalizeLongitudeDelta(lon1, lon0) * 111_320 * Math.cos(latitudeRadians);
   const dy = (lat1 - lat0) * 110_540;
   const seconds = Math.max((t1 - t0) / 1000, 0.001);
   const altitude0 = dataset.timelineAltitudes[before];
@@ -145,11 +136,10 @@ const sample = (dataset: PointDataset, timestamp: number) => {
 const drawOverlay = (
   context: CanvasRenderingContext2D,
   dataset: PointDataset,
-  range: TimeBounds,
   timestamp: number,
   settings: ExportSettings,
   navigationCanvas: HTMLCanvasElement | null,
-  value = sample(dataset, timestamp),
+  value: ReturnType<typeof sample>,
   annotationCanvas: HTMLCanvasElement | null = null,
 ) => {
   context.setTransform(1, 0, 0, 1, 0, 0);
@@ -252,13 +242,13 @@ export function OverlayExport({ dataset, range, apiKey, scene, source = null, me
     const processed = dataset.processedMotion;
     if (processed && timestamp >= processed.timeBounds[0] && timestamp <= processed.timeBounds[1]) {
       const times = processed.footprintTimestamps;
-      let index = lowerBound(times, timestamp);
+      let index = sortedBound(times, timestamp);
       if (times[index] !== timestamp) index--;
       while (index > 0 && times[index] > trailStart && times[index] - times[index - 1] <= 10_000) index--;
       trailStart = Math.max(trailStart, processed.timeBounds[0], times[Math.max(0, index)]);
     }
-    const first = Math.max(0, lowerBound(dataset.timelineTimestamps, trailStart));
-    const last = Math.min(dataset.timelineTimestamps.length, lowerBound(dataset.timelineTimestamps, timestamp));
+    const first = Math.max(0, sortedBound(dataset.timelineTimestamps, trailStart));
+    const last = Math.min(dataset.timelineTimestamps.length, sortedBound(dataset.timelineTimestamps, timestamp));
     // Interpolate both ends so the tail advances continuously, including
     // between sparse GPS samples. Never include points ahead of the pointer.
     const start = sample(dataset, trailStart);
@@ -335,7 +325,7 @@ export function OverlayExport({ dataset, range, apiKey, scene, source = null, me
     const value = sample(frame.dataset, timestamp);
     const map = navigationMapRef.current;
     if (!frame.settings.showMap || !map || !publicMapRef.current || !hasProcessedCoverage(frame.dataset, timestamp)) {
-      drawOverlay(context, frame.dataset, frame.range, timestamp, frame.settings, null, value);
+      drawOverlay(context, frame.dataset, timestamp, frame.settings, null, value);
       return;
     }
     // Keep one camera pose in flight. During fast scrubbing the next iteration
@@ -350,11 +340,11 @@ export function OverlayExport({ dataset, range, apiKey, scene, source = null, me
       const latest = previewRef.current;
       if (!controller.signal.aborted && !startingExportRef.current && latest.active && latest.progress === null
         && latest.dataset === frame.dataset && latest.settings === frame.settings && canvasRef.current === canvas) {
-        drawOverlay(context, frame.dataset, frame.range, timestamp, frame.settings, navigationCanvas(scene.current.visibility.trajectory), value);
+        drawOverlay(context, frame.dataset, timestamp, frame.settings, navigationCanvas(scene.current.visibility.trajectory), value);
       }
     } catch {
       if (!controller.signal.aborted && !startingExportRef.current && previewRef.current === frame) {
-        drawOverlay(context, frame.dataset, frame.range, timestamp, frame.settings, null, value);
+        drawOverlay(context, frame.dataset, timestamp, frame.settings, null, value);
       }
     } finally {
       if (previewFrameRef.current === controller) previewFrameRef.current = null;
@@ -540,7 +530,7 @@ export function OverlayExport({ dataset, range, apiKey, scene, source = null, me
             if (annotationCapture && !annotations) throw new FrameRenderError("annotations", "标注 GPU 帧未完成，导出已停止。");
             navigation = navigationCanvas(exportScene.current.visibility.trajectory);
           }
-          drawOverlay(context, exportDataset, range, work.timestamp, settings, navigation, value, annotations);
+          drawOverlay(context, exportDataset, work.timestamp, settings, navigation, value, annotations);
           const readbackStarted = performance.now();
           renderMs += readbackStarted - started;
           const pixels = context.getImageData(0, overlayTop, settings.width, settings.height - overlayTop).data;

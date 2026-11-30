@@ -1,6 +1,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { formatAnnotationJson } = require("./format-annotation-json.cjs");
+const { distanceMeters } = require("./route-distance.cjs");
 
 const projectPath = path.resolve(__dirname, "../../../RawData/annotations/annotations.json");
 const project = JSON.parse(fs.readFileSync(projectPath, "utf8"));
@@ -20,24 +21,6 @@ while (expanded) {
   }
 }
 const duplicateImportCount = nodes.filter((node) => removedIds.has(node.id)).length;
-
-const distanceMeters = (a, b) => {
-  const radius = 6371000;
-  const radians = (value) => value * Math.PI / 180;
-  const dLat = radians(b[1] - a[1]);
-  const dLon = radians(b[0] - a[0]);
-  const value = Math.sin(dLat / 2) ** 2
-    + Math.cos(radians(a[1])) * Math.cos(radians(b[1])) * Math.sin(dLon / 2) ** 2;
-  return 2 * radius * Math.asin(Math.sqrt(value));
-};
-
-const routeLengthKm = (coordinates) => {
-  let meters = 0;
-  for (let index = 1; index < coordinates.length; index += 1) {
-    meters += distanceMeters(coordinates[index - 1], coordinates[index]);
-  }
-  return meters / 1000;
-};
 
 // Only bridge small endpoint discrepancies from imported road geometry.
 // Larger gaps remain separate, so no speculative straight road is created.

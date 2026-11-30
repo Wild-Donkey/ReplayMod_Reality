@@ -1,3 +1,4 @@
+import { haversineKm } from "../../shared/geography";
 import type { MapCoordinate, PointDataset } from "../../../../../../packages/data/src";
 
 /**
@@ -116,16 +117,6 @@ interface TripBuilder {
   indexes: number[];
 }
 
-const EARTH_RADIUS_KM = 6371;
-const distanceKm = (a: MapCoordinate, b: MapCoordinate): number => {
-  const rad = (value: number) => value * Math.PI / 180;
-  const dLat = rad(b[1] - a[1]);
-  const dLon = rad(b[0] - a[0]);
-  const value = Math.sin(dLat / 2) ** 2
-    + Math.cos(rad(a[1])) * Math.cos(rad(b[1])) * Math.sin(dLon / 2) ** 2;
-  return 2 * EARTH_RADIUS_KM * Math.asin(Math.sqrt(value));
-};
-
 const percentile = (values: readonly number[], ratio: number): number => {
   if (values.length === 0) return Number.NaN;
   const sorted = [...values].sort((a, b) => a - b);
@@ -149,7 +140,7 @@ export function clusterFlightTrips(
     if (current && bridgeGapMs === DEFAULT_TRIP_BRIDGE_GAP_MS
       && gapMs > bridgeGapMs && gapMs <= DEFAULT_CRUISE_BRIDGE_GAP_MS) {
       const previous = samples[current.endIndex];
-      const speedKmh = distanceKm(previous.coordinate, sample.coordinate) / (gapMs / 3_600_000);
+      const speedKmh = haversineKm(previous.coordinate, sample.coordinate) / (gapMs / 3_600_000);
       const groundBetween = samples.slice(current.endIndex + 1, index)
         .filter(candidate => candidate.resolvable && !candidate.flying);
       const sustainedGround = groundBetween.length >= 2
@@ -188,7 +179,7 @@ export function clusterFlightTrips(
       const elapsedSeconds = (next.timestamp - previous.timestamp) / 1000;
       if (!(elapsedSeconds > 0)) continue;
       measuredEdges += 1;
-      const speedKmh = distanceKm(previous.coordinate, next.coordinate) / elapsedSeconds * 3600;
+      const speedKmh = haversineKm(previous.coordinate, next.coordinate) / elapsedSeconds * 3600;
       const verticalSpeed = Math.abs(next.heightAboveGround - previous.heightAboveGround) / elapsedSeconds;
       if (speedKmh <= 1300 && verticalSpeed <= 50) plausibleEdges += 1;
     }
@@ -201,7 +192,7 @@ export function clusterFlightTrips(
       maxHeightAboveGround: builder.maxHeight,
       p90HeightAboveGround: percentile(heights, .9),
       cruisePointCount: heights.filter(height => height >= 2000).length,
-      displacementKm: distanceKm(samples[builder.startIndex].coordinate, samples[builder.endIndex].coordinate),
+      displacementKm: haversineKm(samples[builder.startIndex].coordinate, samples[builder.endIndex].coordinate),
       motionConsistency: measuredEdges === 0 ? 0 : plausibleEdges / measuredEdges,
     };
   });

@@ -1,3 +1,4 @@
+import { isEditableTarget } from "../../shared/keyboard";
 import {createPublicBasemap, publicBasemapStyle} from "./PublicBasemap";
 import { addLightPollutionLayer, defaultLightPollutionExposure, lightPollutionColorKey, lightPollutionGray, lightPollutionSource, lightPollutionZones, type LightPollutionMeter } from "../astronomy/lightPollution";
 import { AstronomyOverlay } from "../astronomy/AstronomyOverlay";
@@ -16,7 +17,7 @@ import {
 import { cachedMapRequest, readCached, writeCached } from "../../shared/cache";
 import { AnnotationLabels } from "../annotations/AnnotationLabels";
 import type { AnnotationProject, MapCoordinate } from "../../../../../../packages/data/src";
-import type { FeatureCollection, Geometry } from "geojson";
+import type { FeatureCollection } from "geojson";
 import { visibleAnnotations } from "../annotations/annotations";
 import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import maplibregl from "maplibre-gl";
@@ -53,10 +54,6 @@ const PHOTO_SOURCE_ID = "photo-points";
 const PHOTO_LAYER_ID = "photo-points-circle";
 const KEYBOARD_PAN_SPEED = 680;
 const AIRPORT_MIN_ZOOM = 10;
-// Bump when the imperative canvas renderer changes so Fast Refresh reinstalls
-// its render callback instead of retaining a stale effect closure.
-const FLIGHT_ROUTE_OVERLAY_VERSION = 7;
-
 const airportDisplayName = (airport: Airport, language: MapLanguage) => {
   const browserIsChinese = /^zh\b/i.test(navigator.languages?.[0] ?? navigator.language);
   const useChinese = language === "zh" ||
@@ -89,12 +86,6 @@ const airportGeoJson = (language: MapLanguage): FeatureCollection => {
     })),
   };
 };
-
-const isEditableTarget = (target: EventTarget | null) =>
-  target instanceof HTMLInputElement ||
-  target instanceof HTMLTextAreaElement ||
-  target instanceof HTMLSelectElement ||
-  (target instanceof HTMLElement && target.isContentEditable);
 
 const toMultiPoint = (flatCoordinates: ArrayLike<number>) => {
   const coordinates: [number, number][] = [];
@@ -177,7 +168,6 @@ interface MapViewportProps {
   astronomy: AstronomyMapState | null;
   onObservationSelect: (point: ObservationPoint) => void;
   drawMode: "select"|"point"|"route";
-  draftCoordinates: MapCoordinate[];
   onDrawCoordinate: (coordinate:MapCoordinate)=>void;
   onFinishRoute: ()=>void;
   onCancelDrawing: ()=>void;
@@ -201,7 +191,7 @@ export function MapViewport({
   legendContainer,
   annotations, annotationSelectedId, annotationFocus, onAnnotationElevationProfile, onAnnotationSelect, onAnnotationFocus,
   astronomy, onObservationSelect,
-  drawMode, draftCoordinates, onDrawCoordinate, onFinishRoute, onCancelDrawing, onMoveAnnotationCoordinate,
+  drawMode, onDrawCoordinate, onFinishRoute, onCancelDrawing, onMoveAnnotationCoordinate,
   apiKey,
   mapLanguage,
   buildingCacheLimitMB,
@@ -228,7 +218,6 @@ export function MapViewport({
   const footprintDensityRef = useRef<FootprintDensity | null>(null);
   const footprintLodRef = useRef<FootprintLod>("points");
   const buildingOverlayRef=useRef<BuildingHeightOverlay|null>(null);
-  const flightRouteOverlayRef = useRef<HTMLCanvasElement | null>(null);
   const buildingCacheLimitRef=useRef(buildingCacheLimitMB);
   const renderedFootprint = useMemo(() => {
     if (!pointDataset || !flightRouteSegments.length) return {
@@ -890,29 +879,15 @@ export function MapViewport({
     if (!mapReady || status !== "ready") return;
     const map = mapReady;
     const mapContainer = map.getContainer();
-    flightRouteOverlayRef.current?.remove();
-    flightRouteOverlayRef.current = null;
-    // Fast Refresh can preserve an older effect closure and leave its direct-child
-    // canvas behind. Remove any previous flight overlay before installing the
-    // current dynamic one, otherwise old and new arrow-placement rules stack.
-    for (const child of Array.from(mapContainer.children)) {
-      if (child instanceof HTMLCanvasElement && (
-        child.dataset.flightRouteOverlay === "true" ||
-        (child.style.zIndex === "100" && child.style.pointerEvents === "none")
-      )) child.remove();
-    }
     const routeOverlay = document.createElement("canvas");
-    routeOverlay.dataset.flightRouteOverlay = "true";
     Object.assign(routeOverlay.style, {
       position: "absolute", inset: "0", width: "100%", height: "100%",
       pointerEvents: "none", overflow: "hidden", zIndex: "100",
     });
-    const routeContext = routeOverlay.getContext("2d")!;
-    // MapLibre 5 的 .maplibregl-canvas-container 没有定位/尺寸规则（clientHeight 为 0，
-    // 主 canvas 靠显式 px 撑尺寸）。覆盖层必须挂到 position:relative 的 .maplibregl-map
-    // 容器并用它的 clientWidth/Height 定尺寸，否则位图高度为 0，弧线全部画丢。
+    const routeContext = routeOverlay.getContext("2d");
+    if (!routeContext) return;
+    // MapLibre 的内层 canvas 容器没有可用高度。
     mapContainer.append(routeOverlay);
-    flightRouteOverlayRef.current = routeOverlay;
     let routesVisible = scene.current.visibility.airports;
     // 分段线性插值（zoom→值），与原 MapLibre circle 层 interpolate 口径一致。
     const piecewise = (zoom: number, stops: ReadonlyArray<readonly [number, number]>) => {
@@ -945,11 +920,7 @@ export function MapViewport({
       routeContext.lineJoin = "round";
       // 箭头尺寸：全国视角 9px，随放大增长到约 13px。
       const arrowLength = piecewise(zoom, [[1, 9], [5, 9], [14, 13]]);
-      // 大比例尺下能看清机场 icon：弧线两端在屏幕空间各缩短固定像素，为 icon 留空；
-      // 小比例尺 icon 不显示，弧线直达机场点。
-      // Leave enough room for both the 20px aircraft glyph and the first line
-      // of its label. A smaller gap lets many round line caps pile up into an
-      // irregular point around hub airports.
+      // 放大后为机场图标和标签留空，避免多条航线的圆角端点叠成亮点。
       const endpointGap = zoom >= AIRPORT_MIN_ZOOM ? 24 : 0;
       // canvas 铺满整个应用，实际可见地图区由中央交互区决定。
       const containerRect = container.getBoundingClientRect();
@@ -1012,12 +983,7 @@ export function MapViewport({
           routeContext.stroke();
         }
 
-        // 方向箭头：凹四边形燕尾航向标（前尖 + 两翼 + 尾缘中点前凹），骑在线上。
-        // 箭头落在当前可见航段中最靠近屏幕边缘的位置。之前误用了“离边缘最远”，
-        // 放大枢纽机场时机场本身正是最深点，导致所有航线箭头聚成一团。
-        // 安全区已在循环外按当前 UI 布局实时计算。
-        // 对每个折线段做矩形裁切，直接得到它与安全边框的交点。不能只检查离散
-        // 采样点：高倍缩放时相邻两点可能从机场中心一步跳到屏幕外。
+        // 裁切整段折线以定位箭头。高倍缩放时，相邻采样点之间也可能跨过安全边框。
         const clipToSafeRect = (start: {x: number; y: number}, end: {x: number; y: number}) => {
           const dx = end.x - start.x;
           const dy = end.y - start.y;
@@ -1125,10 +1091,7 @@ export function MapViewport({
         routeContext.fill();
       }
 
-      // 起降端点最后用加色混合画：内核保持小，bloom 随汇入航线数增长，
-      // 亮青航线会直接融入光晕，而不是被一个独立圆点盖住。
-      // 点位直接取数据层按机场去重后的机场坐标（flightAirports），不从航线端点推算；
-      // zoom≥10 机场 icon 可见，光点隐藏，弧线已在端点附近截断给 icon 留空。
+      // 按可见航线数增强机场光晕，放大到图标出现时隐藏光晕。
       if (zoom < AIRPORT_MIN_ZOOM) {
         routeContext.save();
         routeContext.globalCompositeOperation = "lighter";
@@ -1172,7 +1135,6 @@ export function MapViewport({
       }
     };
     map.on("render", drawRoutesGuarded);
-    drawRoutesGuarded();
     const registry = new RenderChannelRegistry(scene);
     registry.register({
       id: "map/airport-flight-routes",
@@ -1181,17 +1143,13 @@ export function MapViewport({
         routesVisible = visible;
         drawRoutesGuarded();
       },
-      dispose: () => {},
+      dispose: () => {
+        map.off("render", drawRoutesGuarded);
+        routeOverlay.remove();
+      },
     });
-    return () => {
-      map.off("render", drawRoutesGuarded);
-      routeOverlay.remove();
-      if (flightRouteOverlayRef.current === routeOverlay) {
-        flightRouteOverlayRef.current = null;
-      }
-      registry.destroy();
-    };
-  }, [flightRoutes, flightAirports, scene, status, FLIGHT_ROUTE_OVERLAY_VERSION]);
+    return () => registry.destroy();
+  }, [flightRoutes, flightAirports, scene, status]);
 
   useEffect(() => {
     const map = mapRef.current;

@@ -1,11 +1,12 @@
 const fs = require('node:fs');
 const assert = require('node:assert/strict');
 const ts = require('typescript');
+const geography = require('../../apps/desktop/src/renderer/shared/geography.ts');
 const vm = require('node:vm');
 const exportsObject = {};
 vm.runInNewContext(ts.transpileModule(fs.readFileSync('apps/desktop/src/renderer/features/map/flightDetection.ts', 'utf8'), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-}).outputText, { exports: exportsObject });
+}).outputText, { exports: exportsObject, require: () => geography });
 const {
   DEFAULT_FLIGHT_THRESHOLD_METERS,
   heightAboveGround,

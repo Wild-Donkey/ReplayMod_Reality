@@ -1,13 +1,9 @@
+import { haversineMetres } from "../../shared/geography";
 import type { ReplayMetricSeries } from "../../render-engine/MetricSeries";
 
-const distanceMetres = (a: readonly number[], b: readonly number[]) => {
-  const radians = Math.PI / 180, latitude = (b[1] - a[1]) * radians, longitude = (b[0] - a[0]) * radians;
-  const value = Math.sin(latitude / 2) ** 2 + Math.cos(a[1] * radians) * Math.cos(b[1] * radians) * Math.sin(longitude / 2) ** 2;
-  return 2 * 6371000 * Math.asin(Math.sqrt(Math.max(0, Math.min(1, value))));
-};
 export function routeLengthKm(coordinates: readonly (readonly number[])[]) {
   let metres = 0;
-  for (let index = 1; index < coordinates.length; index++) metres += distanceMetres(coordinates[index - 1], coordinates[index]);
+  for (let index = 1; index < coordinates.length; index++) metres += haversineMetres(coordinates[index - 1], coordinates[index]);
   return metres / 1000;
 }
 
@@ -28,7 +24,7 @@ export function elevationProfileData(coordinates: readonly (readonly number[])[]
     values[index] = Number.isFinite(point[2]) ? point[2] : Number.NaN;
     if (Number.isFinite(values[index])) { minimum = Math.min(minimum, values[index]); maximum = Math.max(maximum, values[index]); }
     geographic[index * 2] = point[0]; geographic[index * 2 + 1] = point[1];
-    if (index) x[index] = x[index - 1] + distanceMetres(coordinates[index - 1], point);
+    if (index) x[index] = x[index - 1] + haversineMetres(coordinates[index - 1], point);
   }
   const total = x.at(-1) ?? 0;
   const result: ElevationProfileData | null = coordinates.length > 1 && total > 0 && maximum - minimum >= 0.1 ? {

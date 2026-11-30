@@ -7,7 +7,7 @@ const ts = require('typescript');
   const {default: maplibre} = await import('maplibre-gl');
   const load = (name) => {
     const exports = {};
-    vm.runInNewContext(ts.transpileModule(fs.readFileSync('apps/desktop/src/renderer/' + name + '.ts', 'utf8'), {compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022}}).outputText, {exports});
+    vm.runInNewContext(ts.transpileModule(fs.readFileSync('apps/desktop/src/renderer/' + name + '.ts', 'utf8'), {compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022}}).outputText, {exports, require: () => load('shared/geography')});
     return exports;
   };
   const {metricSegments, metricXAt} = load('render-engine/MetricSeries');

@@ -1,4 +1,4 @@
-import { useState, type Dispatch, type SetStateAction } from "react";
+import { useCallback, useState, type Dispatch, type SetStateAction } from "react";
 import maplibregl from "maplibre-gl";
 import { TRANSIT_TILE_ORIGIN } from "../../shared/transitTiles";
 import { loadMapBytes } from "./mapResource";
@@ -22,13 +22,13 @@ export function writeCached(key: string, value: unknown) {
 }
 export function useCachedState<T>(key: string, fallback: T): [T, Dispatch<SetStateAction<T>>] {
   const [value, setValue] = useState<T>(() => readCached(key, fallback));
-  const update: Dispatch<SetStateAction<T>> = next => {
+  const update = useCallback<Dispatch<SetStateAction<T>>>(next => {
     setValue(previous => {
       const result = typeof next === "function" ? (next as (value: T) => T)(previous) : next;
       writeCached(key, result);
       return result;
     });
-  };
+  }, [key]);
   return [value, update];
 }
 

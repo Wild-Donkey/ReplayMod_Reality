@@ -1,3 +1,6 @@
+import { normalizeLongitudeDelta } from "../../shared/geography";
+import { FOOTPRINT_BREAK_DURATION } from "../../render-engine/FootprintGeometry";
+
 // Screen-space level-of-detail policy for the footprint density layer.
 //
 // Three levels, chosen by how far apart consecutive track samples land on
@@ -13,9 +16,6 @@
 
 export type FootprintLod = "line" | "points" | "coarse";
 
-// Tracks split at long recording gaps; shared by route smoothing, the coarse
-// thinning anchor walk and the spacing measurement.
-import { FOOTPRINT_BREAK_DURATION } from "../../render-engine/FootprintGeometry";
 export { FOOTPRINT_BREAK_DURATION };
 // Within this gap, nearby samples count as the same traversal and may merge.
 export const FOOTPRINT_LOD_TIME_GAP_MS = 30_000;
@@ -63,7 +63,7 @@ function distanceMeters(
 ) {
   const meanLatitude = (((lat1 + lat2) / 2) * Math.PI) / 180;
   const dx =
-    ((((lng2 - lng1 + 540) % 360) - 180) / 360) *
+    (normalizeLongitudeDelta(lng2, lng1) / 360) *
     EARTH_CIRCUMFERENCE *
     Math.cos(meanLatitude);
   const dy = ((lat2 - lat1) / 360) * EARTH_CIRCUMFERENCE;
@@ -181,7 +181,7 @@ export function medianAnchoredScreenSpacing(
       ) {
         return;
       }
-      const px = ((((lng2 - lng1 + 540) % 360) - 180) / 360) * worldPixels;
+      const px = (normalizeLongitudeDelta(lng2, lng1) / 360) * worldPixels;
       const py = ((lat2 - lat1) / 360) * worldPixels / cosine;
       distances.push(Math.hypot(px, py));
     },

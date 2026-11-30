@@ -2,7 +2,6 @@ const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),asse
 require.extensions['.ts']=(m,f)=>m._compile(ts.transpileModule(fs.readFileSync(f,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText,f);
 const {audioControlBlock,audioControlLabel,audioOutputCues,validateAudioBlocks,resolveAudioBlocks,encodeAudioTokens,decodeAudioTokens,coarseAudioBlocks,refineAudioBlock,audioSequenceDuration}=require('../../packages/media/src/audio-document.ts');
 const {renderAudioEdit,saveRecordedAudio}=require('../../packages/media/src/audio-edit.ts');
-const {parseWhisperWordCues}=require('../../packages/media/src/word-cues.ts');
 let id=0;const uid=()=>String(++id);
 const a={id:uid(),kind:'speech',level:'phrase',start:.5,end:1,text:'第一句'},b={id:uid(),kind:'speech',start:2,end:2.5,text:'第二句'};
 const control=value=>{const b=audioControlBlock(value,uid());assert.ok(b,value);return b;};
@@ -22,8 +21,6 @@ assert.doesNotThrow(()=>validateAudioBlocks([control('+0.1s')],4,true),'an incom
 const cues=[{startTimeSeconds:.1,endTimeSeconds:.6,text:'甲'},{startTimeSeconds:1.1,endTimeSeconds:1.8,text:'乙'}];
 const refined=refineAudioBlock({...a,start:1,end:3},cues,uid);assert.equal(refined.length,2);assert.equal(refined[0].start,1);assert.equal(refined[1].end,3);assert.equal(refined[0].end,refined[1].start);assert.equal(audioSequenceDuration(refined),2,'refinement preserves all sound');
 const coarse=coarseAudioBlocks(cues,3,uid);assert.equal(audioSequenceDuration(coarse),3,'coarse import retains original gaps');assert.equal(coarse[0].text,'');assert.equal(coarse.at(-1).end,3);
-const raw={transcription:[{tokens:[{id:1,text:' test',offsets:{from:100,to:300}},{id:2,text:'ing',offsets:{from:300,to:500}},{id:3,text:'中',offsets:{from:500,to:700}},{id:4,text:'文',offsets:{from:700,to:900}},{id:50364,text:'[_TT_0]',offsets:{from:900,to:1000}}]}]};
-assert.equal(parseWhisperWordCues(raw)[0].text,'testing');assert.equal(parseWhisperWordCues(raw,false).length,4,'finer model tokens remain available');
 (async()=>{
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'replay-audio-token-#-测试-'));
  const tempKey=process.platform==='win32'?'TEMP':'TMPDIR', previousTemp=process.env[tempKey];

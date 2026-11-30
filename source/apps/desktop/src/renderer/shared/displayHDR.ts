@@ -10,7 +10,6 @@ let enabled = readCached("hdr-enabled", true);
 const media = matchMedia("(dynamic-range: high)");
 export interface HDRState { enabled: boolean; supported: boolean | null; active: boolean; systemActive?: boolean; label: string; headroom: number }
 let state: HDRState = {enabled,supported:null,active:false,label:"",headroom:1};
-export const currentDisplayHDR = () => info;
 export const getHDRState = () => state;
 export const currentHDRHeadroom = () => state.headroom;
 function publish() {

@@ -75,8 +75,6 @@ export interface DesktopBridge {
   loadAirports(force?: boolean): Promise<string>;
   loadAirportNameZh(icao: string): Promise<string | null>;
   loadConfirmedFlights(): Promise<ConfirmedFlightRecord[]>;
-  /** @deprecated 旧桥兼容，等同 loadConfirmedFlights 后取 id；新代码用前者。 */
-  loadConfirmedFlightIds(): Promise<string[]>;
   confirmFlight(flight: ConfirmedFlightRecord): Promise<string>;
   deleteConfirmedFlight(id: string): Promise<void>;
   loadFlightScreeningCache(): Promise<FlightScreeningCache | null>;
@@ -163,7 +161,6 @@ const bridge: DesktopBridge = Object.freeze({
   loadAirportNameZh: (icao: string) =>
     ipcRenderer.invoke("data:airport-name-zh", icao) as Promise<string | null>,
   loadConfirmedFlights: () => ipcRenderer.invoke("flights:confirmed-list") as Promise<ConfirmedFlightRecord[]>,
-  loadConfirmedFlightIds: () => ipcRenderer.invoke("flights:confirmed-ids") as Promise<string[]>,
   confirmFlight: (flight: ConfirmedFlightRecord) => ipcRenderer.invoke("flights:confirm", flight) as Promise<string>,
   deleteConfirmedFlight: (id: string) => ipcRenderer.invoke("flights:delete-confirmed", id) as Promise<void>,
   loadFlightScreeningCache: () => ipcRenderer.invoke("flights:screening-cache") as Promise<FlightScreeningCache | null>,

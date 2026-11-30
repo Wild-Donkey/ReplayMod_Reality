@@ -1,3 +1,4 @@
+import { isEditableTarget } from "../shared/keyboard";
 import {motionInputPoints, withProcessedTrajectory} from "../features/timeline/processedTrajectory";
 import type {MotionGpsResult} from "../../../../../packages/media/src/gps-motion";
 import {LocalSpeechModels} from "../features/audio/LocalSpeechModels";
@@ -85,7 +86,7 @@ export function App() {
     replayScene.setCursorTime("timeline", timestamp);
   }, [replayScene]);
   const [mapLegendContainer, setMapLegendContainer] = useState<HTMLDivElement | null>(null);
-  const [timelineMetrics, setTimelineMetrics] = useCachedState<TimelineMetricsSettings>("timeline-metrics", defaultTimelineMetrics);
+  const [timelineMetrics] = useCachedState<TimelineMetricsSettings>("timeline-metrics", defaultTimelineMetrics);
   const [activeTab, setActiveTab] = useCachedState<WorkspaceTab>("workspace-tab", "annotations");
   const mediaActive = activeTab === "sources" || activeTab === "export";
   const [previewHost,setPreviewHost] = useState<HTMLDivElement|null>(null);
@@ -349,36 +350,36 @@ export function App() {
     return()=>window.removeEventListener("building-cache-stats",update);
   },[]);
 
+  const canSetExportRange = overlayPreviewTime !== null && exportRange !== null;
+  const setExportBoundary = useCallback((boundary: "in" | "out") => {
+    if (overlayPreviewTime === null || !exportRange) return;
+    const [start, end] = exportRange;
+    setExportRange(boundary === "in"
+      ? [Math.min(overlayPreviewTime, end), end]
+      : [start, Math.max(overlayPreviewTime, start)]);
+  }, [overlayPreviewTime, exportRange, setExportRange]);
+
   useEffect(() => {
     const handleRangeShortcut = (event: KeyboardEvent) => {
-      const target = event.target;
       if (
-        overlayPreviewTime === null ||
-        !exportRange ||
+        !canSetExportRange ||
         event.ctrlKey ||
         event.metaKey ||
         event.altKey ||
-        target instanceof HTMLInputElement ||
-        target instanceof HTMLTextAreaElement ||
-        target instanceof HTMLSelectElement ||
-        (target instanceof HTMLElement && target.isContentEditable)
+        isEditableTarget(event.target)
       ) {
         return;
       }
 
       const key = event.key.toLowerCase();
-      if (key === "i") {
-        event.preventDefault();
-        setExportRange([Math.min(overlayPreviewTime, exportRange[1]), exportRange[1]]);
-      } else if (key === "o") {
-        event.preventDefault();
-        setExportRange([exportRange[0], Math.max(overlayPreviewTime, exportRange[0])]);
-      }
+      if (key !== "i" && key !== "o") return;
+      event.preventDefault();
+      setExportBoundary(key === "i" ? "in" : "out");
     };
 
     window.addEventListener("keydown", handleRangeShortcut);
     return () => window.removeEventListener("keydown", handleRangeShortcut);
-  }, [overlayPreviewTime, exportRange]);
+  }, [canSetExportRange, setExportBoundary]);
 
   const selectMapPoint = useCallback((timestamp: number) => {
     setAnnotationSelectedId(null);
@@ -531,7 +532,7 @@ export function App() {
       openLocation: !isLoadingData,
       openMedia: !isLoadingMedia,
       subtitles: mediaSource !== null,
-      range: overlayPreviewTime !== null && exportRange !== null,
+      range: canSetExportRange,
     });
     update();
     window.addEventListener("focus", update);
@@ -540,16 +541,12 @@ export function App() {
         case "open-location": void openLocationCsv(); break;
         case "open-media": void openMedia(); break;
         case "open-subtitles": if (mediaSource) setIsSubtitleEditorOpen(true); break;
-        case "set-in":
-          if (overlayPreviewTime !== null && exportRange) setExportRange([Math.min(overlayPreviewTime, exportRange[1]), exportRange[1]]);
-          break;
-        case "set-out":
-          if (overlayPreviewTime !== null && exportRange) setExportRange([exportRange[0], Math.max(overlayPreviewTime, exportRange[0])]);
-          break;
+        case "set-in": setExportBoundary("in"); break;
+        case "set-out": setExportBoundary("out"); break;
       }
     });
     return () => { unsubscribe(); window.removeEventListener("focus", update); };
-  }, [hasDesktopMenu, isLoadingData, isLoadingMedia, mediaSource, mediaRange, overlayPreviewTime, exportRange, setActiveTab, setBottomPanelCollapsed, setCurrentTime]);
+  }, [hasDesktopMenu, isLoadingData, isLoadingMedia, mediaSource, mediaRange, canSetExportRange, setExportBoundary, setActiveTab, setBottomPanelCollapsed, setCurrentTime]);
 
   return (
     <main className={`app-shell ${mediaActive ? "media-workspace" : ""}`}>
@@ -579,7 +576,6 @@ export function App() {
             astronomy={astronomyMap}
             onObservationSelect={setObservationPoint}
             drawMode={drawMode}
-            draftCoordinates={draftCoordinates}
             onDrawCoordinate={coordinate=>drawMode==="point"?addAnnotation([coordinate],"point"):setDraftCoordinates(p=>[...p,coordinate])}
             onFinishRoute={finishRoute}
             onCancelDrawing={()=>{setDrawMode("select");setDraftCoordinates([]);}}
@@ -741,12 +737,8 @@ export function App() {
           <div className="range-editor">
             <p>移动红色播放头，再设置导出区间。</p>
             <div>
-              <button type="button" disabled={overlayPreviewTime === null || !exportRange} onClick={() => {
-                if (overlayPreviewTime !== null && exportRange) setExportRange([Math.min(overlayPreviewTime, exportRange[1]), exportRange[1]]);
-              }}>设为入点 (I)</button>
-              <button type="button" disabled={overlayPreviewTime === null || !exportRange} onClick={() => {
-                if (overlayPreviewTime !== null && exportRange) setExportRange([exportRange[0], Math.max(overlayPreviewTime, exportRange[0])]);
-              }}>设为出点 (O)</button>
+              <button type="button" disabled={!canSetExportRange} onClick={() => setExportBoundary("in")}>设为入点 (I)</button>
+              <button type="button" disabled={!canSetExportRange} onClick={() => setExportBoundary("out")}>设为出点 (O)</button>
             </div>
             {exportRange && <code>{new Date(exportRange[0]).toLocaleString("zh-CN")}<br />— {new Date(exportRange[1]).toLocaleString("zh-CN")}</code>}
           </div>

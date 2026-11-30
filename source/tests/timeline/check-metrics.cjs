@@ -3,9 +3,10 @@ const assert = require('node:assert/strict');
 const ts = require('typescript');
 const vm = require('node:vm');
 const exportsObject = {};
+const sortedBounds = require("../../apps/desktop/src/renderer/shared/sortedBounds.ts");
 vm.runInNewContext(ts.transpileModule(fs.readFileSync('apps/desktop/src/renderer/features/timeline/metrics.ts', 'utf8'), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-}).outputText, { exports: exportsObject });
+}).outputText, { exports: exportsObject, require: () => sortedBounds });
 const { interpolatedMotion, continuousSpeed, metricCurve, speedStepCurve } = exportsObject;
 const dataset = (times, coordinates) => ({ footprintTimestamps: times, footprintCoordinates: coordinates });
 const route = dataset([0, 1000, 3500, 6000], [0, 0, .001, 0, .002, .001, .004, .001]);
