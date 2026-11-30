@@ -6,6 +6,23 @@ const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 
 const root = path.resolve(__dirname, '../..');
+const footprintCheck = `(async () => {
+  const bridge = window.replaymod;
+  const samples = {coordinates: new Float64Array([0, 0, .00001, 0]),
+    timestamps: new Float64Array([0, 1000])};
+  const view = {zoom: 2, latitude: 0, diameter: 4, west: -1, east: 1, south: -1, north: 1};
+  const coarse = await bridge.evaluateFootprintLod(1, {...view, previous: 'coarse'}, samples);
+  const detailed = await bridge.evaluateFootprintLod(1, {...view, previous: coarse.lod, zoom: 20});
+  return {coarse: coarse.lod, typed: coarse.coordinates instanceof Float64Array,
+    coordinates: Array.from(coarse.coordinates), detailed: detailed.lod};
+})()`;
+
+async function checkFootprintBridge(url, electron) {
+  const result = await evaluate(url, `
+    ${electron}.BrowserWindow.getAllWindows()[0].webContents.executeJavaScript(${JSON.stringify(footprintCheck)})
+  `);
+  assert.deepEqual(result, {coarse: 'coarse', typed: true, coordinates: [0, 0], detailed: 'line'});
+}
 
 function processes() {
   if (process.platform === 'win32') {
@@ -89,9 +106,11 @@ async function checkWindowsWindow() {
     assert.match(imported.url, /^http:\/\/(localhost|127\.0\.0\.1|\[::1\]):/);
     assert.equal(fs.realpathSync(imported.data), fs.realpathSync(data));
     assert.deepEqual([imported.name, imported.coordinates, imported.typed], [path.basename(fixture), [120, 30, 121, 31, 122, 32], true]);
+    await checkFootprintBridge(url, electron);
     const owned = tree(processes(), npm.pid);
     assert(owned.some(row => row.pid === imported.pid), 'Electron must belong to this test launch');
     assert(owned.some(row => row.name === 'replaymod-core.exe'), 'Expected the C++ core in the process tree');
+    assert(owned.some(row => row.command.endsWith(' --footprint-lod')), 'Expected the active footprint LOD session');
     await evaluate(url, `setTimeout(() => ${electron}.BrowserWindow.getAllWindows()[0].close(), 50); true`);
     const pids = new Set(owned.map(row => row.pid));
     await until('the Windows launcher and helpers to exit', () => exited && !processes().some(row => pids.has(row.pid)), 15000);
@@ -122,7 +141,14 @@ async function until(label, callback, timeout = 30000) {
   throw new Error(`Timed out waiting for ${label}`);
 }
 
+let evaluateSequence = 0;
 async function evaluate(url, expression, timeoutMs = 5000) {
+  const key = JSON.stringify(`__replayInspectorPromise${++evaluateSequence}`);
+  const retained = `(() => {
+    const result = eval(${JSON.stringify(expression)});
+    if (!result || typeof result.then !== 'function') return result;
+    return globalThis[${key}] = result.finally(() => { delete globalThis[${key}]; });
+  })()`;
   const socket = new WebSocket(url);
   let timeout;
   try {
@@ -130,7 +156,7 @@ async function evaluate(url, expression, timeoutMs = 5000) {
       timeout = setTimeout(() => reject(new Error('Electron inspector request timed out')), timeoutMs);
       socket.addEventListener('error', () => reject(new Error('Could not connect to Electron inspector')), { once: true });
       socket.addEventListener('open', () => {
-        socket.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression, returnByValue: true, awaitPromise: true } }));
+        socket.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression: retained, returnByValue: true, awaitPromise: true } }));
       }, { once: true });
       socket.addEventListener('message', event => {
         const message = JSON.parse(event.data);
@@ -235,7 +261,7 @@ async function check(mode) {
   const logRoot = process.platform === 'darwin' ? path.join(profile, 'Library', 'Application Support') : config;
   const log = path.join(logRoot, 'ReplayMod Reality', 'desktop-start.log');
   const checkNativeTrajectory = mode === 'window' && (Boolean(djiVideo) || process.env.REPLAYMOD_CHECK_NATIVE_TRAJECTORY === '1');
-  const csvStart = checkExport && checkNativeTrajectory ? 1577836800 : 0;
+  const csvStart = checkNativeTrajectory ? 1577836800 : 0;
   const video = djiVideo ? path.resolve(root, djiVideo) : path.join(profile, 'fixture.mp4');
   if (checkNativeTrajectory && !djiVideo) {
     try {
@@ -297,7 +323,7 @@ async function check(mode) {
     })()`));
     assert.equal(fs.realpathSync(app.data), fs.realpathSync(path.join(logRoot, 'ReplayMod Reality')));
     await until('the C++ core process', () => processes().some(row =>
-      row.parent === app.pid && row.command.endsWith('/native/build/replaymod-core')
+      row.parent === app.pid && row.command.includes('replaymod-core') && row.command.endsWith(' --datasets')
     ));
     owned = tree(processes(), npm.pid);
     assert(owned.some(process => process.pid === app.pid), 'Electron must belong to this test launch');
@@ -317,34 +343,43 @@ async function check(mode) {
         assert.deepEqual(imported, { name: 'fixture.csv + photo.csv', time: [1, 1, 2].map(offset => (csvStart + offset) * 1000),
           points: [121, 31, 122, 32, 120, 30], binary: true });
       }
-      const workerCheck = `(async () => {
-        const { default: WorkerEntry } = await import('/features/timeline/speedCurveWorker.ts?worker');
-        const worker = new WorkerEntry();
-        try {
-          return await new Promise((resolve, reject) => {
-            worker.onmessage = ({ data }) => resolve({ id: data.id, moving: data.values?.every(value => value > 0) });
-            worker.onerror = error => reject(new Error(error.message));
-            const footprintTimestamps = new Float64Array([1000, 2000]);
-            const footprintCoordinates = new Float64Array([121, 31, 120, 30]);
-            worker.postMessage({ id: 1, start: 1000, end: 2000, count: 8,
-              raw: { footprintTimestamps, footprintCoordinates } },
-              [footprintTimestamps.buffer, footprintCoordinates.buffer]);
-          });
-        } finally { worker.terminate(); }
+      await checkFootprintBridge(url, electron);
+      owned = tree(processes(), npm.pid);
+      assert(owned.some(row => row.command.endsWith(' --footprint-lod')), 'Expected the active footprint LOD session');
+      const metricAndFlightCheck = `(async () => {
+        const bridge = window.replaymod;
+        const timestamps = Float64Array.of(1000, 2000);
+        const coordinates = Float64Array.of(121, 31, 120, 30);
+        const photos = Float64Array.of(2000);
+        const query = {start: 1000, end: 2000, count: 8};
+        const speed = await bridge.queryTimelineMetrics(100000, {...query, operation: 'speed'}, {timestamps, coordinates, photos});
+        const counts = await bridge.queryTimelineMetrics(100000, {...query, operation: 'photoPixels'});
+        const altitudes = Float64Array.of(100, 501), ground = Float64Array.of(0, 1);
+        const selection = await bridge.processTrajectoryColumns({kind:'select',timestamps,start:1,duration:1});
+        const merged = await bridge.processTrajectoryColumns({kind:'merge',raw:{timestamps,coordinates,altitudes},
+          result:{videoStartSeconds:1,videoEndSeconds:2,pointCount:2,
+            pointData:Float64Array.of(1,122,32,0,41,2,123,33,0,42),altitudePresent:Uint8Array.of(0)}});
+        const packed = await bridge.detectFlights(crypto.randomUUID(), coordinates, timestamps, altitudes, ground, 100);
+        const flight = new DataView(packed.buffer, packed.byteOffset, packed.byteLength);
+        return {speed: speed.length, moving: speed.every(value => value > 0), photos: Array.from(counts),
+          flags: [flight.getFloat64(56, true), flight.getFloat64(72, true)], trips: flight.getFloat64(40, true),
+          selection, merged: Array.from(merged.timeline.coordinates), headings: Array.from(merged.processed.altitudes)};
       })()`;
-      const worker = await evaluate(url, `
-        ${electron}.BrowserWindow.getAllWindows()[0].webContents.executeJavaScript(${JSON.stringify(workerCheck)})
+      const metricAndFlight = await evaluate(url, `
+        ${electron}.BrowserWindow.getAllWindows()[0].webContents.executeJavaScript(${JSON.stringify(metricAndFlightCheck)})
       `);
-      assert.deepEqual(worker, { id: 1, moving: true });
+      assert.deepEqual(metricAndFlight, {speed: 9, moving: true, photos: [0, 0, 0, 0, 0, 0, 0, 1], flags: [1, 2], trips: 1,
+        selection: [0, 2], merged: [122, 32, 123, 33], headings: [41, 42]});
+      owned = tree(processes(), npm.pid);
+      assert(owned.some(row => row.command.endsWith(' --timeline-metrics')), 'Expected the active timeline metrics session');
       if (checkNativeTrajectory) {
         const trajectoryCheck = `(async () => {
           const bridge = window.replaymod;
           const media = await bridge.loadCachedMedia();
           if (!Number.isFinite(media?.creationTimeSeconds)) throw new Error('Fixture has no creation time');
           const {durationSeconds, creationTimeSeconds} = media;
-          const points = ${djiVideo ? `(await import('/features/timeline/processedTrajectory.ts')).motionInputPoints(
-            await bridge.loadDefaultLocationCsv(), creationTimeSeconds, durationSeconds)` :
-            '[0, 1, 2].map(offset => ({ timeSeconds: creationTimeSeconds + offset, latitude: 30, longitude: 120 + offset * .0001 }))'};
+          const dataset = await bridge.loadDefaultLocationCsv();
+          if (!Number.isSafeInteger(dataset.nativeDatasetId)) throw new Error('Expected resident trajectory dataset');
           const fit = (precision, sampleRateHz) => new Promise((resolve, reject) => {
             const started = performance.now();
             const progress = [];
@@ -356,13 +391,17 @@ async function check(mode) {
               unsubscribe();
               unsubscribeProgress();
               if (update.error) { reject(new Error(update.error)); return; }
-              resolve({ points: update.result.points.length, windows: update.result.fittedWindows,
-                start: update.result.points[0].timeSeconds, end: update.result.points.at(-1).timeSeconds,
-                constraints: update.result.attitudeConstraints, expected: Math.ceil((creationTimeSeconds + durationSeconds - creationTimeSeconds) * (precision === 'preview' ? 5 : Math.min(60, sampleRateHz))) + 1,
+              const result = update.result;
+              if (!Number.isSafeInteger(result.nativeDatasetId)) { reject(new Error('Expected resident fitted trajectory')); return; }
+              bridge.releaseNativeDataset(result.nativeDatasetId);
+              resolve({points: result.pointCount, windows: result.fittedWindows,
+                start: result.videoStartSeconds, end: result.videoEndSeconds,
+                constraints: result.attitudeConstraints,
+                expected: Math.ceil((creationTimeSeconds + durationSeconds - creationTimeSeconds) * (precision === 'preview' ? 5 : Math.min(60, sampleRateHz))) + 1,
                 progress, ms: performance.now() - started });
             });
             bridge.postMediaGps('native-fit-fixture', { sourcePath: media.sourcePath,
-              creationTimeSeconds, offsetSeconds: 0, precision, sampleRateHz, points });
+              creationTimeSeconds, offsetSeconds: 0, precision, sampleRateHz, datasetId: dataset.nativeDatasetId });
           });
           const result = await fit('export', 10);
           if (${Boolean(djiVideo)}) return result;

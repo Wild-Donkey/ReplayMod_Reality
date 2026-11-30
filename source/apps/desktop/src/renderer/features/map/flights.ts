@@ -1,6 +1,6 @@
 import { haversineKm } from "../../shared/geography";
 import type { MapCoordinate } from "../../../../../../packages/data/src";
-import type { FlightDetectionResult, FlightTrip } from "./flightDetection";
+import type { FlightAnchor, FlightDetectionResult, FlightLeg as DetectionLeg, FlightTrip } from "../../../shared/flightDetection";
 import type { MapLanguage } from "../../../shared/settings";
 import type { ConfirmedFlightEndpoint, ConfirmedFlightRecord } from "../../../shared/confirmedFlight";
 
@@ -89,7 +89,7 @@ function groundAnchorAfter(samples: readonly Sample[], trip: FlightTrip): Sample
 }
 
 function endpoint(
-  sample: Sample,
+  sample: FlightAnchor,
   resolveAirport: AirportResolver,
   maxAirportKm: number,
   highConfidenceKm: number,
@@ -121,10 +121,11 @@ export function inferFlights(
   let ordinal = 0;
   // 高度只负责产生候选点，不再设置巡航硬门槛；航班是否成立由持续时间、
   // 位移、运动连续性和机场证据共同判断，兼容起飞后立即失去 GPS 的记录。
-  for (const trip of detection.trips) {
+  for (const [tripIndex, trip] of detection.trips.entries()) {
     if (trip.flyingPointCount < minPoints) continue;
-    const departureSample = groundAnchorBefore(detection.samples, trip);
-    const arrivalSample = groundAnchorAfter(detection.samples, trip);
+    const leg = detection.tripLegs?.[tripIndex];
+    const departureSample = leg?.before ?? groundAnchorBefore(detection.samples, trip);
+    const arrivalSample = leg?.after ?? groundAnchorAfter(detection.samples, trip);
     const departure = endpoint(departureSample, resolveAirport, maxAirportKm, highConfidenceKm);
     const arrival = endpoint(arrivalSample, resolveAirport, maxAirportKm, highConfidenceKm);
     const airportEvidence = departure.airport !== null || arrival.airport !== null;
@@ -141,18 +142,14 @@ export function inferFlights(
       durationMs: Math.max(0, trip.endTime - trip.startTime),
       pointCount: trip.flyingPointCount,
       maxHeightAboveGround: trip.maxHeightAboveGround,
-      legDistanceKm: haversineKm(departureSample.coordinate, arrivalSample.coordinate),
+      legDistanceKm: leg?.distanceKm ?? haversineKm(departureSample.coordinate, arrivalSample.coordinate),
     });
   }
   // 手机在整段航班中完全无定位时，不会产生任何飞行点。若时间线上
   // 相邻两点分别位于不同机场 8 km 内，且无点间隙对应的速度符合航空运动，
   // 则补成一条“缺测航班”。双端高可信机场约束可避免把普通长时间断点当航班。
-  for (let index = 1; index < detection.samples.length; index += 1) {
-    const before = detection.samples[index - 1];
-    const after = detection.samples[index];
+  for (const {before, after, distanceKm: legDistanceKm} of detection.untrackedLegs ?? untrackedLegs(detection.samples)) {
     const gapMs = after.timestamp - before.timestamp;
-    if (gapMs < 30 * 60_000 || gapMs > 8 * 3600_000) continue;
-    if (!(before.resolvable && !before.flying && after.resolvable && !after.flying)) continue;
     const departure = endpoint(before, resolveAirport, maxAirportKm, highConfidenceKm);
     const arrival = endpoint(after, resolveAirport, maxAirportKm, highConfidenceKm);
     if (departure.confidence !== "high" || arrival.confidence !== "high") continue;
@@ -160,9 +157,6 @@ export function inferFlights(
     const departureCode = departure.airport.icao || departure.airport.iata;
     const arrivalCode = arrival.airport.icao || arrival.airport.iata;
     if (!departureCode || departureCode === arrivalCode) continue;
-    const legDistanceKm = haversineKm(before.coordinate, after.coordinate);
-    const impliedSpeedKmh = legDistanceKm / (gapMs / 3_600_000);
-    if (legDistanceKm < 100 || impliedSpeedKmh < 80 || impliedSpeedKmh > 1200) continue;
     if (flights.some(flight => before.timestamp <= flight.endTime && after.timestamp >= flight.startTime)) continue;
     flights.push({
       ordinal: 0,
@@ -178,6 +172,18 @@ export function inferFlights(
   }
   return flights.sort((a,b) => a.startTime - b.startTime)
     .map((flight,index) => ({...flight,ordinal:index + 1}));
+}
+
+function* untrackedLegs(samples: readonly Sample[]): Iterable<DetectionLeg> {
+  for (let index = 1; index < samples.length; index++) {
+    const before = samples[index - 1], after = samples[index];
+    const gapMs = after.timestamp - before.timestamp;
+    if (gapMs < 30 * 60_000 || gapMs > 8 * 3600_000) continue;
+    if (!(before.resolvable && !before.flying && after.resolvable && !after.flying)) continue;
+    const distanceKm = haversineKm(before.coordinate, after.coordinate);
+    const speed = distanceKm / (gapMs / 3_600_000);
+    if (distanceKm >= 100 && speed >= 80 && speed <= 1200) yield {before, after, distanceKm};
+  }
 }
 
 const endpointMapCoordinate = (endpoint: FlightEndpoint): MapCoordinate => endpoint.airport

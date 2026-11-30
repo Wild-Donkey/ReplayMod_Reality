@@ -8,3 +8,7 @@ export const defaultLayerVisibility: LayerVisibility = {
   trajectory: true, annotations: true, airports: true, transit: true,
   buildings: true, roads: true, elevation: true,
 };
+export const defaultAstronomyLayerVisibility: LayerVisibility = {
+  trajectory: false, annotations: false, airports: false, transit: false,
+  buildings: false, roads: false, elevation: false,
+};

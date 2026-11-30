@@ -2,7 +2,8 @@ import {waitForMapFrame} from "../../render-engine/MapFrameBarrier";
 import maplibregl, {type CustomLayerInterface, type Map as GLMap, type StyleSpecification, type GeoJSONSource} from "maplibre-gl";
 import type {Feature, FeatureCollection, MultiPolygon, Polygon} from "geojson";
 import {cachedMapRequest} from "../../shared/cache";
-import {addElevationBuildings, buildingHeight, buildingMaskPaint} from "./basemapStyle";
+import {addElevationBuildings, BUILDING_MIN_ZOOM, buildingHeight, buildingMaskPaint} from "./basemapStyle";
+import {BUILDING_VECTOR_ZOOM, BuildingRasterTiles} from "./BuildingRasterTiles";
 
 const MEMORY_SOURCE = "building-height-memory";
 const MEMORY_LAYER = "building-height-memory-buffer";
@@ -60,6 +61,10 @@ export class BuildingHeightOverlay {
   private readonly layer: CustomLayerInterface;
   private readonly providerSource: string | undefined;
   private readonly cacheSource: string | undefined;
+  private readonly raster: BuildingRasterTiles;
+  private vectorVisible = false;
+  private vectorDirty = true;
+  private features: Footprint[] = [];
   private restoring = false;
   private initialized = false;
   private resourceFailed = false;
@@ -77,6 +82,9 @@ export class BuildingHeightOverlay {
     const template = templates.find(layer => layer.type === "fill" || layer.type === "fill-extrusion") ?? templates[0];
     this.providerSource = template && "source" in template ? template.source : undefined;
     this.cacheSource = this.providerSource ? JSON.stringify(style.sources[this.providerSource]) : undefined;
+    this.raster = new BuildingRasterTiles(base, () => {
+      if (this.initialized && this.visible) this.updateVectorLayer(base.getZoom());
+    });
 
     Object.assign(this.container.style, {position: "absolute", inset: "0", pointerEvents: "none", opacity: "0"});
     base.getCanvasContainer().before(this.container);
@@ -108,10 +116,17 @@ export class BuildingHeightOverlay {
         program = createMaskProgram(gl);
         texture = gl.createTexture()!;
         uploadedRevision = -1;
+        this.raster.attach(gl as WebGL2RenderingContext);
       },
-      render: gl => {
+      render: (gl, options) => {
+        this.raster.flushReleased();
+        if (!this.visible || this.base.getZoom() < BUILDING_MIN_ZOOM) return;
         const canvas = this.map.getCanvas();
-        if (!this.visible || !this.maskRevision || canvas.width !== gl.drawingBufferWidth || canvas.height !== gl.drawingBufferHeight) return;
+        if (!this.vectorVisible || !this.maskRevision || !this.map.isSourceLoaded(MEMORY_SOURCE) ||
+            canvas.width !== gl.drawingBufferWidth || canvas.height !== gl.drawingBufferHeight) {
+          this.raster.render(options.defaultProjectionData.mainMatrix);
+          return;
+        }
         gl.useProgram(program);
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, texture);
@@ -126,6 +141,7 @@ export class BuildingHeightOverlay {
       onRemove: (_map, gl) => {
         gl.deleteTexture(texture);
         gl.deleteProgram(program);
+        this.raster.detach();
       },
     };
     const firstSymbol = base.getStyle().layers.find(layer => layer.type === "symbol")?.id;
@@ -138,8 +154,8 @@ export class BuildingHeightOverlay {
       }
       this.map.addSource(MEMORY_SOURCE, {type: "geojson", data: {type: "FeatureCollection", features: []}});
       this.map.addLayer({
-        id: MEMORY_LAYER, type: "fill", source: MEMORY_SOURCE, minzoom: 7,
-        layout: {"fill-sort-key": buildingHeight}, paint: buildingMaskPaint,
+        id: MEMORY_LAYER, type: "fill", source: MEMORY_SOURCE, minzoom: BUILDING_MIN_ZOOM,
+        layout: {"fill-sort-key": buildingHeight, visibility: "none"}, paint: buildingMaskPaint,
       });
       this.map.on("render", this.frameRendered);
       this.map.on("idle", this.capture);
@@ -155,10 +171,11 @@ export class BuildingHeightOverlay {
         this.capture();
       });
       this.initialized = true;
+      this.synchronize();
     });
-    base.on("movestart", this.capture);
+    base.on("movestart", this.captureBeforeMove);
     base.on("move", this.synchronize);
-    base.on("resize", this.synchronize);
+    base.on("resize", this.resize);
   }
 
   async waitForFrame(signal: AbortSignal, immediate = false) {
@@ -169,7 +186,10 @@ export class BuildingHeightOverlay {
     // barrier after restoration is enough for the current camera and mask.
     if (!this.initialized && !await waitForMapFrame(this.map, signal, undefined, immediate)) return false;
     await this.restoration;
-    return !signal.aborted && !this.resourceFailed && await waitForMapFrame(this.map, signal, undefined, immediate);
+    if (signal.aborted || this.resourceFailed || !await waitForMapFrame(this.map, signal, undefined, immediate)) return false;
+    if (!this.visible || this.base.getZoom() >= BUILDING_VECTOR_ZOOM || this.raster.failed) return true;
+    if (!await this.raster.waitForView(signal)) return false;
+    return !this.vectorVisible || await waitForMapFrame(this.map, signal, undefined, immediate);
   }
 
   setVisible(visible: boolean) {
@@ -178,30 +198,68 @@ export class BuildingHeightOverlay {
     if (visible) {
       this.synchronize();
       this.capture();
-    }
+    } else this.raster.updateView(false);
     this.base.triggerRepaint();
   }
 
   private frameRendered = () => {
     this.maskRevision++;
-    if (this.visible && !this.synchronizing) this.base.triggerRepaint();
+    if (this.visible && this.vectorVisible && !this.synchronizing) this.base.triggerRepaint();
+  };
+
+  private resize = () => {
+    const pixelRatio = this.base.getPixelRatio();
+    if (this.map.getPixelRatio() !== pixelRatio) this.map.setPixelRatio(pixelRatio);
+    else this.map.resize();
+    this.synchronize();
   };
 
   private synchronize = () => {
     if (this.disposed || !this.visible) return;
+    const zoom = this.base.getZoom();
+    const currentZoom = this.map.getZoom();
+    this.raster.updateView(Boolean(this.providerSource) && zoom >= BUILDING_MIN_ZOOM &&
+      zoom <= BUILDING_VECTOR_ZOOM + 1);
+    if (this.initialized) this.updateVectorLayer(zoom);
+    // Cross the visibility threshold once so the child map can release
+    // building tiles, then leave it idle during distant camera movement.
+    if (zoom < BUILDING_MIN_ZOOM && currentZoom < BUILDING_MIN_ZOOM) return;
+    const center = this.base.getCenter();
+    const bearing = this.base.getBearing();
+    const pitch = this.base.getPitch();
+    const current = this.map.getCenter();
     this.synchronizing = true;
     try {
-      const center = this.base.getCenter();
-      this.map.jumpTo({center, zoom: this.base.getZoom(), bearing: this.base.getBearing(), pitch: this.base.getPitch()});
-      this.map.resize();
-      this.map.redraw();
+      if (center.lng !== current.lng || center.lat !== current.lat || zoom !== currentZoom ||
+        bearing !== this.map.getBearing() || pitch !== this.map.getPitch()) {
+        this.map.jumpTo({center, zoom, bearing, pitch});
+        if (this.vectorVisible) this.map.redraw();
+      }
     } finally {
       this.synchronizing = false;
     }
   };
 
+  private updateVectorLayer(zoom: number) {
+    // Keep the previous vector path through a near-to-far transition until
+    // every visible tile has a ready bitmap or a cached parent to sample.
+    const visible = zoom >= BUILDING_MIN_ZOOM && (zoom >= BUILDING_VECTOR_ZOOM || this.raster.failed ||
+      (this.vectorVisible && !this.raster.coversView()));
+    if (this.vectorVisible !== visible) {
+      this.vectorVisible = visible;
+      this.map.setLayoutProperty(MEMORY_LAYER, "visibility", visible ? "visible" : "none");
+    }
+    if (visible && this.vectorDirty) {
+      this.vectorDirty = false;
+      const collection: FeatureCollection = {type: "FeatureCollection", features: this.features};
+      this.map.getSource<GeoJSONSource>(MEMORY_SOURCE)?.setData(collection);
+    }
+  }
+
+  private captureBeforeMove = () => { if (this.vectorVisible) this.capture(); };
+
   private captureSource = (event: {sourceId?: string}) => {
-    if (event.sourceId === this.providerSource) this.capture();
+    if (this.vectorVisible && event.sourceId === this.providerSource) this.capture();
   };
 
   private async restoreMemory() {
@@ -270,10 +328,12 @@ export class BuildingHeightOverlay {
       }
       current.set(key, building);
     }
-    const currentChanged = current.size !== this.current.size || [...current.keys()].some(key => !this.current.has(key));
+    const previous = this.current;
     this.current = current;
     const evicted = this.trimMemory();
-    if (currentChanged || additions.length || evicted) this.publishMask();
+    const changedOutsideMemory = (first: Map<string, Building>, second: Map<string, Building>) =>
+      [...first.keys()].some(key => !this.remembered.has(key) && !second.has(key));
+    if (additions.length || evicted || changedOutsideMemory(current, previous) || changedOutsideMemory(previous, current)) this.publishMask();
     if (additions.length || evicted) this.publishStats();
     this.persistFootprints(additions);
   };
@@ -317,11 +377,10 @@ export class BuildingHeightOverlay {
     for (const [key, building] of this.current) {
       if (!this.remembered.has(key)) features.push(building.feature);
     }
-    const collection: FeatureCollection = {
-      type: "FeatureCollection",
-      features,
-    };
-    (this.map.getSource(MEMORY_SOURCE) as GeoJSONSource).setData(collection);
+    this.features = features;
+    this.vectorDirty = true;
+    this.raster.setFeatures(features);
+    this.updateVectorLayer(this.base.getZoom());
   }
 
   private publishStats() {
@@ -333,10 +392,11 @@ export class BuildingHeightOverlay {
   dispose() {
     if (this.disposed) return;
     this.disposed = true;
-    this.base.off("movestart", this.capture);
+    this.base.off("movestart", this.captureBeforeMove);
     this.base.off("move", this.synchronize);
-    this.base.off("resize", this.synchronize);
+    this.base.off("resize", this.resize);
     if (this.base.getLayer(this.layer.id)) this.base.removeLayer(this.layer.id);
+    this.raster.dispose();
     this.map.remove();
     this.container.remove();
     this.current.clear();

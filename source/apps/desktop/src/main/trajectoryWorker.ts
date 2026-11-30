@@ -1,21 +1,24 @@
 import { parentPort, workerData } from "node:worker_threads";
 import { extractDjiOrientation } from "../../../../packages/media/src/dji";
 import { stopChildren } from "../../../../packages/media/src/childProcesses";
-import type { MotionGpsRequest } from "../shared/mediaAlignment";
+import type { MotionPoint } from "../../../../packages/media/src/gps-motion";
+import type { OrientationSample } from "../../../../packages/media/src/types";
 import type { PackedMotionGpsResult } from "../shared/motionGpsWire";
 import { fitNativeTrajectory } from "./nativeTrajectoryFit";
 import type { NativeJobProgress } from "./nativeBinaryJob";
 
-export interface TrajectoryWorkerInput {
+type WorkerSource = {
   sourcePath: string;
   revision: string;
   exiftool: string;
-  points: MotionGpsRequest["points"];
+};
+export type TrajectoryWorkerInput = WorkerSource & ({orientationOnly: true} | {
+  points: readonly MotionPoint[];
   start: number;
   end: number;
   sampleRateHz?: number;
-}
-export type TrajectoryWorkerOutput = {result: PackedMotionGpsResult} | {error: string} | {progress: NativeJobProgress};
+});
+export type TrajectoryWorkerOutput = {samples: OrientationSample[]} | {result: PackedMotionGpsResult} | {error: string} | {progress: NativeJobProgress};
 
 const port = parentPort;
 const executable = workerData as string;
@@ -42,9 +45,13 @@ port?.on("message", async (input: TrajectoryWorkerInput | {shutdown: true} | {ca
     if (!samples) {
       samples = await extractDjiOrientation(input.sourcePath, input.exiftool).catch(() => undefined);
       if (shuttingDown) return;
-      if (samples) orientation = {revision: input.revision, samples};
+      if (samples && !("orientationOnly" in input)) orientation = {revision: input.revision, samples};
     }
     controller.signal.throwIfAborted();
+    if ("orientationOnly" in input) {
+      port.postMessage({samples: samples ?? []} satisfies TrajectoryWorkerOutput);
+      return;
+    }
     const packed = await fitNativeTrajectory(executable, samples ?? [], input.points, input.start, input.end,
       input.sampleRateHz, controller.signal, progress => port.postMessage({progress} satisfies TrajectoryWorkerOutput));
     if (shuttingDown) return;

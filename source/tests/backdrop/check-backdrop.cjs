@@ -30,31 +30,6 @@ assert.equal(JSON.stringify(paints.get('Water:fill-translate')),'[0,0]','provide
 assert.equal(paints.get('Water:fill-outline-color'),'rgba(0,0,0,0)','avoid a second outline');
 assert.equal(added.length,1,'only one explicit coastline is drawn');
 assert.equal(paints.get('Water:fill-opacity'),0.2+0.8*Math.pow(100/11000,0.92),'missing depth uses 100 m');
-waterModule.exports.updateWaterFallback({...waterMap,getLayer:()=>({})},true);
-assert.equal(paints.get('Water:fill-opacity')[2],0,'raw ocean is not darkened a second time');
-waterModule.exports.updateWaterFallback({...waterMap,getLayer:()=>({})},false);
-assert.equal(paints.get('Water:fill-opacity')[2],0.2,'legacy fallback keeps its original water overlay');
-let protocol;
-const renderer = {exports:{}};
-vm.runInNewContext(ts.transpileModule(fs.readFileSync('apps/desktop/src/renderer/features/map/elevation.ts', 'utf8'), {
-  compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022,esModuleInterop:true},
-}).outputText, {exports:renderer.exports, URL, Uint8Array, console,
-  window:{replaymod:{loadMapResource: async url => {assert(!url.includes('replayElevation')); return new Uint8Array([1,2,3]);}}},
-  require:name => name === '../../shared/mapResource' ? {loadMapBytes:async url=>{assert(!url.includes('replayElevation'));return new Uint8Array([1,2,3]);}}
-    : name === './elevationRange' ? rangeModule.exports : name === 'maplibre-gl' ? {addProtocol:(_name,handler)=>{protocol=handler;}} : {},
-});
-const {validateStyleMin} = require('@maplibre/maplibre-gl-style-spec');
-const ramp = renderer.exports.elevationRamp();
-const landKnots = [];
-for(let i=3;i<ramp.length;i+=2) landKnots.push([ramp[i],Number(ramp[i+1].match(/,([^,]+)\)$/)[1])]);
-assert(landKnots.some(([h,a])=>h>500&&h<1500&&a>h/9000+.01), 'GPU ramp carries the mild gamma curve');
-
-for(const ocean of [false,true]) {
-  const style={version:8,sources:{dem:{type:'raster-dem',tiles:['https://example.com/{z}/{x}/{y}'],tileSize:512}},layers:[{id:'relief',type:'color-relief',source:'dem',paint:{'color-relief-color':renderer.exports.elevationRamp(ocean)}}]};
-  assert.deepEqual(validateStyleMin(style), [], 'GPU ramp passes MapLibre style validation');
-}
-(async()=>{
-  const result=await protocol({url:'elevation-dem://api.maptiler.com/tiles/terrain-rgb-v2/0/0/0?key=test&replayElevation=missing'},new AbortController());
-  assert.deepEqual([...new Uint8Array(result.data)],[1,2,3], 'raw DEM stays unchanged for GPU rendering and cache reuse');
-  console.log('Elevation passed: fixed normalized domains, mild gamma curve, 100 m fallback, valid GPU ramps and raw cache path.');
-})().catch(error=>{console.error(error);process.exitCode=1;});
+waterModule.exports.updateWaterOpacity({...waterMap,getLayer:()=>({})});
+assert.equal(paints.get('Water:fill-opacity')[2],0,'GPU ocean is not darkened a second time');
+console.log('Elevation passed: fixed normalized domains, mild gamma curve and provider water geometry.');

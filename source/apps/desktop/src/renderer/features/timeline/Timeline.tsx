@@ -6,7 +6,8 @@ import { useHDRState } from "../../shared/displayHDR";
 import { presentHDR } from "../../shared/hdr";
 import { createPortal } from "react-dom";
 import { timelineWheelRange } from "./gestures";
-import { pixelDensity, type TimelineMetricsSettings } from "./metrics";
+import type { PixelDensity, TimelineMetricsSettings } from "./metrics";
+import { useTimelineMetricClient } from "./TimelineMetricClient";
 import { MetricChart } from "./MetricChart";
 import { formatMediaTime } from "../../shared/mediaTimeDisplay";
 import {
@@ -279,14 +280,30 @@ function TimelineCanvas({
   const [size, setSize] = useState({ width: 0, height: 0 });
   const hdrActive = useHDRState().active;
   const engineDensity = useReplayVisual(scene, "timeline-density");
-  const density = useMemo(() => {
-    if (!dataset || !viewRange || size.width === 0) return null;
-    const [start, end] = viewRange;
-    return {
-      footprint: pixelDensity(dataset.footprintTimestamps, start, end, size.width),
-      photo: pixelDensity(dataset.photoTimestamps, start, end, size.width),
+  const client = useTimelineMetricClient(dataset);
+  const footprintKey = useRef(Symbol()), photoKey = useRef(Symbol());
+  const [pixels, setPixels] = useState<{
+    dataset: PointDataset; start: number; end: number; width: number; footprint: PixelDensity; photo: PixelDensity;
+  } | null>(null);
+  const start = viewRange?.[0], end = viewRange?.[1], width = size.width;
+  useEffect(() => {
+    if (!client || !dataset || start === undefined || end === undefined || end < start || !width) return;
+    let current = true;
+    const query = { start, end, count: width };
+    const histogram = (values: Float64Array): PixelDensity => {
+      let peak = 0;
+      for (const count of values) peak = Math.max(peak, count);
+      return { counts: Uint32Array.from(values), peak };
     };
-  }, [dataset, viewRange, size.width]);
+    void Promise.all([
+      client.request(footprintKey.current, {...query, operation: "footprintPixels"}),
+      client.request(photoKey.current, {...query, operation: "photoPixels"}),
+    ]).then(([footprint, photo]) => {
+      if (current && footprint && photo) setPixels({dataset, start, end, width, footprint: histogram(footprint), photo: histogram(photo)});
+    }).catch(error => { if (current) console.error("Timeline histogram calculation failed", error); });
+    return () => { current = false; };
+  }, [client, dataset, start, end, width]);
+  const density = pixels?.dataset === dataset && pixels?.start === start && pixels?.end === end && pixels?.width === width ? pixels : null;
   useEffect(() => {
     if (density && !hdrActive) return scene.registerTimelineDensity(density);
   }, [scene, density, hdrActive]);

@@ -1,5 +1,6 @@
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
+const { crc32, deflateSync } = require('node:zlib');
 const { on } = require('node:events');
 const { Worker } = require('node:worker_threads');
 const fs = require('node:fs');
@@ -17,11 +18,17 @@ function installLoader(fs, ts) {
   };
 }
 installLoader(fs, ts);
+const { processNativeTrajectoryColumns } = require('../../apps/desktop/src/main/nativeTrajectoryColumns.ts');
+const { NativeTimelineMetrics } = require('../../apps/desktop/src/main/nativeTimelineMetrics.ts');
+const { NativeDatasets, encodeFlightGroundSnapshot } = require('../../apps/desktop/src/main/nativeDatasets.ts');
+const { unpackFlightDetection, unpackFlightSummary } = require('../../apps/desktop/src/shared/flightDetection.ts');
 const { NativeCore } = require('../../apps/desktop/src/main/nativeCore.ts');
 const { restorePointColumns } = require('../../apps/desktop/src/main/restorePointColumns.ts');
 const { readNativeLocationCsv } = require('../../apps/desktop/src/main/nativeLocationCsv.ts');
 const { fitNativeTrajectory } = require('../../apps/desktop/src/main/nativeTrajectoryFit.ts');
-const { unpackMotionGpsResult } = require('../../apps/desktop/src/shared/motionGpsWire.ts');
+const { NativeFootprintLod } = require('../../apps/desktop/src/main/nativeFootprintLod.ts');
+const { FootprintLodQueue } = require('../../apps/desktop/src/renderer/features/map/FootprintLodQueue.ts');
+const { packMotionGpsResult, unpackMotionGpsResult } = require('../../apps/desktop/src/shared/motionGpsWire.ts');
 
 function checkMissingCompiler() {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'replay-native-toolchain-'));
@@ -69,6 +76,253 @@ async function checkCsv(executable) {
   assert.deepEqual(restored, footprint);
 }
 
+async function checkFootprintLod(executable) {
+  const count = 1000;
+  const coordinates = Float64Array.from({length: count * 2}, (_, index) =>
+    index % 2 ? 30 : (179.99 + (index >>> 1) * .00006 + 180) % 360 - 180);
+  const timestamps = Float64Array.from({length: count}, (_, index) =>
+    index * 1000 + (index >= 500 ? 360_000 : 0));
+  const native = new NativeFootprintLod(executable, {coordinates, timestamps});
+  const bounds = {west: 179.9, east: -179.9, south: 29, north: 31};
+  const view = {latitude: 30, diameter: 4, previous: 'points', zoom: 8, ...bounds};
+  const modes = new Set();
+  try {
+    for (const [zoom, expected, stride] of [
+      [6, 'coarse', 31], [11, 'coarse', 18], [14, 'coarse', 3],
+      [15, 'points'], [16, 'line'], [20, 'line'],
+    ]) {
+      for (const previous of ['points', 'line', 'coarse']) {
+        const result = await native.evaluate({...view, zoom, previous});
+        assert.equal(result.lod, expected);
+        modes.add(result.lod);
+        if (stride) {
+          const anchors = [0, 500].flatMap(start => Array.from({length: Math.ceil(500 / stride)},
+            (_, index) => coordinates.slice(2 * (start + index * stride), 2 * (start + index * stride) + 2)));
+          assert.deepEqual(result.coordinates, Float64Array.from(anchors.flatMap(point => Array.from(point))));
+        } else assert.equal(result.coordinates, undefined);
+      }
+    }
+    const wrapped = await native.evaluate({...view, east: 180.1});
+    assert.deepEqual(wrapped, await native.evaluate(view), 'equivalent dateline spans return the same anchors');
+    assert.equal(modes.size, 3, 'all three LODs use the same native dataset session');
+    assert.deepEqual(await native.evaluate({...view, previous: 'line', west: 10, east: 11}), {lod: 'line'});
+  } finally { native.close(); }
+
+  const stationary = new NativeFootprintLod(executable, {
+    coordinates: new Float64Array(71 * 2),
+    timestamps: Float64Array.from({length:71}, (_, index) => index * 1000),
+  });
+  try {
+    const result = await stationary.evaluate({west:-1,east:1,south:-1,north:1,
+      latitude:0,diameter:4,zoom:10,previous:'coarse'});
+    assert.equal(result.lod, 'coarse');
+    assert.deepEqual(result.coordinates, new Float64Array(6), 'long dwell retains anchors at 0, 31 and 62 s');
+  } finally {stationary.close();}
+
+  const jobs = [], published = [];
+  const queue = new FootprintLodQueue(
+    request => new Promise(resolve => jobs.push({request, resolve})),
+    result => published.push(result.lod),
+    error => assert.fail(error),
+  );
+  queue.request({...view, zoom: 9});
+  queue.request({...view, zoom: 10});
+  queue.request({...view, zoom: 11});
+  jobs[0].resolve({lod: 'line'});
+  await Promise.resolve();
+  assert.deepEqual(jobs.map(job => job.request.zoom), [9, 11], 'only the latest queued camera is evaluated');
+  assert.deepEqual(published, [], 'superseded camera results are discarded');
+  jobs[1].resolve({lod: 'coarse'});
+  await Promise.resolve();
+  assert.deepEqual(published, ['coarse']);
+  queue.request(view);
+  queue.invalidate();
+  jobs[2].resolve({lod: 'points'});
+  await Promise.resolve();
+  assert.deepEqual(published, ['coarse'], 'starting another camera gesture keeps the last ready result');
+  queue.request(view);
+  queue.dispose();
+  jobs[3].resolve({lod: 'line'});
+  await Promise.resolve();
+  assert.deepEqual(published, ['coarse'], 'a disposed session cannot publish results');
+}
+
+async function checkTimelineMetrics(executable) {
+  const timestamps = Float64Array.of(0, 1000, 1000, 2000, 6000, 9000, 20_000);
+  const coordinates = Float64Array.of(179.99, 1, -179.999, 1, -179.998, 1, -179.997, 1,
+    -179.997, 1, -179.995, 1, -179.992, 1);
+  const photos = Float64Array.of(0, 0, 2000, 6000, 15_000, 20_000);
+  const processed = {
+    timestamps: Float64Array.of(1000, 2000, 2000, 5000, 16_000, 17_000),
+    coordinates: Float64Array.of(2, 1, 2, 1, 2, 1, 2.01, 1, 2.02, 1, 2.03, 1),
+    bounds: [1000, 17_000],
+  };
+  const session = new NativeTimelineMetrics(executable, {timestamps, coordinates, photos, processed});
+  const equal = (actual, expected) => {
+    assert.equal(actual.length, expected.length);
+    expected.forEach((value, i) => {
+      if (value === null || Number.isNaN(value)) assert(Number.isNaN(actual[i]), `sample ${i} must be missing`);
+      else assert(Math.abs(actual[i] - value) <= Math.max(1, Math.abs(value)) * 1e-9, `sample ${i}: ${actual[i]} vs ${value}`);
+    });
+  };
+  try {
+    const range = {start: 0, end: 20_000, count: 8};
+    equal(await session.query({operation: 'speed', ...range}),
+      [2591.777847231, 1011.199578843, null, null, null, null, null, 109.156573087, 109.156573087]);
+    equal(await session.query({operation: 'rawSpeed', ...range}),
+      [4402.648441536, 1334.13589173, null, null, null, null, null, 109.156573087, 109.156573087]);
+    equal(await session.query({operation: 'density', ...range, bandwidth: 2000}),
+      [59.765625, 35.48583984375, 15.8203125, 10.7666015625, 15.8203125, 0, 0, 0, 28.125]);
+    equal(await session.query({operation: 'footprintPixels', ...range}), [4, 0, 1, 1, 0, 0, 0, 1]);
+    equal(await session.query({operation: 'photoPixels', ...range}), [3, 0, 1, 0, 0, 0, 1, 1]);
+    const times = Float64Array.of(999, 1000, 1999, 2000, 5000, 6000, 16_000, 17_000, 17_001);
+    equal(await session.query({operation: 'coverage', start: 0, end: 0, count: times.length, times}),
+      [1, 1, 1, 1, 0, 0, 1, 1, 1]);
+    equal(await session.query({operation: 'frameMetrics', start: 0, end: 0, count: times.length, times}),
+      [1650.539625077, 1, 0, 1, 0, 1, 876.390852019, 1, null, 0, null, 0, 4002.407675191, 1, 4002.407675191, 1, 109.156573087, 1]);
+  } finally {
+    session.close();
+  }
+  console.log('Native timeline matches raw and smoothed speed, continuous density, both histograms and processed coverage.');
+}
+
+async function checkTrajectoryColumns(executable) {
+  const times = Float64Array.from([0, 1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 20, 50, 90, 170], time => time * 1000);
+  const coordinates = Float64Array.from(Array.from(times).flatMap(time => [time / 1e6, 1]));
+  const altitudes = times.map((_, index) => index * 20);
+  for (const [start, duration, expected] of [
+    [30, 1, [5, 6, 7, 8, 9, 10, 11, 12, 20, 50, 90, 170]],
+    [15, 55, [0, 1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 20, 50, 90, 170]],
+    [1000, 1, [9, 10, 11, 12, 20, 50, 90, 170]],
+  ]) {
+    const [first, last] = await processNativeTrajectoryColumns(executable, {kind: 'select', timestamps: times, start, duration});
+    assert.deepEqual(Array.from(times.subarray(first, last), time => time / 1000), expected);
+  }
+  const point = (timeSeconds, extra = {}) => ({timeSeconds, longitude: timeSeconds / 1000, latitude: 1, ...extra});
+  const result = {videoStartSeconds: 2, videoEndSeconds: 5,
+    points: [point(2, {heading: 10}), point(3.5), point(5, {altitude: NaN})],
+    contextPoints: [point(1, {heading: 45}), point(4), point(6, {heading: 19})]};
+  const native = await processNativeTrajectoryColumns(executable, {kind: 'merge',
+    raw: {timestamps: times, coordinates, altitudes}, result: packMotionGpsResult(result)});
+  assert.deepEqual(Array.from(native.timeline.timestamps), [0, 1000, 1000, 2000, 3500, 5000, ...times.slice(7)]);
+  assert.deepEqual(Array.from(native.timeline.coordinates.slice(6, 12)), [.002, 1, .0035, 1, .005, 1]);
+  assert.deepEqual(Array.from(native.timeline.altitudes.slice(0, 7)), [0, 20, 40, 60, 90, NaN, 140]);
+  assert.deepEqual(Array.from(native.processed.timestamps), [1000, 2000, 3500, 5000, 6000]);
+  assert.deepEqual(Array.from(native.processed.altitudes), [45, 10, NaN, NaN, 19]);
+  console.log('Native trajectory columns match context selection, altitude interpolation, explicit NaN and heading merge.');
+}
+
+function flatGroundPng() {
+  const chunk = (name, data) => {
+    const body = Buffer.concat([Buffer.from(name), data]);
+    const result = Buffer.alloc(body.length + 8);
+    result.writeUInt32BE(data.length);
+    body.copy(result, 4);
+    result.writeUInt32BE(crc32(body), body.length + 4);
+    return result;
+  };
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(1);
+  header.writeUInt32BE(1, 4);
+  header[8] = 8;
+  header[9] = 2;
+  return Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), chunk('IHDR', header),
+    chunk('IDAT', deflateSync(Buffer.of(0, 1, 134, 160))), chunk('IEND', Buffer.alloc(0))]);
+}
+
+async function checkDatasetService(executable) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'replay-datasets-'));
+  const service = new NativeDatasets(executable);
+  const filename = path.join(directory, '足迹.csv');
+  const start = 1_800_000_000;
+  fs.writeFileSync(filename, 'dataTime,longitude,latitude,elevation\n' +
+    Array.from({length: 21}, (_, i) => `${start + i},${120 + i * .0001},30,${i + 300}`).join('\n'));
+  try {
+    await service.ping();
+    const snapshot = path.join(directory, 'snapshot.bin');
+    const source = await service.import(filename, null, snapshot);
+    assert.equal(fs.readFileSync(snapshot).toString('ascii', 0, 8), 'RMRCOL01');
+    const restored = await service.import('', null, snapshot, source.sourceName);
+    assert.deepEqual(restored.timelineCoordinates, source.timelineCoordinates);
+    await service.release(restored.nativeDatasetId);
+    const id = source.nativeDatasetId;
+    assert.equal(source.pointCount, 21);
+    assert.strictEqual(source.timelineTimestamps, source.footprintTimestamps);
+    const [range, counts, lod] = await Promise.all([
+      service.select(id, start + 3, 4),
+      service.timeline(id, {operation: 'footprintPixels', start: start * 1000, end: (start + 20) * 1000, count: 2}),
+      service.footprint(id, {previous:'points', zoom:14, latitude:30, diameter:4, west:119,east:121,south:29,north:31}),
+    ]);
+    assert.deepEqual(range, [0,21]);
+    assert.deepEqual(Array.from(counts), [10,11]);
+    assert.ok(['points','line','coarse'].includes(lod.lod));
+
+    const progress = [];
+    const motion = await service.fit(id, start + 3, start + 7, 5, [], new AbortController().signal,
+      update => progress.push(update));
+    assert.deepEqual(progress, [{completed:1,total:1}]);
+    assert.notEqual(motion.nativeDatasetId, id);
+    assert.equal(motion.display.timeline.timestamps.length, 37);
+    assert.equal(motion.display.timeline.altitudes[3], 303);
+    const coverage = await service.timeline(motion.nativeDatasetId, {
+      operation:'coverage', start:0, end:0,count:1,times:Float64Array.of((start + 5) * 1000),
+    });
+    assert.deepEqual(Array.from(coverage),[1]);
+
+    const ground = new Float64Array(source.pointCount);
+    const packed = await service.flights(id, 0, ground, 100, new AbortController().signal);
+    const flights = unpackFlightDetection(packed, source.timelineCoordinates, source.timelineTimestamps,
+      source.timelineAltitudes, ground, 100);
+    assert.equal(flights.flyingCount, 21);
+    assert.equal(flights.trips.length, 1);
+
+    const groundPath = path.join(directory, 'ground.bin');
+    await service.beginFlightGround(id, 1, 0, 0, 0, '');
+    const tiles = await service.planFlightGround(id, 1, source.pointCount, 12);
+    assert.equal(tiles.length % 2, 0);
+    assert.ok(tiles.length > 0);
+    await assert.rejects(service.checkpointFlightGround(id, 1, groundPath), /进度/);
+    const pngFile = path.join(directory, '地形瓦片.png');
+    await assert.rejects(service.sampleFlightGround(id, 1, 0, pngFile), /地形瓦片/);
+    fs.writeFileSync(pngFile, flatGroundPng());
+    await Promise.all(Array.from({length: tiles.length / 2}, (_, index) => service.sampleFlightGround(id, 1, index, pngFile)));
+    await service.checkpointFlightGround(id, 1, groundPath);
+    await service.beginFlightGround(id, 2, source.pointCount, source.timelineTimestamps[0],
+      source.timelineTimestamps.at(-1), groundPath);
+    const resumed = await service.classifyFlightGround(id, 2, 0, 100, new AbortController().signal);
+    const summary = unpackFlightSummary(resumed, 100);
+    assert.equal(summary.flyingCount, flights.flyingCount);
+    assert.deepEqual(summary.trips, flights.trips);
+    assert.equal(summary.tripLegs[0].before.timestamp, flights.samples[0].timestamp);
+    assert.equal(summary.tripLegs[0].after.timestamp, flights.samples.at(-1).timestamp);
+    assert.equal(summary.samples.length, 0);
+
+    const migrated = path.join(directory, 'migrated-ground.bin');
+    fs.writeFileSync(migrated, encodeFlightGroundSnapshot(source.timelineTimestamps[0], source.timelineTimestamps.at(-1), ground));
+    await service.beginFlightGround(id, 3, source.pointCount, source.timelineTimestamps[0],
+      source.timelineTimestamps.at(-1), migrated);
+    const fromLegacyFile = await service.classifyFlightGround(id, 3, 0, 100, new AbortController().signal);
+    assert.deepEqual(fromLegacyFile, resumed, 'Migrated elevations resume from a file reference');
+
+
+
+    const aborted = new AbortController();
+    const cancelled = service.fit(id, start + 3, start + 7, 5, [], aborted.signal, () => {});
+    aborted.abort();
+    await assert.rejects(cancelled, {name:'AbortError'});
+    await service.release(id);
+    await assert.rejects(service.select(id,start,1), /closed/);
+    assert.deepEqual(Array.from(await service.timeline(motion.nativeDatasetId, {
+      operation:'coverage', start:0,end:0,count:1,times:Float64Array.of((start + 5) * 1000),
+    })), [1]);
+    await service.release(motion.nativeDatasetId);
+  } finally {
+    service.close();
+    fs.rmSync(directory, {recursive:true,force:true});
+  }
+  console.log('Resident dataset services passed concurrent handle queries, fitting, cancellation, flights and independent lifetimes.');
+}
+
 async function check() {
   checkMissingCompiler();
   const executable = buildCore();
@@ -93,10 +347,15 @@ async function check() {
   await assert.rejects(missing.ping(), { code: 'ENOENT' });
   await missing.close();
   await checkCsv(executable);
+  await checkDatasetService(executable);
+  await checkFootprintLod(executable);
+  await checkTimelineMetrics(executable);
+  await checkTrajectoryColumns(executable);
   await checkTrajectory(executable);
   await checkTrajectoryWorker(executable);
   console.log('Native core handshake, ping, EOF shutdown and missing executable checks passed.');
   console.log('Native CSV imports the tracked footprint, combines a photo source and restores cached columns.');
+  console.log('Native footprint LOD matches expected anchors across viewport changes and discards superseded results.');
 }
 
 async function checkTrajectoryWorker(executable) {

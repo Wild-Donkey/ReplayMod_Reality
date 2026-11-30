@@ -1,3 +1,4 @@
+import type { NativeMotionDisplay } from "./trajectoryColumns";
 import type { MotionGpsResult, MotionPoint } from "../../../../packages/media/src/gps-motion";
 
 const POINT_STRIDE = 5;
@@ -8,7 +9,7 @@ export type PackedMotionGpsResult = Omit<MotionGpsResult, "points" | "contextPoi
   altitudePresent: Uint8Array<ArrayBuffer>;
 };
 
-export type MotionGpsWireUpdate = { id: string } & ({ result: PackedMotionGpsResult } | { error: string });
+export type MotionGpsWireUpdate = { id: string } & ({ result: PackedMotionGpsResult | NativeMotionDisplay } | { error: string });
 
 export function packMotionGpsResult({ points, contextPoints, ...summary }: MotionGpsResult): PackedMotionGpsResult {
   const count = points.length + contextPoints.length;

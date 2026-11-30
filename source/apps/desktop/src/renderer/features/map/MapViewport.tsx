@@ -5,15 +5,9 @@ import { AstronomyOverlay } from "../astronomy/AstronomyOverlay";
 import type { AstronomyMapState, ObservationPoint } from "../astronomy/astronomy";
 import type { FootprintDensityData } from "../../render-engine/FootprintDensityPass";
 import { FootprintDensity, footprintRadius } from "./footprintDensity";
-import {
-  FOOTPRINT_BREAK_DURATION,
-  decimateFootprintCoordinates,
-  footprintCoarseTargetPx,
-  footprintMetersPerPixel,
-  medianAnchoredScreenSpacing,
-  selectFootprintLod,
-  type FootprintLod,
-} from "./footprintLod";
+import { FOOTPRINT_BREAK_DURATION } from "../../render-engine/FootprintGeometry";
+import { FootprintLodQueue } from "./FootprintLodQueue";
+import type { FootprintLod } from "../../../shared/footprintLod";
 import { cachedMapRequest, readCached, writeCached } from "../../shared/cache";
 import { AnnotationLabels } from "../annotations/AnnotationLabels";
 import type { AnnotationProject, MapCoordinate } from "../../../../../../packages/data/src";
@@ -86,6 +80,8 @@ const airportGeoJson = (language: MapLanguage): FeatureCollection => {
     })),
   };
 };
+
+let nextFootprintSessionId = 0;
 
 const toMultiPoint = (flatCoordinates: ArrayLike<number>) => {
   const coordinates: [number, number][] = [];
@@ -207,9 +203,6 @@ export function MapViewport({
   const astronomyActive = astronomy !== null;
   const [lightPollutionExposure, setLightPollutionExposure] = useState(defaultLightPollutionExposure);
   const lightPollutionMeter = useRef<LightPollutionMeter>({}).current;
-  const astronomyActiveRef = useRef(astronomyActive);
-  const refreshMapChannels = useRef<(() => void) | null>(null);
-  useEffect(() => { astronomyActiveRef.current = astronomyActive; }, [astronomyActive]);
   const restoreCameraRef = useRef(Boolean(readCached("map-camera", null)));
   const [terrainAppearance,setTerrainAppearance] = useState<TerrainAppearance | null>(null);
   const [elevationUnavailable, setElevationUnavailable] = useState(false);
@@ -292,7 +285,6 @@ export function MapViewport({
       return;
     }
     const channels = new RenderChannelRegistry(scene);
-    refreshMapChannels.current = () => channels.refresh();
     const elevationController = new AbortController();
     mapRef.current = map;
     const publishCamera = () => {
@@ -313,7 +305,7 @@ export function MapViewport({
         onAppearance:setTerrainAppearance,onUnavailable:()=>setElevationUnavailable(true),
         onRaw:raw=>{
           if (!raw || elevationController.signal.aborted) return;
-          channels.register({id:"map/raw-terrain",group:"elevation",setVisible:visible=>raw.setVisible(visible && !astronomyActiveRef.current),dispose:()=>raw.dispose()});
+          channels.register({id:"map/raw-terrain",group:"elevation",setVisible:visible=>raw.setVisible(visible),dispose:()=>raw.dispose()});
         },
       });
       roadOverlay=publicMap.roads;buildingOverlay=publicMap.buildings;
@@ -362,7 +354,6 @@ export function MapViewport({
     return () => {
       stopScrollInput();
       elevationController.abort();
-      refreshMapChannels.current = null;
       channels.destroy();
       map.off("render", hdr.render);
       map.off("move", publishCamera);
@@ -376,17 +367,25 @@ export function MapViewport({
 
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || status !== "ready") return;
-    refreshMapChannels.current?.();
-    if (!astronomyActive) return;
+    if (!map || status !== "ready" || !astronomyActive) return;
     const stopExposure = addLightPollutionLayer(map, setLightPollutionExposure, lightPollutionMeter);
+    // Let terrain show through the light pollution tiles when both are enabled.
+    let opacity: number | undefined;
+    const syncOpacity = () => {
+      const next = scene.current.visibility.elevation ? 0.65 : 1;
+      if (opacity === next) return;
+      map.setPaintProperty(lightPollutionSource, "color-relief-opacity", next);
+      opacity = next;
+    };
+    const unsubscribe = scene.subscribe(syncOpacity);
     return () => {
+      unsubscribe();
       stopExposure();
       if (mapRef.current !== map) return;
       if (map.getLayer(lightPollutionSource)) map.removeLayer(lightPollutionSource);
       if (map.getSource(lightPollutionSource)) map.removeSource(lightPollutionSource);
     };
-  }, [astronomyActive, status, lightPollutionMeter]);
+  }, [astronomyActive, status, lightPollutionMeter, scene]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -490,7 +489,7 @@ export function MapViewport({
     if (!map || status !== "ready") return;
     const applyVisibility = (group: keyof typeof scene.current.visibility) => {
       const visibility = scene.current.visibility;
-      applyMapLayerVisibility(map, astronomyActive ? {...visibility, elevation: false} : visibility, {
+      applyMapLayerVisibility(map, visibility, {
         density: Boolean(footprintDensityRef.current || scene.visuals.current.footprint),
         line: footprintLodRef.current === "line",
         photosInEngine: scene.visuals.current.photos,
@@ -500,7 +499,7 @@ export function MapViewport({
     const disposeStyles = registerStyleRenderChannels(scene, map, "map/style", applyVisibility);
     const disposeVisuals = scene.visuals.subscribe(() => applyVisibility("trajectory"));
     return () => { disposeVisuals(); disposeStyles(); };
-  }, [scene, status, astronomyActive]);
+  }, [scene, status]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -782,18 +781,13 @@ export function MapViewport({
     }
 
     let appliedLod: FootprintLod | null = null;
-    const applyFootprintLod = (lod: FootprintLod) => {
+    const applyFootprintLod = (lod: FootprintLod, coordinates?: Float64Array) => {
+      if (lod === appliedLod && lod !== "coarse") return;
+      const previousLod = appliedLod;
       appliedLod = lod;
       footprintLodRef.current = lod;
       const mode = lod === "line" ? "line" : "points";
-      const displayCoordinates = lod === "coarse"
-        ? decimateFootprintCoordinates(
-            renderedFootprint.coordinates,
-            renderedFootprint.timestamps,
-            footprintCoarseTargetPx(2 * footprintRadius(map.getZoom())) *
-              footprintMetersPerPixel(map.getZoom(), map.getCenter().lat),
-          )
-        : renderedFootprint.coordinates;
+      const displayCoordinates = coordinates ?? renderedFootprint.coordinates;
       setFootprint(previous => previous?.mode === mode && previous.coordinates === displayCoordinates && previous.paths === routePaths
         ? previous : {mode, coordinates: displayCoordinates, paths: routePaths});
 
@@ -802,8 +796,8 @@ export function MapViewport({
         legacyDensity.setMode(mode);
         legacyDensity.setCoordinates(displayCoordinates);
         legacyDensity.setVisible(scene.current.visibility.trajectory && !scene.visuals.current.footprint);
-      } else if (mode === "points") {
-        map.getSource<maplibregl.GeoJSONSource>(FOOTPRINT_SOURCE_ID)?.setData(toMultiPoint(displayCoordinates));
+      } else if (lod === "coarse" || previousLod === "coarse") {
+        map.getSource<maplibregl.GeoJSONSource>(FOOTPRINT_SOURCE_ID)?.setData(coordinates ? toMultiPoint(coordinates) : footprintGeoJson);
       }
       applyMapLayerVisibility(map, scene.current.visibility, {
         density: Boolean(legacyDensity || scene.visuals.current.footprint),
@@ -812,40 +806,58 @@ export function MapViewport({
       }, "trajectory");
     };
 
-    const evaluateFootprintLod = () => {
-      if (!scene.current.visibility.trajectory) return;
-      try {
-        const center = map.getCenter();
-        const bounds = map.getBounds();
-        const medianSpacing = medianAnchoredScreenSpacing(
-          renderedFootprint.coordinates,
-          renderedFootprint.timestamps,
-          map.getZoom(),
-          center.lat,
-          {
-            west: bounds.getWest(),
-            east: bounds.getEast(),
-            south: bounds.getSouth(),
-            north: bounds.getNorth(),
-          },
-        );
-        const lod = selectFootprintLod(
-          footprintLodRef.current,
-          medianSpacing,
-          2 * footprintRadius(map.getZoom()),
-        );
-        // Coarse thinning retargets its spacing to the zoom on every moveend.
-        if (lod !== appliedLod || lod === "coarse") {
-          applyFootprintLod(lod);
-        }
-      } catch (error) {
-        console.error("足迹 LOD 更新失败", error);
+    const desktop = window.replaymod;
+    const sessionId = ++nextFootprintSessionId;
+    let started = false;
+    const queue = desktop?.evaluateFootprintLod && new FootprintLodQueue(async view => {
+      if (pointDataset.nativeDatasetId !== undefined) {
+        return desktop.queryDatasetFootprint(pointDataset.nativeDatasetId, view,
+          flightRouteSegments.map(segment => [segment.startTime, segment.endTime]));
       }
+      if (started) return desktop.evaluateFootprintLod(sessionId, view);
+      started = true;
+      const count = Math.min(renderedFootprint.timestamps.length, Math.floor(renderedFootprint.coordinates.length / 2));
+      const column = (values: ArrayLike<number>, length: number) =>
+        (values instanceof Float64Array ? values : Float64Array.from(values)).subarray(0, length);
+      return desktop.evaluateFootprintLod(sessionId, view, {
+        coordinates: column(renderedFootprint.coordinates, count * 2),
+        timestamps: column(renderedFootprint.timestamps, count),
+      });
+    }, ({lod, coordinates}) => applyFootprintLod(lod, coordinates), error => {
+      desktop.closeFootprintLod(sessionId);
+      console.warn("原生足迹 LOD 更新失败", error);
+    });
+    const evaluateFootprintLod = () => {
+      if (!queue || map.isMoving() || !scene.current.visibility.trajectory) return;
+      const zoom = map.getZoom();
+      const bounds = map.getBounds();
+      queue.request({
+        previous: footprintLodRef.current,
+        zoom,
+        latitude: map.getCenter().lat,
+        diameter: 2 * footprintRadius(zoom),
+        west: bounds.getWest(),
+        east: bounds.getEast(),
+        south: bounds.getSouth(),
+        north: bounds.getNorth(),
+      });
     };
-    if (!scene.current.visibility.trajectory) applyFootprintLod("points");
+    const invalidateLod = () => { queue?.invalidate(); };
+    applyFootprintLod("points");
+    map.on("movestart", invalidateLod);
     map.on("moveend", evaluateFootprintLod);
     const lodChannels = new RenderChannelRegistry(scene);
-    lodChannels.register({id: "map/footprint-lod", group: "trajectory", setVisible: visible => { if (visible) evaluateFootprintLod(); }, dispose: () => { map.off("moveend", evaluateFootprintLod); }});
+    lodChannels.register({
+      id: "map/footprint-lod",
+      group: "trajectory",
+      setVisible: visible => { if (visible) evaluateFootprintLod(); else invalidateLod(); },
+      dispose: () => {
+        map.off("movestart", invalidateLod);
+        map.off("moveend", evaluateFootprintLod);
+        queue?.dispose();
+        if (started) desktop?.closeFootprintLod(sessionId);
+      },
+    });
 
     if (restoreCameraRef.current) {
       restoreCameraRef.current = false;
@@ -876,7 +888,7 @@ export function MapViewport({
 
   useEffect(() => {
     const mapReady = mapRef.current;
-    if (!mapReady || status !== "ready") return;
+    if (!mapReady || status !== "ready" || !flightRoutes.length) return;
     const map = mapReady;
     const mapContainer = map.getContainer();
     const routeOverlay = document.createElement("canvas");
@@ -906,8 +918,10 @@ export function MapViewport({
       if (!routesVisible) return;
       const container = map.getContainer();
       const pixelRatio = window.devicePixelRatio || 1;
-      routeOverlay.width = Math.round(container.clientWidth * pixelRatio);
-      routeOverlay.height = Math.round(container.clientHeight * pixelRatio);
+      const widthPx = Math.round(container.clientWidth * pixelRatio);
+      const heightPx = Math.round(container.clientHeight * pixelRatio);
+      if (routeOverlay.width !== widthPx) routeOverlay.width = widthPx;
+      if (routeOverlay.height !== heightPx) routeOverlay.height = heightPx;
       routeContext.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
       routeContext.clearRect(0, 0, container.clientWidth, container.clientHeight);
       const zoom = map.getZoom();
@@ -964,12 +978,17 @@ export function MapViewport({
       };
       const airportCoordinateKey = ([longitude, latitude]: readonly [number, number]) =>
         `${longitude.toFixed(4)},${latitude.toFixed(4)}`;
+      const project = ([longitude, latitude]: readonly [number, number]) => map.project([longitude, latitude]);
       const visibleAirportTraffic = new Map<string, number>();
       for (const route of flightRoutes) {
-        // 完整弧用于箭头切向；实际描边用两端缩短后的路径。
-        const points = route.map(([longitude, latitude]) => map.project([longitude, latitude]));
         // 起降端都不在当前真实可见地图区时视为过境航线：整条不画。
-        if (!insideView(points[0]) && !insideView(points.at(-1)!)) continue;
+        if (!route.length) continue;
+        const start = project(route[0]);
+        const end = project(route.at(-1)!);
+        if (!insideView(start) && !insideView(end)) continue;
+        // 完整弧用于箭头切向；实际描边用两端缩短后的路径。
+        const points = route.map((coordinate, index) =>
+          index === 0 ? start : index === route.length - 1 ? end : project(coordinate));
         for (const endpoint of [route[0], route.at(-1)!]) {
           const key = airportCoordinateKey(endpoint);
           visibleAirportTraffic.set(key, (visibleAirportTraffic.get(key) ?? 0) + 1);
@@ -1338,10 +1357,10 @@ export function MapViewport({
       <div ref={containerRef} className={astronomyActive ? "map-container astronomy-basemap" : "map-container"} />
       {astronomy && status === "ready" && mapRef.current && <AstronomyOverlay map={mapRef.current} state={astronomy} exposure={lightPollutionExposure} meter={lightPollutionMeter}/>}
       {/* Labels must share the map's gesture container so wheel/drag events reach its handlers. */}
-      {!astronomyActive && status === "ready" && mapRef.current && createPortal(<AnnotationLabels
+      {status === "ready" && mapRef.current && createPortal(<AnnotationLabels
         map={mapRef.current}
         scene={scene}
-        drawing={drawMode !== "select"}
+        drawing={astronomyActive || drawMode !== "select"}
         onSelect={onAnnotationSelect}
       />, mapRef.current.getCanvasContainer())}
 

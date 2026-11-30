@@ -30,15 +30,6 @@ export function terrainLuminance(height: number, exposure: number, headroom: num
   const limit = Math.max(1, headroom);
   return limit * (1 - Math.exp(-elevationRadiance(height) * 2 ** exposure / limit));
 }
-export function decodeElevation(rgba: Uint8ClampedArray) {
-  const heights = new Float32Array(rgba.length / 4);
-  for (let i = 0; i < heights.length; i++) {
-    const offset = i * 4;
-    heights[i] = (rgba[offset] * 65536 + rgba[offset + 1] * 256 + rgba[offset + 2]) * 0.1 - 10000;
-  }
-  return heights;
-}
-
 export type TerrainRange = readonly [number, number];
 export interface TerrainAppearance {
   land: TerrainRange | null;

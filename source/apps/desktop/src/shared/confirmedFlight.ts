@@ -30,13 +30,17 @@ export interface ConfirmedFlightsFile {
   readonly screening?: FlightScreeningCache;
 }
 
+export type FlightGroundResume = Pick<FlightScreeningCache,
+  "pointCount" | "datasetStartTime" | "throughTimestamp" | "nativeGround" | "updatedAt">;
+
 export interface FlightScreeningCache {
   readonly datasetStartTime: number;
   readonly pointCount: number;
   readonly throughTimestamp: number;
   readonly throughDay: string;
   readonly updatedAt: string;
-  readonly groundElevations: readonly number[];
+  readonly groundElevations?: readonly number[];
+  readonly nativeGround?: true;
   /** 已完成时间水位线之前的候选航班，供真正增量合并。 */
   readonly candidates?: readonly unknown[];
   /** 历史候选航班已合并到的时间；可落后于高程采样水位线。 */

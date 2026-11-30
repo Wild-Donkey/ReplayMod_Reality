@@ -2,6 +2,10 @@ import type { ExpressionSpecification, LayerSpecification, Map } from "maplibre-
 
 // Public cartography is achromatic. Colour is reserved for user-owned data.
 export const BUILDING_HEIGHT_SCALE = 10;
+export const BUILDING_OPACITY_STOPS = [
+  [0, 0.04], [30, 0.07], [100, 0.12], [300, 0.22], [600, 0.34],
+  [1200, 0.48], [2500, 0.62], [5000, 0.74], [9000, 0.82],
+] as const;
 export const ROAD_OPACITY_SCALE = 0.36;
 
 type RoadLevel = 1 | 2 | 3 | 4 | 5;
@@ -118,15 +122,7 @@ export const buildingHeight: ExpressionSpecification = [
 // farther toward white. Buildings deliberately do not enter terrain metering.
 export const buildingOpacity: ExpressionSpecification = [
   "interpolate", ["linear"], ["*", buildingHeight, BUILDING_HEIGHT_SCALE],
-  0, 0.04,
-  30, 0.07,
-  100, 0.12,
-  300, 0.22,
-  600, 0.34,
-  1200, 0.48,
-  2500, 0.62,
-  5000, 0.74,
-  9000, 0.82,
+  ...BUILDING_OPACITY_STOPS.flat(),
 ];
 
 // Store the final opacity in the red channel of an opaque mask. Overlapping
@@ -136,6 +132,8 @@ export const buildingMaskPaint = {
   "fill-opacity": 1,
   "fill-antialias": false,
 } as const;
+
+export const BUILDING_MIN_ZOOM = 7;
 
 export function addElevationBuildings(map: Map) {
   const layers = map.getStyle().layers ?? [];
@@ -155,7 +153,7 @@ export function addElevationBuildings(map: Map) {
     // Keep one continuous vector layer across the zoom range. Inheriting the
     // provider style's minzoom/filter creates the exact one-level hole where
     // buildings disappear even though the source still has usable geometry.
-    minzoom: 7,
+    minzoom: BUILDING_MIN_ZOOM,
     paint: buildingMaskPaint,
   }, firstSymbol);
   return true;

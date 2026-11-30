@@ -1,3 +1,4 @@
+import type { NativeMotionDisplay } from "./trajectoryColumns";
 import type { MediaSource } from "../../../../packages/media/src/types";
 
 export const ALIGN_MEDIA_CHANNEL = "media:apply-time-alignment";
@@ -27,12 +28,12 @@ export const POST_GPS_CHANNEL = "media:post-gps";
 export const GPS_RESULT_CHANNEL = "media:gps-result";
 export const GPS_PROGRESS_CHANNEL = "media:gps-progress";
 export type MotionGpsProgress = {readonly id: string; readonly completed: number; readonly total: number};
-export interface MotionGpsRequest extends MediaAlignmentRequest {
-  points: readonly import("../../../../packages/media/src/gps-motion").MotionPoint[];
+export type MotionGpsRequest = MediaAlignmentRequest & {
   precision?: "preview" | "export";
   sampleRateHz?: number;
-}
+} & ({datasetId: number} | {points: readonly import("../../../../packages/media/src/gps-motion").MotionPoint[]});
+export type AppliedMotionResult = import("../../../../packages/media/src/gps-motion").MotionGpsResult | NativeMotionDisplay;
 export type {MotionGpsResult} from "../../../../packages/media/src/gps-motion";
 export type MotionGpsUpdate = {id: string} & (
-  {result: import("../../../../packages/media/src/gps-motion").MotionGpsResult} | {error: string}
+  {result: AppliedMotionResult} | {error: string}
 );

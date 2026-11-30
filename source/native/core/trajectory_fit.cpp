@@ -1,4 +1,6 @@
 #include "trajectory_fit.h"
+#include "location_dataset.h"
+#include "trajectory_columns.h"
 #include "trajectory_seed.h"
 #include "trajectory_solver.h"
 
@@ -27,6 +29,50 @@ struct Calibration { double sign; double offset; double weight; };
 struct Basis { std::size_t index; std::array<double, 4> weights; std::array<double, 4> derivative; };
 
 double wrap(double angle) { return std::atan2(std::sin(angle), std::cos(angle)); }
+
+std::optional<double> nearest_yaw(const std::vector<Attitude>& attitude, double time) {
+    auto right = std::lower_bound(attitude.begin(), attitude.end(), time,
+                                  [](const Attitude& sample, double t) { return sample.time < t; });
+    if (right == attitude.end()) --right;
+    const auto left = right == attitude.begin() ? right : right - 1;
+    const auto nearest = std::abs(left->time - time) <= std::abs(right->time - time) ? left : right;
+    if (std::abs(nearest->time - time) > .25) return {};
+    return nearest->yaw;
+}
+
+using FittedPoint = std::array<double, 5>;
+
+// Calibrate the camera mounting against the fitted course once, then use
+// only the nearest measured attitude for each output heading.
+std::optional<Calibration> calibrate_output_heading(const std::vector<FittedPoint>& points,
+    std::size_t first, std::size_t end, const std::vector<Attitude>& attitude, double start) {
+    if (attitude.size() < 2 || end - first < 2) return {};
+    std::array<double, 2> x{}, y{}, weights{};
+    for (auto index = first + 1; index + 1 < end; ++index) {
+        const auto& previous = points[index - 1];
+        const auto& point = points[index];
+        const auto& next = points[index + 1];
+        const auto yaw = nearest_yaw(attitude, point[0] - start);
+        if (!yaw) continue;
+        const auto dt = next[0] - previous[0];
+        const auto east = wrap((next[1] - previous[1]) * radians) * 6371000 * std::cos(point[2] * radians);
+        const auto north = (next[2] - previous[2]) * radians * 6371000;
+        const auto speed = std::hypot(east, north) / std::max(dt, .001);
+        if (speed < .75) continue;
+        const auto course = std::atan2(east, north);
+        const auto weight = std::min(speed, 20.) * dt;
+        for (int i = 0; i < 2; ++i) {
+            const auto offset = course - (i ? 1 : -1) * *yaw;
+            x[i] += std::cos(offset) * weight;
+            y[i] += std::sin(offset) * weight;
+            weights[i] += weight;
+        }
+    }
+    const auto agreement = [&](int i) { return std::hypot(x[i], y[i]) / std::max(weights[i], 1e-9); };
+    const int index = agreement(1) > agreement(0) + .03 ? 1 : 0;
+    if (agreement(index) < .65) return {};
+    return Calibration{index ? 1. : -1., std::atan2(y[index], x[index]), weights[index]};
+}
 
 template<class T>
 auto upper(const std::vector<T>& points, double time) {
@@ -172,24 +218,24 @@ Window fit_window(double start, double end, const std::vector<Fix>& anchors,
 }
 
 template<std::size_t N>
-bool read_numbers(std::array<double,N>& numbers) {
-    return bool(std::cin.read(reinterpret_cast<char*>(numbers.data()), sizeof(double)*N));
+bool read_numbers(std::istream& input, std::array<double,N>& numbers) {
+    return bool(input.read(reinterpret_cast<char*>(numbers.data()), sizeof(double)*N));
 }
 
 template<std::size_t N>
-void write_numbers(const std::array<double,N>& numbers) {
-    std::cout.write(reinterpret_cast<const char*>(numbers.data()), sizeof(double)*N);
+void write_numbers(std::ostream& output, const std::array<double,N>& numbers) {
+    output.write(reinterpret_cast<const char*>(numbers.data()), sizeof(double)*N);
 }
 
 bool valid_count(double count, double limit) {
     return count >= 1 && count <= limit && count == std::floor(count);
 }
 
-bool read_fixes(std::vector<GpsFix>& fixes, std::size_t count) {
+bool read_fixes(std::istream& input, std::vector<GpsFix>& fixes, std::size_t count) {
     fixes.reserve(count);
     for (std::size_t i = 0; i < count; ++i) {
         std::array<double,5> row;
-        if (!read_numbers(row) || !std::isfinite(row[0]) || !std::isfinite(row[1]) || !std::isfinite(row[2]) ||
+        if (!read_numbers(input, row) || !std::isfinite(row[0]) || !std::isfinite(row[1]) || !std::isfinite(row[2]) ||
             std::abs(row[1]) > 180 || std::abs(row[2]) > 90 ||
             (i && row[0] <= fixes.back().time)) return false;
         fixes.push_back({row[0],row[1],row[2],row[3],row[4]});
@@ -198,30 +244,38 @@ bool read_fixes(std::vector<GpsFix>& fixes, std::size_t count) {
 }
 } // namespace
 
-int fit_trajectory_stream() {
-    const unsigned short endian = 1;
-    if (sizeof(double) != 8 || !std::numeric_limits<double>::is_iec559 ||
-        *reinterpret_cast<const unsigned char*>(&endian) != 1) return 3;
-#ifdef _WIN32
-    if (_setmode(_fileno(stdin),_O_BINARY) == -1 || _setmode(_fileno(stdout),_O_BINARY) == -1) return 1;
-#endif
-    std::ios::sync_with_stdio(false);
+int fit_trajectory(std::istream& input, std::ostream& output, const LocationColumns* source,
+                   const std::function<bool(std::size_t, std::size_t)>& progress) {
     std::array<double, 5> header;
-    if (!read_numbers(header)) return 2;
+    if (!read_numbers(input, header)) return 2;
     const auto [version,first_time,end,rate,anchor_count] = header;
     const double start = first_time, duration = end-start;
-    if (version != 2 || !std::isfinite(start) || !(duration > 0 && duration <= 49992) ||
-        !valid_count(rate,60) || !valid_count(anchor_count,100000)) return 2;
+    if (version != 3 || !std::isfinite(start) || !(duration > 0 && duration <= 49992) ||
+        !valid_count(rate,60) || (!source && !valid_count(anchor_count,100000))) return 2;
     std::vector<GpsFix> fixes;
-    if (!read_fixes(fixes,static_cast<std::size_t>(anchor_count))) return 2;
+    if (source) {
+        const auto range = trajectory_input_range(source->timestamps, start, duration);
+        if (range[1] - range[0] > 100000) return 2;
+        for (auto index = static_cast<std::size_t>(range[0]); index < range[1]; ++index) {
+            const auto time = source->timestamps[index] / 1000;
+            if (!fixes.empty() && time <= fixes.back().time) continue;
+            // The media alignment fit has always used position-only GPS fixes.
+            fixes.push_back({time, source->coordinates[index * 2], source->coordinates[index * 2 + 1], 0, 0});
+        }
+        if (fixes.empty()) return 3;
+    } else if (!read_fixes(input, fixes, static_cast<std::size_t>(anchor_count))) return 2;
     std::vector<Attitude> attitude;
-    std::array<double,2> row;
-    while (read_numbers(row)) {
-        if (attitude.size() == 4'000'000 || !std::isfinite(row[0]) || !std::isfinite(row[1]) ||
-            (!attitude.empty() && row[0] < attitude.back().time)) return 2;
-        attitude.push_back({row[0],row[1]});
+    std::array<double,5> orientation;
+    for (std::size_t count = 0; read_numbers(input, orientation); ++count) {
+        if (count == 4'000'000) return 2;
+        const auto [time,w,x,y,z] = orientation;
+        const auto length = std::hypot(std::hypot(w,x), std::hypot(y,z));
+        if (!(length > 1e-8) || !std::isfinite(length) || !std::isfinite(time)) continue;
+        attitude.push_back({time,std::atan2(2*(w*z+x*y),length*length-2*(y*y+z*z))});
     }
-    if (!std::cin.eof() || std::cin.gcount() != 0) return 2;
+    if (!input.eof() || input.gcount() != 0) return 2;
+    std::stable_sort(attitude.begin(), attitude.end(),
+                     [](const Attitude& a, const Attitude& b) { return a.time < b.time; });
 
     GpsSeeds baseline;
     if (!build_gps_seeds(fixes,start,end,baseline)) return 3;
@@ -248,16 +302,16 @@ int fit_trajectory_stream() {
         const double right = std::min(left+300,tail);
         windows.push_back(fit_window(left,right,anchors,seeds,attitude));
         constraints += windows.back().constraints;
-        std::clog << "progress " << windows.size() << ' ' << total_windows << std::endl;
+        if (progress && !progress(windows.size(), total_windows)) return 4;
         if (right == tail) break;
     }
     const auto steps = static_cast<int>(std::ceil(duration*rate));
     const auto context_steps = static_cast<int>(context_seconds*rate);
-    write_numbers(std::array<double,8>{2,static_cast<double>(steps+1),static_cast<double>(2*context_steps),
+    write_numbers(output, std::array<double,8>{3,static_cast<double>(steps+1),static_cast<double>(2*context_steps),
                   static_cast<double>(windows.size()),static_cast<double>(constraints),
                   static_cast<double>(baseline.corrected),static_cast<double>(baseline.smoothed),static_cast<double>(baseline.bridged)});
     std::size_t window = 0;
-    const auto write_point = [&](double time) {
+    const auto sample_point = [&](double time) -> FittedPoint {
         while (window+1 < windows.size() && time >= windows[window].end) ++window;
         const auto& current = windows[window];
         auto [east,north] = current.at(time);
@@ -268,12 +322,42 @@ int fit_trajectory_stream() {
             east += weight*(position[0]-east); north += weight*(position[1]-north);
         }
         const auto seed = seed_at(seeds,time);
-        write_numbers(std::array<double,5>{start+time,wrap((longitude+east/longitude_scale)*radians)/radians,
-                      std::clamp(latitude+north/metres,-90.,90.),seed.altitude,seed.has_altitude});
+        return {start+time,wrap((longitude+east/longitude_scale)*radians)/radians,
+                std::clamp(latitude+north/metres,-90.,90.),seed.altitude,seed.has_altitude};
     };
-    for (int step = 0; step < context_steps; ++step) write_point(-context_seconds+step/rate);
-    for (int step = 0; step <= steps; ++step) write_point(duration*step/steps);
-    for (int step = 1; step <= context_steps; ++step) write_point(duration+step/rate);
-    std::cout.flush();
-    return std::cout ? 0 : 1;
+    const auto write_point = [&](const FittedPoint& point, const std::optional<Calibration>& heading) {
+        const auto yaw = heading ? nearest_yaw(attitude, point[0] - start) : std::nullopt;
+        const auto degrees = yaw ? std::fmod(wrap(heading->sign * *yaw + heading->offset) / radians + 360, 360.)
+                                 : std::numeric_limits<double>::quiet_NaN();
+        write_numbers(output, std::array<double,6>{point[0],point[1],point[2],point[3],point[4],degrees});
+    };
+    std::vector<FittedPoint> points;
+    if (attitude.size() >= 2) points.reserve(steps + 1 + 2 * context_steps);
+    const auto emit = [&](double time) {
+        const auto point = sample_point(time);
+        if (attitude.size() >= 2) points.push_back(point);
+        else write_point(point, {});
+    };
+    for (int step = 0; step < context_steps; ++step) emit(-context_seconds+step/rate);
+    for (int step = 0; step <= steps; ++step) emit(duration*step/steps);
+    for (int step = 1; step <= context_steps; ++step) emit(duration+step/rate);
+    if (!points.empty()) {
+        const auto heading = calibrate_output_heading(points, context_steps, context_steps + steps + 1, attitude, start);
+        for (const auto& point : points) write_point(point, heading);
+    }
+    return output ? 0 : 1;
+}
+
+int fit_trajectory_stream() {
+    const unsigned short endian = 1;
+    if (sizeof(double) != 8 || !std::numeric_limits<double>::is_iec559 ||
+        *reinterpret_cast<const unsigned char*>(&endian) != 1) return 3;
+#ifdef _WIN32
+    if (_setmode(_fileno(stdin),_O_BINARY) == -1 || _setmode(_fileno(stdout),_O_BINARY) == -1) return 1;
+#endif
+    std::ios::sync_with_stdio(false);
+    return fit_trajectory(std::cin, std::cout, nullptr, [](std::size_t done, std::size_t total) {
+        std::clog << "progress " << done << ' ' << total << std::endl;
+        return true;
+    });
 }

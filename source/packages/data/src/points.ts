@@ -20,6 +20,8 @@ export interface HeadingSamples {
 }
 
 export interface PointDataset extends PositionSamples {
+  /** Identifier for the canonical data in the native dataset service. */
+  readonly nativeDatasetId?: number;
   readonly sourceName: string;
   readonly photoCoordinates: NumericColumn;
   readonly photoTimestamps: NumericColumn;

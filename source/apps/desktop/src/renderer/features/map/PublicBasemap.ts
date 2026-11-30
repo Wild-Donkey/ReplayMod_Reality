@@ -6,7 +6,7 @@ import {addUrbanTransitLayers} from "./transitStyle";
 import {applyMapLanguage} from "./mapLanguage";
 import {RoadOverlay} from "./RoadOverlay";
 import {BuildingHeightOverlay} from "./BuildingHeightOverlay";
-import {addElevationGlass} from "./elevation";
+import {addElevationGlass,TerrainGPUError} from "./elevation";
 import type {RawTerrain} from "./RawTerrain";
 import type {TerrainAppearance} from "./terrainExposure";
 
@@ -41,6 +41,7 @@ export function createPublicBasemap(map: GLMap, key: string, signal: AbortSignal
   }).catch(error=>{
     if(signal.aborted)return;
     options.onUnavailable?.();
+    if (error instanceof TerrainGPUError) throw error;
     for(const layer of surfaces) {
       if ("source-layer" in layer && layer["source-layer"] === "building") continue;
       map.setLayoutProperty(layer.id,"visibility",layer.layout?.visibility ?? "visible");

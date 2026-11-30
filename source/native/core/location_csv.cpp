@@ -1,4 +1,5 @@
 #include "location_csv.h"
+#include "location_dataset.h"
 
 #include <algorithm>
 #include <cmath>
@@ -47,7 +48,7 @@ std::int32_t photo_coordinate(double value) {
     return static_cast<std::int32_t>(std::lround(value * 1'000'000));
 }
 
-struct Dataset {
+struct CsvRows {
     std::vector<Point> footprint, photos;
     std::unordered_map<PhotoKey, std::size_t, PhotoKeyHash> photo_indices;
     std::size_t skipped = 0;
@@ -99,7 +100,7 @@ double number(std::string_view field) {
 void write_number(double value) {
     std::cout.write(reinterpret_cast<const char*>(&value), sizeof(value));
 }
-bool load_csv(const std::string& filename, bool force_photo, Dataset& dataset) {
+bool load_csv(const std::string& filename, bool force_photo, CsvRows& dataset) {
     std::ifstream input(std::filesystem::u8path(filename), std::ios::binary);
     std::string line;
     if (!std::getline(input, line)) return false;
@@ -142,6 +143,136 @@ bool load_csv(const std::string& filename, bool force_photo, Dataset& dataset) {
 }
 } // namespace
 
+void LocationColumns::reserve(std::size_t count) {
+    timestamps.reserve(count);
+    coordinates.reserve(count * 2);
+    altitudes.reserve(count);
+}
+
+void LocationColumns::append(double timestamp, double longitude, double latitude, double altitude) {
+    timestamps.push_back(timestamp);
+    coordinates.push_back(longitude);
+    coordinates.push_back(latitude);
+    altitudes.push_back(altitude);
+}
+
+const LocationColumns& LocationDataset::timeline() const {
+    if (!mixed_timeline.timestamps.empty()) return mixed_timeline;
+    return footprint.timestamps.empty() ? photos : footprint;
+}
+
+namespace {
+void build_mixed_timeline(LocationDataset& dataset) {
+    const auto& ground = dataset.footprint;
+    const auto& photos = dataset.photos;
+    if (ground.timestamps.empty() || photos.timestamps.empty()) return;
+    auto& timeline = dataset.mixed_timeline;
+    timeline.reserve(ground.timestamps.size() + photos.timestamps.size());
+    std::size_t g = 0, p = 0;
+    while (g < ground.timestamps.size() || p < photos.timestamps.size()) {
+        const bool take_ground = g < ground.timestamps.size() &&
+            (p == photos.timestamps.size() || ground.timestamps[g] <= photos.timestamps[p]);
+        const auto& columns = take_ground ? ground : photos;
+        const auto i = take_ground ? g++ : p++;
+        timeline.append(columns.timestamps[i], columns.coordinates[2 * i], columns.coordinates[2 * i + 1],
+                        columns.altitudes[i]);
+    }
+}
+
+template<class Values>
+bool read_snapshot(std::istream& input, Values& values) {
+    return bool(input.read(reinterpret_cast<char*>(values.data()), sizeof(typename Values::value_type) * values.size()));
+}
+
+template<class Values>
+void write_snapshot(std::ostream& output, const Values& values) {
+    output.write(reinterpret_cast<const char*>(values.data()), sizeof(typename Values::value_type) * values.size());
+}
+} // namespace
+
+std::shared_ptr<LocationDataset> load_location_dataset(const std::string& footprint, const std::string& photos) {
+    CsvRows rows;
+    if (!load_csv(footprint, false, rows) || (!photos.empty() && !load_csv(photos, true, rows)) ||
+        (rows.footprint.empty() && rows.photos.empty())) return {};
+    const auto by_time = [](const auto& a, const auto& b) { return a.time < b.time; };
+    std::stable_sort(rows.footprint.begin(), rows.footprint.end(), by_time);
+    std::stable_sort(rows.photos.begin(), rows.photos.end(), by_time);
+
+    auto dataset = std::make_shared<LocationDataset>();
+    dataset->skipped = rows.skipped;
+    dataset->bounds = {rows.west, rows.south, rows.east, rows.north};
+    dataset->time_bounds = {rows.start, rows.end};
+    const auto append = [](LocationColumns& columns, const Point& point) {
+        columns.append(point.time, point.lon, point.lat, point.altitude);
+    };
+    dataset->footprint.reserve(rows.footprint.size());
+    for (const auto& point : rows.footprint) append(dataset->footprint, point);
+    dataset->photos.reserve(rows.photos.size());
+    for (const auto& point : rows.photos) append(dataset->photos, point);
+
+    build_mixed_timeline(*dataset);
+    return dataset;
+}
+
+std::shared_ptr<LocationDataset> read_location_snapshot(const std::string& filename) {
+    if (filename.empty()) return {};
+    std::ifstream input(std::filesystem::u8path(filename), std::ios::binary);
+    std::array<char, 8> magic{};
+    std::array<double, 9> header{};
+    if (!read_snapshot(input, magic) || std::string_view(magic.data(), magic.size()) != "RMRCOL01" ||
+        !read_snapshot(input, header)) return {};
+    const auto [ground, photos, skipped, west, south, east, north, start, end] = header;
+    if (!(ground >= 0 && photos >= 0 && ground == std::floor(ground) && photos == std::floor(photos) &&
+          ground + photos >= 1 && ground + photos <= max_points && skipped >= 0 && skipped == std::floor(skipped) &&
+          std::isfinite(skipped) && skipped < 9'007'199'254'740'991. && std::isfinite(start) && std::isfinite(end) &&
+          start <= end && west >= -180 && west <= east && east <= 180 && south >= -90 && south <= north && north <= 90)) return {};
+    auto dataset = std::make_shared<LocationDataset>();
+    dataset->skipped = static_cast<std::size_t>(skipped);
+    dataset->bounds = {west, south, east, north};
+    dataset->time_bounds = {start, end};
+    const auto load = [&](LocationColumns& columns, double count) {
+        columns.timestamps.resize(static_cast<std::size_t>(count));
+        columns.coordinates.resize(columns.timestamps.size() * 2);
+        columns.altitudes.resize(columns.timestamps.size());
+        return read_snapshot(input, columns.timestamps) && read_snapshot(input, columns.coordinates) &&
+            read_snapshot(input, columns.altitudes) &&
+            std::all_of(columns.timestamps.begin(), columns.timestamps.end(), [](double time){ return std::isfinite(time); }) &&
+            std::is_sorted(columns.timestamps.begin(), columns.timestamps.end()) &&
+            std::all_of(columns.coordinates.begin(), columns.coordinates.end(), [](double coordinate){ return std::isfinite(coordinate); });
+    };
+    if (!load(dataset->footprint, ground) || !load(dataset->photos, photos) ||
+        input.peek() != std::char_traits<char>::eof()) return {};
+    build_mixed_timeline(*dataset);
+    return dataset;
+}
+
+bool write_location_snapshot(const std::string& filename, const LocationDataset& dataset) {
+    if (filename.empty()) return false;
+    const auto target = std::filesystem::u8path(filename);
+    auto temporary = target;
+    temporary += ".tmp";
+    std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+    if (!output) return false;
+    output.write("RMRCOL01", 8);
+    write_snapshot(output, std::array<double, 9>{
+        double(dataset.footprint.timestamps.size()), double(dataset.photos.timestamps.size()), double(dataset.skipped),
+        dataset.bounds[0], dataset.bounds[1], dataset.bounds[2], dataset.bounds[3], dataset.time_bounds[0], dataset.time_bounds[1],
+    });
+    for (const auto* columns : {&dataset.footprint, &dataset.photos}) {
+        write_snapshot(output, columns->timestamps);
+        write_snapshot(output, columns->coordinates);
+        write_snapshot(output, columns->altitudes);
+    }
+    output.close();
+    std::error_code error;
+    if (output) {
+        std::filesystem::rename(temporary, target, error);
+        if (!error) return true;
+    }
+    std::filesystem::remove(temporary, error);
+    return false;
+}
+
 int import_location_csv() {
     static_assert(sizeof(double) == 8 && std::numeric_limits<double>::is_iec559);
 #ifdef _WIN32
@@ -150,19 +281,18 @@ int import_location_csv() {
     std::string footprint, photos;
     if (!std::getline(std::cin, footprint) || footprint.empty()) return 1;
     std::getline(std::cin, photos);
-    Dataset dataset;
-    if (!load_csv(footprint, false, dataset) || (!photos.empty() && !load_csv(photos, true, dataset)) ||
-        (dataset.footprint.empty() && dataset.photos.empty())) return 3;
-    const auto by_time = [](const auto& a, const auto& b) { return a.time < b.time; };
-    std::stable_sort(dataset.footprint.begin(), dataset.footprint.end(), by_time);
-    std::stable_sort(dataset.photos.begin(), dataset.photos.end(), by_time);
+    const auto dataset = load_location_dataset(footprint, photos);
+    if (!dataset) return 3;
     std::cout.write("RMRCSV02", 8);
-    for (double value : {static_cast<double>(dataset.footprint.size()), static_cast<double>(dataset.photos.size()),
-                         static_cast<double>(dataset.skipped), dataset.west, dataset.south, dataset.east,
-                         dataset.north, dataset.start, dataset.end}) write_number(value);
-    for (const auto* series : {&dataset.footprint, &dataset.photos}) {
-        for (const auto& point : *series) {
-            for (double value : {point.time, point.lon, point.lat, point.altitude}) write_number(value);
+    for (const auto value : {double(dataset->footprint.timestamps.size()), double(dataset->photos.timestamps.size()),
+                            double(dataset->skipped), dataset->bounds[0], dataset->bounds[1], dataset->bounds[2],
+                            dataset->bounds[3], dataset->time_bounds[0], dataset->time_bounds[1]}) write_number(value);
+    for (const auto* series : {&dataset->footprint, &dataset->photos}) {
+        for (std::size_t i = 0; i < series->timestamps.size(); ++i) {
+            write_number(series->timestamps[i]);
+            write_number(series->coordinates[2 * i]);
+            write_number(series->coordinates[2 * i + 1]);
+            write_number(series->altitudes[i]);
         }
     }
     std::cout.flush();

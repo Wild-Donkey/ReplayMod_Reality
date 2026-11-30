@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { PointDataset } from "../../../../../../packages/data/src";
 import type { MediaSource } from "../../../../../../packages/media/src";
-import type { MediaAlignmentResult, MotionGpsProgress, MotionGpsResult } from "../../../shared/mediaAlignment";
+import type { MediaAlignmentResult, MotionGpsProgress, AppliedMotionResult } from "../../../shared/mediaAlignment";
 import { alignedMediaStart, normalizeAlignmentSeconds, validAlignmentOffset } from "../../../shared/mediaAlignment";
 import { formatMediaTime } from "../../shared/mediaTimeDisplay";
 import { motionInputPoints } from "./processedTrajectory";
@@ -16,7 +16,7 @@ function errorText(error: unknown) {
 export function MediaAlignmentPanel({source, dataset, active, onPreviewOffsetChange, onAligned, onProcessed}: {
   source: MediaSource; dataset: PointDataset | null; active: boolean;
   onPreviewOffsetChange: (offsetSeconds: number) => void;
-  onAligned: (source: MediaSource) => void; onProcessed: (result: MotionGpsResult | null) => void;
+  onAligned: (source: MediaSource) => void; onProcessed: (result: AppliedMotionResult | null) => void;
 }) {
   const [offset, setOffset] = useState("0");
   const [sliderBase, setSliderBase] = useState(0);
@@ -28,7 +28,7 @@ export function MediaAlignmentPanel({source, dataset, active, onPreviewOffsetCha
   const [gpsError, setGpsError] = useState("");
   const [error, setError] = useState("");
   const [result, setResult] = useState<MediaAlignmentResult | null>(null);
-  const [gpsResult, setGpsResult] = useState<MotionGpsResult | null>(null);
+  const [gpsResult, setGpsResult] = useState<AppliedMotionResult | null>(null);
   const requestedOffset = useRef<number | null>(0);
   const optimizationOffset = useRef<number | null>(null);
   const mounted = useRef(true);
@@ -72,7 +72,7 @@ export function MediaAlignmentPanel({source, dataset, active, onPreviewOffsetCha
     }
     const id = crypto.randomUUID();
     const onCompleted = onProcessedRef.current;
-    let posted = false;
+    let posted = false, current = true;
     setProcessing(true);
     const unsubscribeProgress = bridge.onMediaGpsProgress?.(update => {
       if (update.id === id && requestedOffset.current === value) setGpsProgress(update);
@@ -86,18 +86,22 @@ export function MediaAlignmentPanel({source, dataset, active, onPreviewOffsetCha
         onCompleted(update.result);
       }
     });
-    const timer = window.setTimeout(() => {
+    const timer = window.setTimeout(async () => {
       if (requestedOffset.current !== value) return;
       try {
-        const points = motionInputPoints(dataset, previewStart, source.durationSeconds ?? 0);
-        bridge.postMediaGps(id, {sourcePath: source.sourcePath, creationTimeSeconds: start, offsetSeconds: value, points, precision: "preview"});
+        const input = dataset.nativeDatasetId === undefined
+          ? {points: await motionInputPoints(dataset, previewStart, source.durationSeconds ?? 0)}
+          : {datasetId: dataset.nativeDatasetId};
+        if (!current || requestedOffset.current !== value) return;
+        bridge.postMediaGps(id, {...input, sourcePath: source.sourcePath, creationTimeSeconds: start,
+          offsetSeconds: value, precision: "preview"});
         posted = true;
       } catch (error) {
-        setGpsError(errorText(error));
-        setProcessing(false);
+        if (current) { setGpsError(errorText(error)); setProcessing(false); }
       }
     }, 120);
     return () => {
+      current = false;
       window.clearTimeout(timer);
       unsubscribe();
       unsubscribeProgress?.();

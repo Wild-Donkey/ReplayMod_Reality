@@ -6,7 +6,7 @@ export interface NativeJobProgress {
   readonly total: number;
 }
 
-export function runNativeBinaryJob(executable: string, command: string, input: Buffer | string, options: {
+export function runNativeBinaryJob(executable: string, command: string, input: Buffer | string | readonly Buffer[], options: {
   maxBytes: number;
   exactBytes?: number;
   signal?: AbortSignal;
@@ -76,6 +76,11 @@ export function runNativeBinaryJob(executable: string, command: string, input: B
       else if (code === 0 && (output === undefined || received === output.length)) resolve(output ?? Buffer.concat(chunks, received));
       else reject(new Error(`Native job ${command} exited (${signal ?? code}, ${received} bytes)`));
     });
-    child.stdin.end(input);
+    if (typeof input === "string" || Buffer.isBuffer(input)) {
+      child.stdin.end(input);
+    } else {
+      for (const part of input) child.stdin.write(part);
+      child.stdin.end();
+    }
   });
 }

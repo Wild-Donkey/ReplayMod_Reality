@@ -8,9 +8,15 @@ import type { TrajectoryWorkerInput, TrajectoryWorkerOutput } from "./trajectory
 import { Worker } from "node:worker_threads";
 import { killChildren, stopChildren } from "../../../../packages/media/src/childProcesses";
 import { installShutdown } from "./shutdown";
-import { NativeCore } from "./nativeCore";
+import { processNativeTrajectoryColumns } from "./nativeTrajectoryColumns";
+import type { TrajectoryColumnQuery } from "../shared/trajectoryColumns";
+import { NativeTimelineMetrics } from "./nativeTimelineMetrics";
+import type { TimelineMetricDataset, TimelineMetricQuery } from "../shared/timelineMetrics";
+import { detectNativeFlights } from "./nativeFlightDetection";
+import { NativeFootprintLod } from "./nativeFootprintLod";
+import { CLOSE_FOOTPRINT_LOD_CHANNEL, FOOTPRINT_LOD_CHANNEL, type FootprintLodSamples, type FootprintLodView } from "../shared/footprintLod";
 import { restorePointColumns } from "./restorePointColumns";
-import { readNativeLocationCsv } from "./nativeLocationCsv";
+import { encodeFlightGroundSnapshot, NativeDatasets } from "./nativeDatasets";
 import {restoreDataset,resolveDatasetSource} from "./restoreDataset";
 import {LocalSpeech} from "./localSpeech";
 import { renderAudioEdit, saveRecordedAudio } from "../../../../packages/media/src/audio-edit";
@@ -33,7 +39,7 @@ import { installScrollInput } from "./scrollInput";
 import { MENU_ACTION_CHANNEL, MENU_STATE_CHANNEL, type MenuAction, type MenuState } from "../shared/menu";
 import { buildAirportNameZhQueryUrl, pickChineseNameFromCsv } from "../shared/airportNameZh";
 import { MapResources } from "./mapResources";
-import type { ConfirmedFlightRecord, ConfirmedFlightsFile, FlightScreeningCache } from "../shared/confirmedFlight";
+import type { ConfirmedFlightRecord, ConfirmedFlightsFile, FlightGroundResume, FlightScreeningCache } from "../shared/confirmedFlight";
 import { defaultUserArchive, type UserArchive } from "../shared/userArchive";
 import path from "node:path";
 import type { PointDataset } from "../../../../packages/data/src";
@@ -279,20 +285,172 @@ ipcMain.handle("cache:buildings-write", (_event, source: string, batch: string) 
   return resources.write("buildings", key, batch);
 });
 const mapResources = new MapResources(resources, (url, options) => net.fetch(url, options));
-const loadMapResource = (url: string, direct = false) => mapResources.load(url, direct);
 const mapConsumers = new Map<string, AbortController>();
+const timelineSessions = new Map<string, NativeTimelineMetrics>();
+const footprintSessions = new Map<number, { id: number; native: NativeFootprintLod }>();
 
 app.on("web-contents-created", (_event, contents) => {
-  const prefix = contents.id + ":";
+  const owner = contents.id;
+  const prefix = owner + ":";
   contents.once("destroyed", () => {
+    footprintSessions.get(owner)?.native.close();
+    footprintSessions.delete(owner);
+    for (const [key, native] of timelineSessions) {
+      if (key.startsWith(prefix)) { native.close(); timelineSessions.delete(key); }
+    }
     for (const [key, controller] of mapConsumers) {
       if (key.startsWith(prefix)) { controller.abort(); mapConsumers.delete(key); }
     }
   });
 });
 
+ipcMain.handle(FOOTPRINT_LOD_CHANNEL, async (event, id: number, view: FootprintLodView, samples?: FootprintLodSamples) => {
+  const owner = event.sender.id;
+  if (!Number.isSafeInteger(id) || id < 1) throw new Error("Invalid footprint session");
+  let session = footprintSessions.get(owner);
+  if (samples) {
+    const native = new NativeFootprintLod(nativeCoreExecutable, samples);
+    session?.native.close();
+    session = {id, native};
+    footprintSessions.set(owner, session);
+  }
+  if (!session || session.id !== id) throw new Error("Footprint session closed");
+  try {
+    return await session.native.evaluate(view);
+  } catch (error) {
+    session.native.close();
+    if (footprintSessions.get(owner) === session) footprintSessions.delete(owner);
+    throw error;
+  }
+});
+
+ipcMain.on(CLOSE_FOOTPRINT_LOD_CHANNEL, (event, id: number) => {
+  const owner = event.sender.id;
+  const session = footprintSessions.get(owner);
+  if (session?.id !== id) return;
+  session.native.close();
+  footprintSessions.delete(owner);
+});
+
+ipcMain.handle("trajectory:columns", (_event, query: TrajectoryColumnQuery) =>
+  query.kind === "select" && "datasetId" in query
+    ? nativeDatasets.select(query.datasetId, query.start, query.duration)
+    : processNativeTrajectoryColumns(nativeCoreExecutable, query));
+
+ipcMain.handle("dataset:timeline", (_event, id: number, query: TimelineMetricQuery) => nativeDatasets.timeline(id, query));
+ipcMain.handle("dataset:footprint", (_event, id: number, view: FootprintLodView, excluded?: readonly (readonly [number, number])[]) =>
+  nativeDatasets.footprint(id, view, excluded));
+ipcMain.on("dataset:release", (_event, id: number) => {
+  void nativeDatasets.release(id).catch(console.warn);
+});
+
+ipcMain.handle("timeline:metrics", async (event, id: number, query: TimelineMetricQuery, samples?: TimelineMetricDataset) => {
+  if (!Number.isSafeInteger(id) || id < 1) throw new Error("Invalid timeline session ID");
+  const key = event.sender.id + ":" + id;
+  let session = timelineSessions.get(key);
+  if (samples) {
+    const next = new NativeTimelineMetrics(nativeCoreExecutable, samples);
+    session?.close();
+    session = next;
+    timelineSessions.set(key, session);
+  }
+  if (!session) throw new Error("Native timeline session closed");
+  try {
+    return await session.query(query);
+  } catch (error) {
+    if (timelineSessions.get(key) === session) {
+      timelineSessions.delete(key);
+      session.close();
+    }
+    throw error;
+  }
+});
+ipcMain.on("timeline:close-metrics", (event, id: number) => {
+  const key = event.sender.id + ":" + id;
+  timelineSessions.get(key)?.close();
+  timelineSessions.delete(key);
+});
+
+const flightJobs = new Map<number, {id: string; controller: AbortController}>();
+async function runFlightJob<T>(sender: Electron.WebContents, id: string, run: (signal: AbortSignal) => Promise<T>, cancelled: T) {
+  const owner = sender.id;
+  if (typeof id !== "string" || id.length !== 36) throw new Error("Invalid flight request ID");
+  flightJobs.get(owner)?.controller.abort();
+  const controller = new AbortController();
+  const job = {id, controller};
+  flightJobs.set(owner, job);
+  const abort = () => controller.abort();
+  sender.once("destroyed", abort);
+  try {
+    return await run(controller.signal);
+  } catch (error) {
+    if (controller.signal.aborted) return cancelled;
+    throw error;
+  } finally {
+    sender.removeListener("destroyed", abort);
+    if (flightJobs.get(owner) === job) flightJobs.delete(owner);
+  }
+}
+
+ipcMain.handle("flights:detect", (event, id: string, coordinates: Float64Array, timestamps: Float64Array,
+    altitudes: Float64Array, ground: Float64Array, threshold: number) => runFlightJob(event.sender, id, signal =>
+  detectNativeFlights(nativeCoreExecutable, coordinates, timestamps, altitudes, ground, threshold, undefined, signal), new Uint8Array()));
+const NATIVE_FLIGHT_GROUND_KEY = "native-ground-last";
+ipcMain.handle("flights:ground-begin", (_event, dataset: number, session: number, resume?: FlightGroundResume) => {
+  if (!resume?.pointCount) return nativeDatasets.beginFlightGround(dataset, session, 0, 0, 0, "");
+  const {pointCount, datasetStartTime, throughTimestamp, updatedAt} = resume;
+  const begin = (file: string) => nativeDatasets.beginFlightGround(dataset, session, pointCount,
+    datasetStartTime, throughTimestamp, file);
+  if (resume.nativeGround) return resources.useNativeFile("screening", NATIVE_FLIGHT_GROUND_KEY, begin);
+  const key = "legacy-dem-" + createHash("sha256")
+    .update(JSON.stringify([pointCount, datasetStartTime, throughTimestamp, updatedAt])).digest("hex");
+  return resources.useRawFile("screening", key, async () => {
+    await screeningMigration;
+    const legacy = await resources.read<FlightScreeningCache>("screening", SCREENING_KEY)
+      ?? (await readConfirmedFlights()).screening;
+    if (!legacy || legacy.pointCount !== pointCount || legacy.datasetStartTime !== datasetStartTime ||
+      legacy.throughTimestamp !== throughTimestamp || legacy.updatedAt !== updatedAt ||
+      legacy.groundElevations?.length !== pointCount) {
+      throw new Error("识别缓存与当前轨迹不匹配，请全量重新识别。");
+    }
+    return encodeFlightGroundSnapshot(datasetStartTime, throughTimestamp, legacy.groundElevations);
+  }, begin);
+});
+ipcMain.handle("flights:ground-day", (event, requestId: string, dataset: number, session: number,
+  end: number, zoom: number, tileUrl: string) => runFlightJob(event.sender, requestId, async signal => {
+    const tiles = await nativeDatasets.planFlightGround(dataset, session, end, zoom);
+    const stop = new AbortController();
+    const batchSignal = AbortSignal.any([signal, stop.signal]);
+    let nextIndex = 0;
+    const workers = Array.from({length: Math.min(4, tiles.length / 2)}, async () => {
+      while (nextIndex < tiles.length / 2) {
+        batchSignal.throwIfAborted();
+        const index = nextIndex++;
+        const url = tileUrl.replace("{z}", String(zoom)).replace("{x}", String(tiles[2 * index]))
+          .replace("{y}", String(tiles[2 * index + 1]));
+        await mapResources.useFlightTerrainTile(url, batchSignal, filename =>
+          nativeDatasets.sampleFlightGround(dataset, session, index, filename));
+      }
+    });
+    try {
+      await Promise.all(workers);
+    } catch (error) {
+      stop.abort();
+      await Promise.allSettled(workers);
+      throw error;
+    }
+  }, undefined));
+ipcMain.handle("flights:ground-checkpoint", (_event, dataset: number, session: number) =>
+  resources.useNativeFile("screening", NATIVE_FLIGHT_GROUND_KEY, file => nativeDatasets.checkpointFlightGround(dataset, session, file)));
+ipcMain.handle("flights:ground-classify", (event, id: string, dataset: number, session: number, watermark: number, threshold: number) =>
+  runFlightJob<Uint8Array<ArrayBufferLike>>(event.sender, id, signal => nativeDatasets.classifyFlightGround(dataset, session, watermark, threshold, signal), new Uint8Array()));
+ipcMain.on("flights:cancel-detection", (event, id: string) => {
+  const job = flightJobs.get(event.sender.id);
+  if (job?.id === id) job.controller.abort();
+});
+
 ipcMain.handle("cache:map", async (event, rawUrl: string, requestId?: string) => {
-  if (requestId === undefined) return loadMapResource(rawUrl);
+  if (requestId === undefined) return mapResources.load(rawUrl);
   if (typeof requestId !== "string" || !/^[a-zA-Z0-9-]{1,80}$/.test(requestId)) throw new Error("地图请求编号无效");
   const key = event.sender.id + ":" + requestId;
   if (mapConsumers.has(key)) throw new Error("地图请求编号重复");
@@ -310,23 +468,6 @@ ipcMain.handle("cache:map", async (event, rawUrl: string, requestId?: string) =>
 ipcMain.on("cache:map-cancel", (event, requestId: string) => {
   mapConsumers.get(event.sender.id + ":" + requestId)?.abort();
 });
-ipcMain.handle("cache:map-batch", async (_event, rawUrls: readonly string[]) => {
-  if (!Array.isArray(rawUrls) || rawUrls.length > 64 || rawUrls.some(url => typeof url !== "string")) {
-    throw new Error("地形图块批次无效");
-  }
-  const unique = [...new Set(rawUrls)];
-  const results = new Map<string, Uint8Array>();
-  let cursor = 0;
-  const workers = Array.from({ length: Math.min(4, unique.length) }, async () => {
-    while (cursor < unique.length) {
-      const url = unique[cursor++];
-      results.set(url, await loadMapResource(url, true));
-    }
-  });
-  await Promise.all(workers);
-  return rawUrls.map(url => results.get(url)!);
-});
-
 // 固定拉取 OurAirports 全量机场 CSV（Public Domain）。成功后写入地图磁盘
 // 缓存，离线或请求失败时回退缓存；force 用于用户手动更新。内置临时表在
 // 渲染进程，这里只负责在线全量数据。
@@ -403,8 +544,7 @@ interface CsvPair {
 
 const rememberDatasetSource = (mainFilePath: string, photoFilePath: string | null, key: string) => {
   const current = userArchive.lastDatasetSource;
-  if (current?.mainFilePath === mainFilePath && current.photoFilePath === photoFilePath
-    && userArchive.lastDatasetCacheKey === key) return;
+  if (current?.mainFilePath === mainFilePath && current.photoFilePath === photoFilePath && userArchive.lastDatasetCacheKey === key) return;
   updateUserArchive(archive => ({ ...archive, lastDatasetSource: {mainFilePath, photoFilePath}, lastDatasetCacheKey: key }));
 };
 
@@ -422,25 +562,10 @@ const readLocationCsvSnapshot = async (
     const info = await stat(file);
     return [file, info.size, info.mtimeMs];
   }))];
-  const legacyKey = createHash("sha256").update(JSON.stringify(signature)).digest("hex");
-  const key = createHash("sha256").update("point-columns-v1:").update(legacyKey).digest("hex");
+  const key = "native-" + createHash("sha256").update("native-dataset-v1:").update(JSON.stringify(signature)).digest("hex");
   const pending = pendingDatasetSnapshots.get(key);
   if (pending) return {dataset: await pending, key};
-
-  const load = (async () => {
-    const saved = await resources.read<PointDataset>("snapshots", key);
-    if (saved) return saved;
-    const legacy = await resources.read<PointDataset>("snapshots", legacyKey);
-    if (legacy) {
-      const dataset = restorePointColumns(legacy);
-      await resources.write("snapshots", key, dataset).catch(console.warn);
-      return dataset;
-    }
-
-    const dataset = await readNativeLocationCsv(nativeCoreExecutable, mainFilePath, photoFilePath);
-    await resources.write("snapshots", key, dataset).catch(console.warn);
-    return dataset;
-  })();
+  const load = resources.useNativeFile("snapshots", key, file => nativeDatasets.import(mainFilePath, photoFilePath, file));
   pendingDatasetSnapshots.set(key, load);
   try {
     return {dataset: await load, key};
@@ -518,6 +643,12 @@ ipcMain.handle(
     defaultDatasetPromise ??= restoreDataset(userArchive.lastDatasetSource,userArchive.lastDatasetCacheKey,{
       ...datasetLookup,
       cached:async key=>{
+        if (key.startsWith("native-")) {
+          const source = userArchive.lastDatasetSource;
+          const name = source ? [source.mainFilePath, source.photoFilePath].filter((file): file is string => !!file)
+            .map(file => path.basename(file)).join(" + ") : "位置数据";
+          return resources.useNativeFile("snapshots", key, file => nativeDatasets.import("", null, file, name)).catch(() => null);
+        }
         const dataset = await resources.read<PointDataset>("snapshots",key);
         return dataset ? restorePointColumns(dataset) : null;
       },
@@ -666,8 +797,8 @@ ipcMain.handle("flights:screening-cache", async () => {
 ipcMain.handle("flights:save-screening-cache", async (_event, cache: FlightScreeningCache): Promise<void> => {
   if (!cache || !Number.isFinite(cache.datasetStartTime) || !Number.isInteger(cache.pointCount)
     || cache.pointCount < 0 || !Number.isFinite(cache.throughTimestamp)
-    || typeof cache.throughDay !== "string" || !Array.isArray(cache.groundElevations)
-    || cache.groundElevations.length !== cache.pointCount || cache.pointCount > 20_000_000) {
+    || typeof cache.throughDay !== "string" || cache.pointCount > 20_000_000
+    || (cache.nativeGround !== true && (!Array.isArray(cache.groundElevations) || cache.groundElevations.length !== cache.pointCount))) {
     throw new Error("飞行识别进度无效。");
   }
   const save = confirmedFlightSaveQueue.catch(() => "").then(async () => {
@@ -738,7 +869,7 @@ async function closeTrajectoryWorker() {
 }
 
 function runTrajectoryWorker(input: TrajectoryWorkerInput, signal: AbortSignal,
-    onProgress: (progress: Omit<MotionGpsProgress, "id">) => void): Promise<PackedMotionGpsResult> {
+    onProgress: (progress: Omit<MotionGpsProgress, "id">) => void): Promise<Extract<TrajectoryWorkerOutput, {result: unknown} | {samples: unknown}>> {
   signal.throwIfAborted();
   if (!trajectoryWorker) {
     const worker = new Worker(path.join(__dirname, "trajectoryWorker.js"), {
@@ -773,7 +904,7 @@ function runTrajectoryWorker(input: TrajectoryWorkerInput, signal: AbortSignal,
       }
       cleanup();
       if ("error" in output) reject(new Error(output.error));
-      else resolve(output.result);
+      else resolve(output);
     };
     worker.ref();
     worker.on("message", onMessage);
@@ -795,7 +926,11 @@ const gpsJobs = new LatestJobQueue<GpsJob>(async (
   };
   try {
     if(!openedMediaPaths.has(request.sourcePath))throw new Error("请先载入该视频。");
-    if(!Array.isArray(request.points)||request.points.length>100000||request.points.length<1)throw new Error("匹配视频时段的 GPS 样本不足或范围过大。");
+    if ("datasetId" in request) {
+      if (!Number.isSafeInteger(request.datasetId) || request.datasetId < 1) throw new Error("无效的原生轨迹。");
+    } else if (!Array.isArray(request.points) || request.points.length > 100000 || !request.points.length) {
+      throw new Error("匹配视频时段的 GPS 样本不足或范围过大。");
+    }
     if (!validAlignmentOffset(request.offsetSeconds)) throw new Error("姿态对齐偏移无效。");
     const {source,revision}=await probeAlignedMedia(request.sourcePath);
     if (!isCurrent() || sender.isDestroyed()) return;
@@ -804,11 +939,12 @@ const gpsJobs = new LatestJobQueue<GpsJob>(async (
     const start=alignedMediaStart(source.creationTimeSeconds,request.offsetSeconds);
     const rate = request.precision === "preview" ? 5
       : normalizeTrajectorySampleRate(request.precision === "export" ? request.sampleRateHz : undefined);
-    const end=source.durationSeconds===null
-      ? request.points.reduce((latest,point)=>Number.isFinite(point.timeSeconds)?Math.max(latest,point.timeSeconds):latest,start)
-      : start+source.durationSeconds;
-    const key = request.offsetSeconds === 0
-      ? createHash("sha256").update(JSON.stringify(["motion-gps-native-v4", rate, revision, start, end, request.points])).digest("hex")
+    const end = source.durationSeconds === null
+      ? "datasetId" in request ? start : request.points.reduce((latest, point) =>
+          Number.isFinite(point.timeSeconds) ? Math.max(latest, point.timeSeconds) : latest, start)
+      : start + source.durationSeconds;
+    const key = "points" in request && request.offsetSeconds === 0
+      ? createHash("sha256").update(JSON.stringify(["motion-gps-native-v5", rate, revision, start, end, request.points])).digest("hex")
       : null;
     if (key) {
       const cached = await resources.read<PackedMotionGpsResult>("snapshots", key);
@@ -821,10 +957,29 @@ const gpsJobs = new LatestJobQueue<GpsJob>(async (
       ...roots.map(root => path.join(root, ".tools", "exiftool", exiftoolName)),
     ]);
     if (!isCurrent() || sender.isDestroyed()) return;
-    const result = await runTrajectoryWorker({sourcePath: request.sourcePath, revision, exiftool: exiftool ?? exiftoolName,
-      points: request.points, start, end, sampleRateHz: rate}, signal, progress => {
-      if (isCurrent() && !sender.isDestroyed()) sender.send(GPS_PROGRESS_CHANNEL, { id, ...progress });
-    });
+    const workerSource = {sourcePath: request.sourcePath, revision, exiftool: exiftool ?? exiftoolName};
+    const progress = (update: Omit<MotionGpsProgress, "id">) => {
+      if (isCurrent() && !sender.isDestroyed()) sender.send(GPS_PROGRESS_CHANNEL, {id, ...update});
+    };
+    if ("datasetId" in request) {
+      let samples;
+      if (!nativeDatasets.hasOrientation(revision)) {
+        const output = await runTrajectoryWorker({...workerSource, orientationOnly: true}, signal, progress);
+        if (!("samples" in output)) throw new Error("无法读取相机姿态。");
+        samples = output.samples;
+      }
+      const result = await nativeDatasets.fit(request.datasetId, start, end, rate, samples, signal, progress, revision);
+      if (!isCurrent() || sender.isDestroyed()) {
+        void nativeDatasets.release(result.nativeDatasetId).catch(console.warn);
+        return;
+      }
+      publish({id, result});
+      return;
+    }
+    const output = await runTrajectoryWorker({...workerSource, points: request.points, start, end, sampleRateHz: rate},
+      signal, progress);
+    if (!("result" in output)) throw new Error("拟合结果无效。");
+    const result = output.result;
     if (!isCurrent() || sender.isDestroyed()) return;
     if(result.pointCount<2)throw new Error("GPS 与视频时间不重叠，请先完成时间对齐。");
     publish({id,result});
@@ -1168,15 +1323,15 @@ const nativeCoreExecutable = path.join(
   app.isPackaged ? process.resourcesPath : path.join(app.getAppPath(), "native", "build"),
   nativeCoreFilename,
 );
-const nativeCore = new NativeCore(nativeCoreExecutable);
+const nativeDatasets = new NativeDatasets(nativeCoreExecutable);
 
 const shutdown = installShutdown(async () => {
   gpsJobs.cancel(() => true);
+  nativeDatasets.close();
   const results = await Promise.allSettled([
     offlineExports.cancelAll(),
     localSpeech.close(),
     closeTrajectoryWorker(),
-    nativeCore.close(),
     stopChildren(),
     Promise.allSettled([screeningMigration, confirmedFlightSaveQueue]).then(() => resources.drain()),
   ]);
@@ -1184,7 +1339,7 @@ const shutdown = installShutdown(async () => {
     if (result.status === "rejected") console.error("Shutdown cleanup failed", result.reason);
   }
 }, () => {
-  nativeCore.forceClose();
+  nativeDatasets.close();
   killChildren();
 });
 
@@ -1202,7 +1357,7 @@ void app.whenReady().then(() => {
   installDisplayHDR();
   installDesktopMenu();
   createWindow();
-  void nativeCore.ping().catch(error => {
+  void nativeDatasets.ping().catch(error => {
     if (!shutdown.isQuitting()) console.warn("Native core probe failed", error);
   });
 

@@ -4,14 +4,15 @@ import { getHDRState, currentHDRHeadroom, watchDisplayHDR } from "../../shared/d
 import { adaptExposure, materialToneWindow, rangeFromMeter, METER_BYTES, type TerrainAppearance, type TerrainRange } from "./terrainExposure";
 import { elevationShader, toneShader, meterShader, composeElevationShader } from "./terrainShaders";
 
-export interface ElevationTile { z: number; x: number; y: number; ocean: boolean; width: number; height: number; heights: Float32Array; materials?: Uint8Array; reload?: () => Promise<void> }
-type Resident = Omit<ElevationTile, "heights" | "materials"> & { texture?: GPU; loading?: boolean; retryAt?: number; draws: Map<number, { uniform: GPU; binding: GPU }>; used: number };
+export interface ElevationTile { z: number; x: number; y: number; ocean: boolean; width: number; height: number; numeric: Float32Array; reload?: () => Promise<void> }
+type Resident = Omit<ElevationTile, "numeric"> & { texture?: GPU; loading?: boolean; retryAt?: number; draws: Map<number, { uniform: GPU; binding: GPU }>; used: number };
 const LIMIT = 96;
 const NO_DATA = -1e20;
 
 export class RawTerrain {
   readonly canvas = document.createElement("canvas");
   private tiles = new Map<string, Resident>();
+  private pendingTiles = new Map<string, ElevationTile>();
   private device!: GPU;
   private context!: GPU;
   private elevationPipeline!: GPU;
@@ -102,20 +103,22 @@ export class RawTerrain {
   addTile(tile: ElevationTile) {
     if (this.disposed || this.failed) return;
     const key = `${tile.ocean}:${tile.z}/${tile.x}/${tile.y}`;
-    const old = this.tiles.get(key);
-    old?.texture?.destroy();
-    old?.draws.forEach(draw => draw.uniform.destroy());
-    const texture = this.device.createTexture({ size: [tile.width, tile.height], format: "rg32float", usage: 0x6 });
-    const numeric = new Float32Array(tile.heights.length*2);
-    for (let i=0;i<tile.heights.length;i++) {
-      numeric[i*2] = tile.heights[i];
-      numeric[i*2+1] = tile.ocean || tile.materials?.[i] === 1 ? 1 : 0;
-    }
-    this.device.queue.writeTexture({ texture }, numeric, { bytesPerRow: tile.width * 8, rowsPerImage: tile.height }, [tile.width, tile.height]);
-    const { heights: _heights, materials: _materials, ...metadata } = tile;
-    this.tiles.set(key, { ...metadata, texture, draws: new Map(), used: performance.now() });
-    this.revision++;
+    this.pendingTiles.set(key, tile);
     this.map.triggerRepaint();
+  }
+
+  private uploadTiles() {
+    if (!this.pendingTiles.size) return;
+    for (const [key, {numeric, ...tile}] of this.pendingTiles) {
+      const texture = this.device.createTexture({size: [tile.width, tile.height], format: "rg32float", usage: 0x6});
+      this.device.queue.writeTexture({texture}, numeric, {bytesPerRow: tile.width * 8, rowsPerImage: tile.height}, [tile.width, tile.height]);
+      const old = this.tiles.get(key);
+      old?.texture?.destroy();
+      old?.draws.forEach(draw => draw.uniform.destroy());
+      this.tiles.set(key, {...tile, texture, draws: new Map(), used: performance.now()});
+    }
+    this.pendingTiles.clear();
+    this.revision++;
   }
   async waitForFrame() {
     if (this.failed) throw new Error("浮点地形绘制失败");
@@ -205,8 +208,16 @@ export class RawTerrain {
     compose.setPipeline(this.composePipeline); compose.setBindGroup(0,this.composeBinding); compose.draw(3); compose.end();
   }
   private render(matrix: number[]) {
-    if (this.disposed || this.failed || !this.visible) return;
+    if (this.disposed || this.failed) return;
+    // The map frame can also advance exposure. Reuse it for any pending
+    // presentation and schedule a new one below if exposure is still changing.
+    if (this.animationFrame !== null) {
+      cancelAnimationFrame(this.animationFrame);
+      this.animationFrame = null;
+    }
     try {
+      this.uploadTiles();
+      if (!this.visible) return;
       this.resize();
       const now = performance.now();
       const changed = this.renderedRevision !== this.revision || matrix.some((value,i) => value !== this.matrix[i]);
@@ -242,7 +253,7 @@ export class RawTerrain {
       this.device.queue.submit([encoder.finish()]);
       this.canvas.style.display = "block";
       if (meter) void this.readMeter(measuredImage);
-      this.evict();
+      if (changed) this.evict();
       const adapting = Math.abs(this.black-this.targetBlack)>.1 || Math.abs(this.white-this.targetWhite)>.1 || Math.abs(this.oceanBlack-this.targetOceanBlack)>.1 || Math.abs(this.oceanWhite-this.targetOceanWhite)>.1;
       if (this.onAppearance && (now-this.lastAppearance>100 || !adapting)) {
         this.lastAppearance = now;
@@ -303,6 +314,7 @@ export class RawTerrain {
     if (this.bridgeAdded && this.map.getLayer(this.layer.id)) this.map.removeLayer(this.layer.id);
     for (const tile of this.tiles.values()) { tile.texture?.destroy(); tile.draws.forEach(draw => draw.uniform.destroy()); }
     this.tiles.clear();
+    this.pendingTiles.clear();
     this.surfaceTexture?.destroy(); this.oceanTexture?.destroy();
     this.heightTexture?.destroy(); this.buildingTexture?.destroy(); this.settings?.destroy(); this.histogram?.destroy(); this.readback?.destroy();
     this.context?.unconfigure(); this.canvas.remove();

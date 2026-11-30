@@ -156,6 +156,37 @@ async function checkRefreshAndPersistence() {
   assert.equal(evictionCache.reads, reads + 1, 'Memory entry count is bounded and evicted tiles remain on disk');
 }
 
+async function checkFlightTerrainFile() {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'replay-flight-terrain-'));
+  try {
+    const disk = new ResourceCache(directory, 1024, async () => {});
+    const address = 'https://api.maptiler.com/tiles/terrain-rgb-v2/12/1/2.png';
+    const bytes = Uint8Array.of(137,80,78,71,13,10,26,10,255);
+    let downloads = 0;
+    const resources = new MapResources(disk, async () => {
+      downloads++;
+      return new Response(bytes);
+    });
+    const signal = new AbortController().signal;
+    const filename = await resources.useFlightTerrainTile(address, signal, async file => {
+      assert.deepEqual([...fs.readFileSync(file)], [...bytes], 'Cache stores the exact provider bytes');
+      return file;
+    });
+    assert.equal(await disk.read('maps', key(address)), null, 'Raw tiles have no duplicate V8 cache entry');
+    await resources.useFlightTerrainTile(address, signal, async file => {
+      assert.equal(file, filename);
+      await disk.setLimit(0);
+      assert(fs.existsSync(file), 'LRU cannot remove a file while the native consumer has it pinned');
+    });
+    assert.equal(downloads, 1);
+    assert(!fs.existsSync(filename), 'The cache enforces its limit when the native consumer releases the file');
+    await assert.rejects(resources.useFlightTerrainTile(url('not-dem'), signal, async () => {}), /地形瓦片地址/);
+    assert.equal(downloads, 1);
+  } finally {
+    fs.rmSync(directory, {recursive:true,force:true});
+  }
+}
+
 async function benchmarkReuse() {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'replay-map-resource-bench-'));
   try {
@@ -185,6 +216,7 @@ async function benchmarkReuse() {
   await checkSharing();
   await checkQueues();
   await checkRefreshAndPersistence();
+  await checkFlightTerrainFile();
   await benchmarkReuse();
   console.log('Map resources passed: memory reuse, shared consumers, active/queued cancellation, provider isolation, stale refresh, nonblocking writes and bounded LRU.');
 })().catch(error => {console.error(error); process.exitCode = 1;});

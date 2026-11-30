@@ -45,12 +45,12 @@ export function setAstronomyWaterMaskEnabled(map: Map, enabled: boolean) {
   if (enabled) astronomyWaterMaps.add(map);
   else astronomyWaterMaps.delete(map);
   if (!map.getStyle()) return;
-  updateWaterFallback(map);
+  updateWaterOpacity(map);
 }
 
-export function updateWaterFallback(map: Map, rawTerrain = Boolean(map.getLayer("terrain-raw-presentation"))) {
+export function updateWaterOpacity(map: Map) {
   const opacity = astronomyWaterMaps.has(map) ? 0 : map.getLayer("ocean-elevation-glass")
-    ? ["case", ["==", ["get", "class"], "ocean"], rawTerrain ? 0 : WATER_SURFACE_OPACITY, fallbackOpacity]
+    ? ["case", ["==", ["get", "class"], "ocean"], 0, fallbackOpacity]
     : fallbackOpacity;
   for (const layer of map.getStyle().layers ?? []) {
     if (layer.type !== "fill" || /shadow/i.test(layer.id)) continue;

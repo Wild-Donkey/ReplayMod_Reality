@@ -1,3 +1,5 @@
+import type { DerivedTrajectoryColumns, TrajectoryColumnQuery } from "../shared/trajectoryColumns";
+import type { TimelineMetricDataset, TimelineMetricQuery } from "../shared/timelineMetrics";
 import {GPS_PROGRESS_CHANNEL,GPS_RESULT_CHANNEL,POST_GPS_CHANNEL,type MotionGpsProgress,type MotionGpsRequest,type MotionGpsUpdate} from "../shared/mediaAlignment";
 import {unpackMotionGpsResult,type MotionGpsWireUpdate} from "../shared/motionGpsWire";
 import type {LocalSpeechStatus,LocalSpeechUpdate} from "../shared/localSpeech";
@@ -7,10 +9,11 @@ import type { DisplayHDRInfo } from "../shared/display";
 import { contextBridge, ipcRenderer } from "electron";
 import { ALIGN_MEDIA_CHANNEL, type MediaAlignmentRequest, type MediaAlignmentResult } from "../shared/mediaAlignment";
 import type { AppSettings } from "../shared/settings";
-import type { ConfirmedFlightRecord, FlightScreeningCache } from "../shared/confirmedFlight";
+import type { ConfirmedFlightRecord, FlightGroundResume, FlightScreeningCache } from "../shared/confirmedFlight";
 import { MAP_SCROLL_GESTURE_CHANNEL, MAP_SCROLL_TARGET_CHANNEL, SCROLL_SOURCE_CHANNEL, type MapScrollGesture, type ScrollSource } from "../shared/scrollInput";
 import { MENU_ACTION_CHANNEL, MENU_STATE_CHANNEL, type MenuAction, type MenuState } from "../shared/menu";
 import type { PointDataset } from "../../../../packages/data/src";
+import { CLOSE_FOOTPRINT_LOD_CHANNEL, FOOTPRINT_LOD_CHANNEL, type FootprintLodResult, type FootprintLodSamples, type FootprintLodView } from "../shared/footprintLod";
 import type {
   MediaSource,
   SavedSubtitleTrack,
@@ -63,7 +66,21 @@ export interface DesktopBridge {
   loadCachedMedia(): Promise<MediaSource | null>;
   loadMapResource(url: string, requestId?: string): Promise<Uint8Array>;
   cancelMapResource(requestId: string): void;
-  loadMapResources(urls: readonly string[]): Promise<Uint8Array[]>;
+  processTrajectoryColumns(query: TrajectoryColumnQuery): Promise<DerivedTrajectoryColumns | [number, number]>;
+  queryDatasetTimeline(id: number, query: TimelineMetricQuery): Promise<Float64Array>;
+  queryDatasetFootprint(id: number, view: FootprintLodView, excluded?: readonly (readonly [number, number])[]): Promise<FootprintLodResult>;
+  releaseNativeDataset(id: number): void;
+  queryTimelineMetrics(id: number, query: TimelineMetricQuery, samples?: TimelineMetricDataset): Promise<Float64Array>;
+  closeTimelineMetrics(id: number): void;
+  detectFlights(id: string, coordinates: Float64Array, timestamps: Float64Array, altitudes: Float64Array,
+    ground: Float64Array, threshold: number): Promise<Uint8Array>;
+  beginFlightGround(dataset: number, session: number, resume?: FlightGroundResume): Promise<Float64Array>;
+  sampleFlightGroundDay(requestId: string, dataset: number, session: number, end: number, zoom: number, tileUrl: string): Promise<void>;
+  checkpointFlightGround(dataset: number, session: number): Promise<void>;
+  classifyFlightGround(id: string, dataset: number, session: number, watermark: number, threshold: number): Promise<Uint8Array>;
+  cancelFlightDetection(id: string): void;
+  evaluateFootprintLod(id: number, view: FootprintLodView, samples?: FootprintLodSamples): Promise<FootprintLodResult>;
+  closeFootprintLod(id: number): void;
   loadAnnotations(): Promise<{name:string; content:string} | null>;
   openAnnotations(): Promise<{name:string; content:string} | null>;
   saveAnnotations(content: string): Promise<void>;
@@ -143,7 +160,29 @@ const bridge: DesktopBridge = Object.freeze({
   loadCachedMedia: () => ipcRenderer.invoke("cache:media"),
   loadMapResource: (url: string, requestId?: string) => ipcRenderer.invoke("cache:map", url, requestId),
   cancelMapResource: (requestId: string) => ipcRenderer.send("cache:map-cancel", requestId),
-  loadMapResources: (urls: readonly string[]) => ipcRenderer.invoke("cache:map-batch", urls),
+  processTrajectoryColumns: (query: TrajectoryColumnQuery) => ipcRenderer.invoke("trajectory:columns", query),
+  queryDatasetTimeline: (id: number, query: TimelineMetricQuery) => ipcRenderer.invoke("dataset:timeline", id, query),
+  queryDatasetFootprint: (id: number, view: FootprintLodView, excluded?: readonly (readonly [number, number])[]) =>
+    ipcRenderer.invoke("dataset:footprint", id, view, excluded),
+  releaseNativeDataset: (id: number) => ipcRenderer.send("dataset:release", id),
+  queryTimelineMetrics: (id: number, query: TimelineMetricQuery, samples?: TimelineMetricDataset) =>
+    ipcRenderer.invoke("timeline:metrics", id, query, samples),
+  closeTimelineMetrics: (id: number) => ipcRenderer.send("timeline:close-metrics", id),
+  detectFlights: (id: string, coordinates: Float64Array, timestamps: Float64Array, altitudes: Float64Array,
+    ground: Float64Array, threshold: number) =>
+    ipcRenderer.invoke("flights:detect", id, coordinates, timestamps, altitudes, ground, threshold),
+  beginFlightGround: (dataset: number, session: number, resume?: FlightGroundResume) =>
+    ipcRenderer.invoke("flights:ground-begin", dataset, session, resume),
+  sampleFlightGroundDay: (requestId: string, dataset: number, session: number, end: number, zoom: number, tileUrl: string) =>
+    ipcRenderer.invoke("flights:ground-day", requestId, dataset, session, end, zoom, tileUrl),
+  checkpointFlightGround: (dataset: number, session: number) =>
+    ipcRenderer.invoke("flights:ground-checkpoint", dataset, session),
+  classifyFlightGround: (id: string, dataset: number, session: number, watermark: number, threshold: number) =>
+    ipcRenderer.invoke("flights:ground-classify", id, dataset, session, watermark, threshold),
+  cancelFlightDetection: (id: string) => ipcRenderer.send("flights:cancel-detection", id),
+  evaluateFootprintLod: (id: number, view: FootprintLodView, samples?: FootprintLodSamples) =>
+    ipcRenderer.invoke(FOOTPRINT_LOD_CHANNEL, id, view, samples),
+  closeFootprintLod: (id: number) => ipcRenderer.send(CLOSE_FOOTPRINT_LOD_CHANNEL, id),
   loadAnnotations: () => ipcRenderer.invoke("annotations:load"),
   openAnnotations: () => ipcRenderer.invoke("annotations:open"),
   saveAnnotations: (content: string) => ipcRenderer.invoke("annotations:save", content),
@@ -173,7 +212,7 @@ const bridge: DesktopBridge = Object.freeze({
   },
   onMediaGpsResult: (listener: (update: MotionGpsUpdate) => void) => {
     const handler = (_event: Electron.IpcRendererEvent, update: MotionGpsWireUpdate) => {
-      listener("error" in update ? update : { id: update.id, result: unpackMotionGpsResult(update.result) });
+      listener("error" in update ? update : { id: update.id, result: "nativeDatasetId" in update.result ? update.result : unpackMotionGpsResult(update.result) });
     };
     ipcRenderer.on(GPS_RESULT_CHANNEL, handler);
     return () => ipcRenderer.removeListener(GPS_RESULT_CHANNEL, handler);

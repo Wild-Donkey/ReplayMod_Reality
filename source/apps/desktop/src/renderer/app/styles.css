@@ -1560,7 +1560,7 @@ h2.section-label { margin: 0; }
 .video-preview-overlay {pointer-events:none;}
 .video-preview-status {position:absolute;top:12px;left:16px;color:#ddd;background:#222;padding:8px;pointer-events:none;}
 .video-preview-status button { margin-left:8px; pointer-events:auto; cursor:pointer; }
-.media-workspace .titlebar-map-tools > .tool-button,.media-workspace .titlebar-legend-slot {display:none;}
+.media-workspace .titlebar-legend-slot {display:none;}
 
 .audio-text-editor { display: flex; flex-direction: column; width: min(1140px, 96vw); height: min(900px, calc(100dvh - 68px)); max-height: calc(100dvh - 68px); overflow: hidden; }
 .audio-text-editor > * { flex-shrink: 0; }

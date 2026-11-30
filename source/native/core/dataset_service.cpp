@@ -1,0 +1,390 @@
+#include "dataset_service.h"
+#include "footprint_lod.h"
+#include "flight_detection.h"
+#include "flight_ground.h"
+#include "location_dataset.h"
+#include "timeline_metrics.h"
+#include "trajectory_columns.h"
+#include "trajectory_fit.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <utility>
+
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
+
+namespace {
+using Id = std::uint64_t;
+constexpr double max_id = 9'007'199'254'740'991.;
+constexpr double max_frame = 256 * 1024 * 1024;
+enum Command { open_csv, timeline, footprint, select_trajectory, release, fit, cancel, flights, ping = 10, ground_begin, ground_plan, ground_tile, ground_checkpoint, ground_flights };
+
+template<class Values>
+bool read(std::istream& input, Values& values) {
+    return bool(input.read(reinterpret_cast<char*>(values.data()), sizeof(typename Values::value_type) * values.size()));
+}
+
+template<class Values>
+void write(std::ostream& output, const Values& values) {
+    output.write(reinterpret_cast<const char*>(values.data()), sizeof(typename Values::value_type) * values.size());
+}
+
+bool natural(double value, double max) {
+    return value >= 0 && value <= max && value == std::floor(value);
+}
+
+struct Request {
+    Id id;
+    Id dataset;
+    Command command;
+    std::string bytes;
+    std::shared_ptr<std::atomic_bool> cancelled;
+};
+
+struct RawTimelineCache { std::unique_ptr<TimelineMetrics> metrics; };
+
+struct Dataset {
+    std::shared_ptr<const LocationDataset> source;
+    std::shared_ptr<const TrajectoryColumns> derived;
+    mutable std::unique_ptr<TimelineMetrics> metrics;
+    mutable FlightGround ground;
+    std::shared_ptr<RawTimelineCache> raw_timeline;
+};
+
+class Worker {
+public:
+    using Process = std::function<void(Request)>;
+    explicit Worker(Process process) : thread([this, process = std::move(process)] {
+        while (true) {
+            std::unique_lock<std::mutex> lock(mutex);
+            available.wait(lock, [&] { return stopping || !queue.empty(); });
+            if (queue.empty()) return;
+            auto request = std::move(queue.front());
+            queue.pop_front();
+            lock.unlock();
+            process(std::move(request));
+        }
+    }) {}
+
+    ~Worker() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stopping = true;
+            queue.clear();
+        }
+        available.notify_one();
+        thread.join();
+    }
+
+    void post(Request request) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            queue.push_back(std::move(request));
+        }
+        available.notify_one();
+    }
+
+private:
+    std::mutex mutex;
+    std::condition_variable available;
+    std::deque<Request> queue;
+    bool stopping = false;
+    std::thread thread;
+};
+
+void write_display(std::ostream& output, const LocationDataset& dataset) {
+    const auto& footprint = dataset.footprint;
+    const auto& photos = dataset.photos;
+    const auto& timeline = dataset.timeline();
+    write(output, std::array<double, 9>{
+        double(footprint.timestamps.size()), double(photos.timestamps.size()), double(dataset.skipped),
+        dataset.bounds[0], dataset.bounds[1], dataset.bounds[2], dataset.bounds[3], dataset.time_bounds[0], dataset.time_bounds[1],
+    });
+    write(output, footprint.timestamps);
+    write(output, footprint.coordinates);
+    write(output, photos.timestamps);
+    write(output, photos.coordinates);
+    if (!dataset.mixed_timeline.timestamps.empty()) {
+        write(output, timeline.timestamps);
+        write(output, timeline.coordinates);
+    }
+    write(output, timeline.altitudes);
+}
+
+class DatasetService {
+public:
+    void post(Command command, Request request) {
+        if (command == ping) { reply(request.id, 0, {}); return; }
+        if (command == release) {
+            {
+                std::lock_guard<std::mutex> lock(datasets_mutex);
+                datasets.erase(request.dataset);
+            }
+            reply(request.id, 0, {});
+            return;
+        }
+        if (command == cancel) {
+            {
+                std::lock_guard<std::mutex> lock(jobs_mutex);
+                const auto job = jobs.find(request.dataset);
+                if (job != jobs.end()) *job->second = true;
+            }
+            reply(request.id, 0, {});
+            return;
+        }
+        if (command == fit || command == flights || command == ground_flights) {
+            request.cancelled = std::make_shared<std::atomic_bool>(false);
+            std::lock_guard<std::mutex> lock(jobs_mutex);
+            jobs.emplace(request.id, request.cancelled);
+        }
+        const auto worker_id = command == fit ? select_trajectory :
+            command >= ground_begin ? flights : command;
+        auto& worker = workers[worker_id];
+        if (!worker) worker = std::make_unique<Worker>([this](Request current) { run(std::move(current)); });
+        // The shared trajectory worker handles selection and fitting in the order requested.
+        worker->post(std::move(request));
+    }
+
+private:
+    void run(Request request) {
+        try {
+            std::istringstream input(std::move(request.bytes));
+            std::ostringstream output;
+            const auto result = execute(request, input, output);
+            reply(request.id, result ? 1 : 0, result ? result : output.str());
+        } catch (const std::exception& error) {
+            reply(request.id, 1, error.what());
+        }
+        if (request.cancelled) {
+            std::lock_guard<std::mutex> lock(jobs_mutex);
+            jobs.erase(request.id);
+        }
+    }
+
+    std::shared_ptr<const Dataset> dataset(Id id) {
+        std::lock_guard<std::mutex> lock(datasets_mutex);
+        const auto found = datasets.find(id);
+        return found == datasets.end() ? nullptr : found->second;
+    }
+
+    const char* execute(const Request& request, std::istream& input, std::ostream& output) {
+        const auto command = request.command;
+        const auto id = request.dataset;
+        if (command == open_csv) {
+            std::string main_path, photo_path, snapshot;
+            if (!std::getline(input, main_path, '\0') || !std::getline(input, photo_path, '\0') ||
+                !std::getline(input, snapshot, '\0') || input.peek() != std::char_traits<char>::eof()) return "Invalid CSV source";
+            auto loaded = read_location_snapshot(snapshot);
+            if (!loaded && !main_path.empty()) {
+                loaded = load_location_dataset(main_path, photo_path);
+                if (loaded) write_location_snapshot(snapshot, *loaded);
+            }
+            if (!loaded) return "无法读取位置 CSV 或原生快照。";
+            {
+                std::lock_guard<std::mutex> lock(datasets_mutex);
+                datasets[id] = std::make_shared<Dataset>(Dataset{loaded, nullptr, nullptr, {}, std::make_shared<RawTimelineCache>()});
+            }
+            write_display(output, *loaded);
+            return nullptr;
+        }
+        const auto source = dataset(id);
+        if (!source) return "Native dataset is closed";
+        const auto& raw = source->source->footprint;
+        if (command == fit) return fit_dataset(request, *source, input, output);
+        if (command == timeline) {
+            // The timeline thread owns both the raw speed index and the derived views.
+            auto& raw_metrics = source->raw_timeline->metrics;
+            const auto& photos = source->source->photos.timestamps;
+            if (!raw_metrics) raw_metrics = std::make_unique<TimelineMetrics>(raw, photos);
+            const auto& motion = source->derived;
+            if (!motion) return raw_metrics->evaluate(input, output) ? nullptr : "Invalid timeline query";
+            if (!source->metrics) {
+                source->metrics = std::make_unique<TimelineMetrics>(raw, photos, &motion->processed,
+                    motion->processed_bounds, raw_metrics.get());
+            }
+            return source->metrics->evaluate(input, output) ? nullptr : "Invalid timeline query";
+        }
+        if (command == footprint) {
+            std::array<double, 8> query;
+            std::array<double, 1> count;
+            if (!read(input, query) || !read(input, count) || !natural(count[0], 100'000)) return "Invalid footprint viewport";
+            std::vector<std::array<double, 2>> excluded(static_cast<std::size_t>(count[0]));
+            for (auto& range : excluded) {
+                if (!read(input, range) || !std::isfinite(range[0]) || !std::isfinite(range[1]) ||
+                    range[1] < range[0]) return "Invalid footprint interval";
+            }
+            if (excluded.empty()) return evaluate_footprint_lod(output, raw.coordinates, raw.timestamps, query)
+                ? nullptr : "Invalid footprint viewport";
+            std::sort(excluded.begin(), excluded.end());
+            LocationColumns filtered;
+            filtered.timestamps.reserve(raw.timestamps.size());
+            filtered.coordinates.reserve(raw.coordinates.size());
+            auto interval = excluded.begin();
+            for (std::size_t i = 0; i < raw.timestamps.size(); ++i) {
+                const auto time = raw.timestamps[i];
+                while (interval != excluded.end() && time > (*interval)[1]) ++interval;
+                if (interval != excluded.end() && time >= (*interval)[0] && time <= (*interval)[1]) continue;
+                filtered.timestamps.push_back(time);
+                filtered.coordinates.push_back(raw.coordinates[2 * i]);
+                filtered.coordinates.push_back(raw.coordinates[2 * i + 1]);
+            }
+            return evaluate_footprint_lod(output, filtered.coordinates, filtered.timestamps, query)
+                ? nullptr : "Invalid footprint viewport";
+        }
+        if (command >= ground_begin) {
+            const auto& columns = source->derived ? source->derived->timeline : source->source->timeline();
+            auto& ground = source->ground;
+            if (command == ground_begin) return ground.begin(columns, input, output) ? nullptr : "识别缓存与当前轨迹不匹配，请全量重新识别。";
+            if (command == ground_plan) return ground.plan(columns, input, output) ? nullptr : "无法规划地形采样。";
+            if (command == ground_tile) return ground.tile(input) ? nullptr : "无法读取地形瓦片。";
+            if (command == ground_checkpoint) return ground.checkpoint(columns, input) ? nullptr : "无法保存地形采样进度。";
+            std::array<double, 3> query;
+            if (!read(input, query) || !ground.complete(query[0]) || *request.cancelled ||
+                std::isnan(query[1])) return "地形采样未完成或识别已取消。";
+            const auto first = static_cast<std::size_t>(std::lower_bound(columns.timestamps.begin(), columns.timestamps.end(), query[1])
+                                                       - columns.timestamps.begin());
+            const auto& elevations = ground.samples();
+            const auto values = first ? elevations.data() + first : elevations.data();
+            return detect_dataset_flights(columns, first, values, elevations.size() - first, query[2], output, true) &&
+                !*request.cancelled ? nullptr : "飞行识别已取消或输入无效。";
+        }
+        if (command == flights) {
+            std::array<double, 2> parameters;
+            const auto& columns = source->derived ? source->derived->timeline : source->source->timeline();
+            if (!read(input, parameters) || !natural(parameters[0], double(columns.timestamps.size()))) {
+                return "Invalid flight detection range";
+            }
+            const auto offset = static_cast<std::size_t>(parameters[0]);
+            std::vector<double> elevations(columns.timestamps.size() - offset);
+            if (*request.cancelled || !read(input, elevations) || input.peek() != std::char_traits<char>::eof() ||
+                !detect_dataset_flights(columns, offset, elevations.data(), elevations.size(), parameters[1], output) || *request.cancelled) {
+                return "飞行识别已取消或输入无效。";
+            }
+            return nullptr;
+        }
+        if (command == select_trajectory) {
+            std::array<double, 2> times;
+            if (!read(input, times) || !std::isfinite(times[0]) || !std::isfinite(times[1]) || times[1] < 0) {
+                return "Invalid trajectory selection";
+            }
+            write(output, trajectory_input_range(raw.timestamps, times[0], times[1]));
+            return nullptr;
+        }
+        return "Unsupported dataset operation";
+    }
+
+    const char* fit_dataset(const Request& request, const Dataset& source, std::istream& input, std::ostream& output) {
+        std::array<double, 5> parameters;
+        if (!read(input, parameters)) return "Invalid trajectory request";
+        const auto [result_id, start, requested_end, rate, supplied] = parameters;
+        std::string revision;
+        if (!std::getline(input, revision, '\0') || !natural(supplied, 1)) return "Invalid camera orientation request";
+        if (supplied == 1) {
+            std::string bytes(std::istreambuf_iterator<char>(input), {});
+            if (bytes.size() % 40 || bytes.size() > 160'000'000) return "Invalid camera orientation samples";
+            orientation_revision = std::move(revision);
+            orientation_samples = std::move(bytes);
+        } else if (revision != orientation_revision) return "Camera orientation is not loaded";
+        auto end = requested_end;
+        if (requested_end == start && std::isfinite(start)) {
+            const auto& times = source.source->footprint.timestamps;
+            const auto range = trajectory_input_range(times, start, 0);
+            if (range[1] > 0) end = times[static_cast<std::size_t>(range[1]) - 1] / 1000;
+        }
+        if (result_id < 1 || !natural(result_id, max_id) || !std::isfinite(start) ||
+            !(end > start && end - start <= 49992) || rate < 1 || !natural(rate, 60)) return "无效的轨迹时间范围。";
+        if (*request.cancelled) return "轨迹处理已取消。";
+        std::ostringstream fit_input;
+        write(fit_input, std::array<double, 5>{3, start, end, rate, 0});
+        write(fit_input, orientation_samples);
+        std::istringstream fit_request(fit_input.str());
+        std::ostringstream fit_result;
+        const auto result = fit_trajectory(fit_request, fit_result, &source.source->footprint,
+            [&](std::size_t completed, std::size_t total) {
+                if (*request.cancelled) return false;
+                std::ostringstream event;
+                write(event, std::array<double, 2>{double(completed), double(total)});
+                reply(request.id, 2, event.str());
+                return true;
+            });
+        if (result == 4 || *request.cancelled) return "轨迹处理已取消。";
+        if (result != 0) return "GPS 与视频时间不重叠，或匹配样本范围过大。";
+        std::istringstream fitted(fit_result.str());
+        std::array<double, 8> stats;
+        if (!read(fitted, stats)) return "Invalid fitted trajectory";
+        const auto points = static_cast<std::size_t>(stats[1]);
+        const auto context = static_cast<std::size_t>(stats[2]);
+        const auto before = context / 2;
+        FittedRows rows(points + context);
+        std::vector<std::uint8_t> altitudes((rows.size() + 7) / 8);
+        for (std::size_t row = 0; row < rows.size(); ++row) {
+            std::array<double, 6> point;
+            if (!read(fitted, point)) return "Invalid fitted trajectory row";
+            const auto index = row < before ? points + row : row < before + points ? row - before : row;
+            rows[index] = {point[0], point[1], point[2], point[3], point[5]};
+            if (point[4] == 1) altitudes[index / 8] |= 1 << (index % 8);
+        }
+        const auto derived = derive_trajectory_rows(source.source->timeline(), rows, altitudes, points, start, end);
+        if (!derived) return "无法整理拟合轨迹。";
+        {
+            std::lock_guard<std::mutex> lock(datasets_mutex);
+            if (*request.cancelled) return "轨迹处理已取消。";
+            datasets[static_cast<Id>(result_id)] = std::make_shared<Dataset>(Dataset{source.source, derived, nullptr, {}, source.raw_timeline});
+        }
+        write(output, stats);
+        write(output, std::array<double, 1>{end});
+        write_trajectory_columns(output, *derived);
+        return nullptr;
+    }
+
+    void reply(Id id, int status, const std::string& payload) {
+        std::lock_guard<std::mutex> lock(output_mutex);
+        write(std::cout, std::array<double, 3>{double(id), double(status), double(payload.size())});
+        write(std::cout, payload);
+        std::cout.flush();
+    }
+
+    std::mutex output_mutex, datasets_mutex, jobs_mutex;
+    std::unordered_map<Id, std::shared_ptr<const Dataset>> datasets;
+    std::unordered_map<Id, std::shared_ptr<std::atomic_bool>> jobs;
+    // Accessed only by the trajectory worker.
+    std::string orientation_revision, orientation_samples;
+    // Destroy and join workers before releasing the datasets they read.
+    std::array<std::unique_ptr<Worker>, ping + 1> workers;
+};
+} // namespace
+
+int serve_datasets() {
+#ifdef _WIN32
+    if (_setmode(_fileno(stdin), _O_BINARY) == -1 || _setmode(_fileno(stdout), _O_BINARY) == -1) return 1;
+#endif
+    std::ios::sync_with_stdio(false);
+    std::cin.tie(nullptr);
+    DatasetService service;
+    std::array<double, 4> header;
+    while (read(std::cin, header)) {
+        const auto [request, command, dataset, size] = header;
+        if (request < 1 || !natural(request, max_id) || !natural(command, ground_flights) ||
+            dataset < 1 || !natural(dataset, max_id) || !natural(size, max_frame)) return 2;
+        std::string bytes(static_cast<std::size_t>(size), '\0');
+        if (!read(std::cin, bytes)) return 2;
+        service.post(static_cast<Command>(command), {static_cast<Id>(request), static_cast<Id>(dataset), static_cast<Command>(command), std::move(bytes), nullptr});
+    }
+    return std::cin.eof() && std::cin.gcount() == 0 ? 0 : 2;
+}

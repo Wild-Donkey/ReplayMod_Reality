@@ -20,7 +20,7 @@ import { registerMapStyleChannels } from "../../render-engine/MapRenderChannels"
 import type { ReplayScene } from "../../render-engine/ReplayScene";
 import { committedAnnotationGeometry } from "../../render-engine/AnnotationGeometry";
 import { waitForMapFrame } from "../../render-engine/MapFrameBarrier";
-import { smoothedSpeed, hasProcessedCoverage } from "../timeline/metrics";
+import { timelineMetricClientFor, useTimelineMetricClient } from "../timeline/TimelineMetricClient";
 import { HEADING_HALF_WINDOW_MS, minimapHeading, nearestAbsoluteHeading } from "./MinimapHeading";
 
 const exportTrajectory = (dataset: PointDataset) => TrajectoryBuffer.fromPointDataset(dataset);
@@ -71,7 +71,7 @@ const crfPresets = [
 const crfForFormat = (preset: typeof crfPresets[number], format: NonNullable<ExportSettings["format"]>) =>
   format === "transparent" ? preset.value : preset[format];
 
-const sample = (dataset: PointDataset, timestamp: number) => {
+const sample = (dataset: PointDataset, timestamp: number, speed = NaN) => {
   const trajectory = exportTrajectory(dataset);
   const shared = trajectory.sample(timestamp);
   if (dataset.timelineTimestamps.length === 1) {
@@ -125,7 +125,7 @@ const sample = (dataset: PointDataset, timestamp: number) => {
   return {
     longitude: shared?.position[0] ?? lon0,
     latitude: shared?.position[1] ?? lat0,
-    speed: smoothedSpeed(dataset, timestamp) ?? Math.hypot(dx, dy) / seconds * 3.6,
+    speed: Number.isFinite(speed) ? speed : Math.hypot(dx, dy) / seconds * 3.6,
     altitude,
     grade: hasAltitude && Math.hypot(dx, dy) > Math.min(1, seconds) ? (altitude1 - altitude0) / Math.hypot(dx, dy) * 100 : Number.NaN,
     bearing: nearestAbsoluteHeading(processed?.footprintTimestamps ?? [], processed?.headings, timestamp)
@@ -135,7 +135,7 @@ const sample = (dataset: PointDataset, timestamp: number) => {
 
 const drawOverlay = (
   context: CanvasRenderingContext2D,
-  dataset: PointDataset,
+  covered: boolean,
   timestamp: number,
   settings: ExportSettings,
   navigationCanvas: HTMLCanvasElement | null,
@@ -144,7 +144,7 @@ const drawOverlay = (
 ) => {
   context.setTransform(1, 0, 0, 1, 0, 0);
   context.clearRect(0, 0, context.canvas.width, context.canvas.height);
-  if (!hasProcessedCoverage(dataset, timestamp)) return;
+  if (!covered) return;
   context.setTransform(settings.width / 1920, 0, 0, settings.height / 1080, 0, 0);
   const panel = (x: number, label: string, text: string) => {
     context.fillStyle = "rgba(255,255,255,.65)";
@@ -168,6 +168,8 @@ const drawOverlay = (
 
 export function OverlayExport({ dataset, range, apiKey, scene, source = null, mediaOffsetMs = 0, active = true, previewContainer = null, previewTime = null, prepareExportDataset }: { dataset: PointDataset; range: TimeBounds; apiKey: string; scene: ReplayScene; source?: MediaSource|null; mediaOffsetMs?: number; active?: boolean; previewContainer?: HTMLDivElement|null; previewTime?: number|null; prepareExportDataset?: (sampleRateHz: number, signal: AbortSignal) => Promise<PointDataset|undefined> }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const timelineMetrics = useTimelineMetricClient(dataset);
+  const previewMetricKey = useRef(Symbol());
   const navigationContainerRef = useRef<HTMLDivElement>(null);
   const publicMapRef = useRef<ReturnType<typeof createPublicBasemap> | null>(null);
   const mapFailureRef = useRef<string | null>(null);
@@ -322,30 +324,38 @@ export function OverlayExport({ dataset, range, apiKey, scene, source = null, me
     const context = canvas?.getContext("2d");
     if (!context) return;
     const timestamp = frame.previewTime ?? frame.range[0];
-    const value = sample(frame.dataset, timestamp);
-    const map = navigationMapRef.current;
-    if (!frame.settings.showMap || !map || !publicMapRef.current || !hasProcessedCoverage(frame.dataset, timestamp)) {
-      drawOverlay(context, frame.dataset, timestamp, frame.settings, null, value);
-      return;
-    }
-    // Keep one camera pose in flight. During fast scrubbing the next iteration
-    // renders the newest requested time, without compositing mismatched layers.
+    if (!timelineMetrics) return;
     const controller = new AbortController();
     previewFrameRef.current = controller;
     try {
+      const values = await timelineMetrics.request(previewMetricKey.current, {
+        operation: "frameMetrics", start: 0, end: 0, count: 1, times: Float64Array.of(timestamp),
+      });
+      if (!values || controller.signal.aborted || startingExportRef.current || previewRef.current !== frame) return;
+      const covered = values[1] === 1;
+      const value = sample(frame.dataset, timestamp, values[0]);
+      const map = navigationMapRef.current;
+      if (!frame.settings.showMap || !map || !publicMapRef.current || !covered) {
+        drawOverlay(context, covered, timestamp, frame.settings, null, value);
+        return;
+      }
       const pixelRatio = frame.settings.width / 1920;
       if (map.getPixelRatio() !== pixelRatio) map.setPixelRatio(pixelRatio);
       updateNavigationMap(frame.dataset, timestamp, value);
-      await waitNavigationFrame(map, controller.signal);
+      try { await waitNavigationFrame(map, controller.signal); }
+      catch {
+        if (!controller.signal.aborted && !startingExportRef.current && previewRef.current === frame) {
+          drawOverlay(context, covered, timestamp, frame.settings, null, value);
+        }
+        return;
+      }
       const latest = previewRef.current;
       if (!controller.signal.aborted && !startingExportRef.current && latest.active && latest.progress === null
         && latest.dataset === frame.dataset && latest.settings === frame.settings && canvasRef.current === canvas) {
-        drawOverlay(context, frame.dataset, timestamp, frame.settings, navigationCanvas(scene.current.visibility.trajectory), value);
+        drawOverlay(context, covered, timestamp, frame.settings, navigationCanvas(scene.current.visibility.trajectory), value);
       }
-    } catch {
-      if (!controller.signal.aborted && !startingExportRef.current && previewRef.current === frame) {
-        drawOverlay(context, frame.dataset, timestamp, frame.settings, null, value);
-      }
+    } catch (error) {
+      if (!controller.signal.aborted) console.error("Preview metric calculation failed", error);
     } finally {
       if (previewFrameRef.current === controller) previewFrameRef.current = null;
       if (previewRef.current !== frame || canvasRef.current !== canvas) void requestPreview();
@@ -455,128 +465,153 @@ export function OverlayExport({ dataset, range, apiKey, scene, source = null, me
   const exportOffline = async (estimate: boolean, controller: AbortController) => {
     const bridge = window.replaymod!;
     const exportDataset = prepareExportDataset ? await prepareExportDataset(settings.fps, controller.signal) : dataset;
-    controller.signal.throwIfAborted();
-    if (!exportDataset) throw new Error("导出前无法准备高精度轨迹。");
-    const fullPlan = new OfflineFramePlan({
-      width: settings.width, height: settings.height, fps: settings.fps,
-      ...(useConstantQuality ? {bitrate: 0, crf} : {bitrate: targetBitrate}),
-      cpuUsed: encodingPresets[encodingPreset].cpuUsed,
-      start: exportStart, end: exportEnd,
-    });
-    const sampleDurationMs = Math.min(1000, exportEnd - exportStart);
-    const sampleStart = exportStart + (exportEnd - exportStart - sampleDurationMs) / 2;
-    const plan = estimate && sampleDurationMs < exportEnd - exportStart
-      ? new OfflineFramePlan({...fullPlan.options, start: sampleStart, end: sampleStart + sampleDurationMs})
-      : fullPlan;
-    let request: CompositeExportRequest | undefined;
-    if (format !== "transparent" && source && sourceStart !== null) {
-      request = {
-        sourcePath: source.sourcePath, offsetSeconds: (plan.options.start - sourceStart) / 1000, codec: format,
-        preferHardware, hardwareQuality: useConstantQuality ? quality.hardware : undefined,
-      };
-    }
-    const session = await (estimate ? bridge.beginExportEstimate(plan.options, request) : bridge.beginOfflineExport(plan.options, request));
-    if (!session) { setProgress(null); return; }
-    offlineSessionRef.current = session.id;
-    const hardwareNames = {videotoolbox: "VideoToolbox", nvenc: "NVENC", qsv: "Quick Sync", amf: "AMF"};
-    const selectedEncoder = request ? (session.hardware ? `${hardwareNames[session.hardware]} 硬件编码` : "软件编码") : null;
-    setActiveEncoder(selectedEncoder);
-    if (cancelExportRef.current) controller.abort();
-    // A dedicated canvas creates its context with the readback hint on the
-    // first call and leaves the interactive preview untouched during export.
-    const canvas = document.createElement("canvas");
-    canvas.width = settings.width;
-    canvas.height = settings.height;
-    const context = canvas.getContext("2d", {willReadFrequently: true});
-    const exportScene = createExportScene(scene), navigationMap = navigationMapRef.current;
-    const navigationPixelRatio = navigationMap?.getPixelRatio();
-    let annotationCapture: ReplayCanvasCapture | undefined;
-    let lastProgress = -Infinity;
-    let sampleBytes: number | undefined;
-    let frameIndex = -1;
-    const overlayTop = request ? compositeOverlayTop(settings.height) : 0;
-    const exportStarted = performance.now();
-    let renderMs = 0, readbackMs = 0, writeMs = 0, finalizeMs = 0;
     try {
-      if (!context) throw new Error("无法创建导出画布。");
-      if (controller.signal.aborted) throw new Error("导出已取消。");
-      bindNavigationScene(exportScene, settings.showMap);
-      if (settings.showMap) {
-        const container = navigationContainerRef.current;
-        if (!container || !navigationMap) throw new Error("导航地图尚未就绪。");
-        const pixelRatio = settings.width / 1920;
-        navigationMap.setPixelRatio(pixelRatio);
-        annotationCapture = new ReplayCanvasCapture(container, exportScene, {width: MINIMAP_SIZE, height: MINIMAP_SIZE, metrics: false, pixelRatio});
-        // The shared Layer graph owns annotations for this export. Keep the
-        // legacy preview path available and restore it when the session ends.
-        if (navigationMap.getLayer("export-annotation-routes")) navigationMap.setLayoutProperty("export-annotation-routes", "visibility", "none");
-      }
-      await renderOfflineFrames(plan, exportScene.clock, controller.signal, {
-        render: async work => {
-          frameIndex = work.frame;
-          const started = performance.now();
-          const value = sample(exportDataset, work.timestamp);
-          let navigation = null, annotations = null;
-          if (settings.showMap && hasProcessedCoverage(exportDataset, work.timestamp)) {
-            const map = navigationMapRef.current;
-            if (!map) throw new Error("地图尚未就绪。");
-            updateNavigationMap(exportDataset, work.timestamp, value);
-            const center = map.getCenter();
-            exportScene.setMapViewState({longitude: center.lng, latitude: center.lat, zoom: map.getZoom(), bearing: map.getBearing(), pitch: map.getPitch()});
-            [annotations] = await Promise.all([
-              annotationCapture?.capture(work.timestamp, work.frame, exportScene.current.mapViewState, controller.signal) ?? null,
-              waitNavigationFrame(map, controller.signal, true),
-            ]);
-            if (annotationCapture && !annotations) throw new FrameRenderError("annotations", "标注 GPU 帧未完成，导出已停止。");
-            navigation = navigationCanvas(exportScene.current.visibility.trajectory);
-          }
-          drawOverlay(context, exportDataset, work.timestamp, settings, navigation, value, annotations);
-          const readbackStarted = performance.now();
-          renderMs += readbackStarted - started;
-          const pixels = context.getImageData(0, overlayTop, settings.width, settings.height - overlayTop).data;
-          readbackMs += performance.now() - readbackStarted;
-          return new Uint8Array(pixels.buffer, pixels.byteOffset, pixels.byteLength);
-        },
-        encode: async (work, pixels) => {
-          const started = performance.now();
-          await bridge.writeOfflineExportFrame(session.id, work.segment, work.index, pixels);
-          writeMs += performance.now() - started;
-        },
-        finishSegment: async segment => {
-          const started = performance.now();
-          const result = await bridge.finishOfflineExportSegment(session.id, segment);
-          finalizeMs += performance.now() - started;
-          sampleBytes = result.sampleBytes;
-        },
-        progress: value => {
-          const now = performance.now();
-          if (now - lastProgress >= 250 || value === 1) { setProgress(value); lastProgress = now; }
-        },
+      controller.signal.throwIfAborted();
+      if (!exportDataset) throw new Error("导出前无法准备高精度轨迹。");
+      const fullPlan = new OfflineFramePlan({
+        width: settings.width, height: settings.height, fps: settings.fps,
+        ...(useConstantQuality ? {bitrate: 0, crf} : {bitrate: targetBitrate}),
+        cpuUsed: encodingPresets[encodingPreset].cpuUsed,
+        start: exportStart, end: exportEnd,
       });
-      const paths = await bridge.completeOfflineExport(session.id);
-      if (estimate && sampleBytes !== undefined) {
-        setSampleEstimate({dataset, range, settings, source, mediaOffsetMs, bytes: Math.round(sampleBytes * fullPlan.totalFrames / plan.totalFrames)});
-      } else if (!estimate) {
-        console.info(`[offline-export] complete frames=${plan.totalFrames} elapsed_ms=${Math.round(performance.now() - exportStarted)} render_ms=${Math.round(renderMs)} readback_ms=${Math.round(readbackMs)} write_ms=${Math.round(writeMs)} finalize_ms=${Math.round(finalizeMs)}`);
-        setExportError(`已保存：${paths[0]}${selectedEncoder ? `（${selectedEncoder}）` : ""}`);
+      const sampleDurationMs = Math.min(1000, exportEnd - exportStart);
+      const sampleStart = exportStart + (exportEnd - exportStart - sampleDurationMs) / 2;
+      const plan = estimate && sampleDurationMs < exportEnd - exportStart
+        ? new OfflineFramePlan({...fullPlan.options, start: sampleStart, end: sampleStart + sampleDurationMs})
+        : fullPlan;
+      let request: CompositeExportRequest | undefined;
+      if (format !== "transparent" && source && sourceStart !== null) {
+        request = {
+          sourcePath: source.sourcePath, offsetSeconds: (plan.options.start - sourceStart) / 1000, codec: format,
+          preferHardware, hardwareQuality: useConstantQuality ? quality.hardware : undefined,
+        };
       }
-    } catch (error) {
-      if (!controller.signal.aborted && !cancelExportRef.current) {
-        const stage = error instanceof FrameRenderError ? error.stage : "other";
-        const seconds = (Math.max(0, frameIndex) / settings.fps).toFixed(3);
-        console.error(`[offline-export] failed stage=${stage} frame=${frameIndex} seconds=${seconds}`);
-        setExportError(error instanceof Error ? error.message : "离线导出失败。");
+      const session = await (estimate ? bridge.beginExportEstimate(plan.options, request) : bridge.beginOfflineExport(plan.options, request));
+      if (!session) { setProgress(null); return; }
+      offlineSessionRef.current = session.id;
+      const hardwareNames = {videotoolbox: "VideoToolbox", nvenc: "NVENC", qsv: "Quick Sync", amf: "AMF"};
+      const selectedEncoder = request ? (session.hardware ? `${hardwareNames[session.hardware]} 硬件编码` : "软件编码") : null;
+      setActiveEncoder(selectedEncoder);
+      if (cancelExportRef.current) controller.abort();
+      // A dedicated canvas creates its context with the readback hint on the
+      // first call and leaves the interactive preview untouched during export.
+      const canvas = document.createElement("canvas");
+      canvas.width = settings.width;
+      canvas.height = settings.height;
+      const context = canvas.getContext("2d", {willReadFrequently: true});
+      const exportScene = createExportScene(scene), navigationMap = navigationMapRef.current;
+      const navigationPixelRatio = navigationMap?.getPixelRatio();
+      let annotationCapture: ReplayCanvasCapture | undefined;
+      let lastProgress = -Infinity;
+      let sampleBytes: number | undefined;
+      let frameIndex = -1;
+      const overlayTop = request ? compositeOverlayTop(settings.height) : 0;
+      const exportStarted = performance.now();
+      let renderMs = 0, readbackMs = 0, writeMs = 0, finalizeMs = 0;
+      const exportMetrics = timelineMetricClientFor(exportDataset);
+      const releaseMetrics = exportMetrics.retain();
+      const batchKey = Symbol();
+      const batchSize = 4096;
+      let metricBatch: Float64Array | undefined;
+      let batchStart = -1;
+      const frameMetrics = async (index: number) => {
+        if (!metricBatch || index >= batchStart + metricBatch.length / 2) {
+          batchStart = index;
+          const count = Math.min(batchSize, plan.totalFrames - index);
+          const times = Float64Array.from({length: count}, (_, offset) => plan.options.start + (index + offset) * 1000 / plan.options.fps);
+          metricBatch = await exportMetrics.request(batchKey, {operation: "frameMetrics", start: 0, end: 0, count, times});
+          controller.signal.throwIfAborted();
+          if (!metricBatch) throw new Error("导出指标计算中断。");
+        }
+        const offset = (index - batchStart) * 2;
+        return {speed: metricBatch[offset], covered: metricBatch[offset + 1] === 1};
+      };
+      try {
+        if (!context) throw new Error("无法创建导出画布。");
+        if (controller.signal.aborted) throw new Error("导出已取消。");
+        bindNavigationScene(exportScene, settings.showMap);
+        if (settings.showMap) {
+          const container = navigationContainerRef.current;
+          if (!container || !navigationMap) throw new Error("导航地图尚未就绪。");
+          const pixelRatio = settings.width / 1920;
+          navigationMap.setPixelRatio(pixelRatio);
+          annotationCapture = new ReplayCanvasCapture(container, exportScene, {width: MINIMAP_SIZE, height: MINIMAP_SIZE, metrics: false, pixelRatio});
+          // The shared Layer graph owns annotations for this export. Keep the
+          // legacy preview path available and restore it when the session ends.
+          if (navigationMap.getLayer("export-annotation-routes")) navigationMap.setLayoutProperty("export-annotation-routes", "visibility", "none");
+        }
+        await renderOfflineFrames(plan, exportScene.clock, controller.signal, {
+          render: async work => {
+            frameIndex = work.frame;
+            const started = performance.now();
+            const {speed, covered} = await frameMetrics(work.frame);
+            const value = sample(exportDataset, work.timestamp, speed);
+            let navigation = null, annotations = null;
+            if (settings.showMap && covered) {
+              const map = navigationMapRef.current;
+              if (!map) throw new Error("地图尚未就绪。");
+              updateNavigationMap(exportDataset, work.timestamp, value);
+              const center = map.getCenter();
+              exportScene.setMapViewState({longitude: center.lng, latitude: center.lat, zoom: map.getZoom(), bearing: map.getBearing(), pitch: map.getPitch()});
+              [annotations] = await Promise.all([
+                annotationCapture?.capture(work.timestamp, work.frame, exportScene.current.mapViewState, controller.signal) ?? null,
+                waitNavigationFrame(map, controller.signal, true),
+              ]);
+              if (annotationCapture && !annotations) throw new FrameRenderError("annotations", "标注 GPU 帧未完成，导出已停止。");
+              navigation = navigationCanvas(exportScene.current.visibility.trajectory);
+            }
+            drawOverlay(context, covered, work.timestamp, settings, navigation, value, annotations);
+            const readbackStarted = performance.now();
+            renderMs += readbackStarted - started;
+            const pixels = context.getImageData(0, overlayTop, settings.width, settings.height - overlayTop).data;
+            readbackMs += performance.now() - readbackStarted;
+            return new Uint8Array(pixels.buffer, pixels.byteOffset, pixels.byteLength);
+          },
+          encode: async (work, pixels) => {
+            const started = performance.now();
+            await bridge.writeOfflineExportFrame(session.id, work.segment, work.index, pixels);
+            writeMs += performance.now() - started;
+          },
+          finishSegment: async segment => {
+            const started = performance.now();
+            const result = await bridge.finishOfflineExportSegment(session.id, segment);
+            finalizeMs += performance.now() - started;
+            sampleBytes = result.sampleBytes;
+          },
+          progress: value => {
+            const now = performance.now();
+            if (now - lastProgress >= 250 || value === 1) { setProgress(value); lastProgress = now; }
+          },
+        });
+        const paths = await bridge.completeOfflineExport(session.id);
+        if (estimate && sampleBytes !== undefined) {
+          setSampleEstimate({dataset, range, settings, source, mediaOffsetMs, bytes: Math.round(sampleBytes * fullPlan.totalFrames / plan.totalFrames)});
+        } else if (!estimate) {
+          console.info(`[offline-export] complete frames=${plan.totalFrames} elapsed_ms=${Math.round(performance.now() - exportStarted)} render_ms=${Math.round(renderMs)} readback_ms=${Math.round(readbackMs)} write_ms=${Math.round(writeMs)} finalize_ms=${Math.round(finalizeMs)}`);
+          setExportError(`已保存：${paths[0]}${selectedEncoder ? `（${selectedEncoder}）` : ""}`);
+        }
+      } catch (error) {
+        if (!controller.signal.aborted && !cancelExportRef.current) {
+          const stage = error instanceof FrameRenderError ? error.stage : "other";
+          const seconds = (Math.max(0, frameIndex) / settings.fps).toFixed(3);
+          console.error(`[offline-export] failed stage=${stage} frame=${frameIndex} seconds=${seconds}`);
+          setExportError(error instanceof Error ? error.message : "离线导出失败。");
+        }
+      } finally {
+        controller.abort();
+        releaseMetrics();
+        try { annotationCapture?.destroy(); } catch (error) { console.error("Export renderer cleanup failed", error); }
+        await bridge.cancelOfflineExport(session.id).catch(() => {});
+        if (navigationMapRef.current === navigationMap && navigationMap) {
+          if (navigationPixelRatio !== undefined) navigationMap.setPixelRatio(navigationPixelRatio);
+          bindNavigationScene(scene);
+        }
+        if (offlineSessionRef.current === session.id) offlineSessionRef.current = null;
+        setProgress(null);
       }
     } finally {
-      controller.abort();
-      try { annotationCapture?.destroy(); } catch (error) { console.error("Export renderer cleanup failed", error); }
-      await bridge.cancelOfflineExport(session.id).catch(() => {});
-      if (navigationMapRef.current === navigationMap && navigationMap) {
-        if (navigationPixelRatio !== undefined) navigationMap.setPixelRatio(navigationPixelRatio);
-        bindNavigationScene(scene);
-      }
-      if (offlineSessionRef.current === session.id) offlineSessionRef.current = null;
-      setProgress(null);
+      const id = exportDataset?.nativeDatasetId;
+      if (id !== undefined && id !== dataset.nativeDatasetId) bridge.releaseNativeDataset(id);
     }
   };
 

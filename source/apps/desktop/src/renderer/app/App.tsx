@@ -1,11 +1,12 @@
+import { useTimelineMetricClient } from "../features/timeline/TimelineMetricClient";
 import { isEditableTarget } from "../shared/keyboard";
 import {motionInputPoints, withProcessedTrajectory} from "../features/timeline/processedTrajectory";
-import type {MotionGpsResult} from "../../../../../packages/media/src/gps-motion";
+import type { AppliedMotionResult } from "../../shared/mediaAlignment";
 import {LocalSpeechModels} from "../features/audio/LocalSpeechModels";
 import { AudioTextEditor } from "../features/audio/AudioTextEditor";
 import {VideoPreview, videoTimeBounds} from "../features/export/VideoPreview";
 import { HDRSettings } from "../features/settings/HDRSettings";
-import { defaultTimelineMetrics, hasProcessedCoverage, type TimelineMetricsSettings } from "../features/timeline/metrics";
+import { defaultTimelineMetrics, type TimelineMetricsSettings } from "../features/timeline/metrics";
 import { useCachedState, readCached, writeCached, cacheError } from "../shared/cache";
 import type { AnnotationProject, MapCoordinate } from "../../../../../packages/data/src";
 import type { TerrainProfilePoint } from "../features/map/elevation";
@@ -27,7 +28,7 @@ import {
   type AstronomyMapState, type ObservationPoint,
 } from "../features/astronomy/astronomy";
 import { FlightPanel } from "../features/flights/FlightPanel";
-import { defaultLayerVisibility, renderLayerLabels, type RenderLayerId } from "../render-engine/LayerVisibility";
+import { defaultAstronomyLayerVisibility, defaultLayerVisibility, renderLayerLabels, type RenderLayerId } from "../render-engine/LayerVisibility";
 import {
   Timeline,
   type TimelineFocusRequest,
@@ -77,8 +78,6 @@ export function App() {
   const replaySceneRef = useRef<ReplayScene | null>(null);
   if (!replaySceneRef.current) replaySceneRef.current = new ReplayScene();
   const replayScene = replaySceneRef.current;
-  const resolvedLayerVisibility = {...defaultLayerVisibility, ...layerVisibility};
-  useEffect(() => replayScene.setVisibility(layerVisibility), [replayScene, layerVisibility]);
   const syncReplayMapView = useCallback((viewState: import("../render-engine/ReplayCamera").ReplayCamera) => {
     replayScene.setMapViewState(viewState);
   }, [replayScene]);
@@ -92,6 +91,12 @@ export function App() {
   const [previewHost,setPreviewHost] = useState<HTMLDivElement|null>(null);
   useEffect(()=>{if(activeTab === "export")setActiveTab("sources");},[activeTab,setActiveTab]);
   const astronomyActive = activeTab === "astronomy";
+  const [astronomyLayerVisibility, setAstronomyLayerVisibility] = useState(defaultAstronomyLayerVisibility);
+  const activeLayerVisibility = astronomyActive ? astronomyLayerVisibility : layerVisibility;
+  const layerDefaults = astronomyActive ? defaultAstronomyLayerVisibility : defaultLayerVisibility;
+  const setActiveLayerVisibility = astronomyActive ? setAstronomyLayerVisibility : setLayerVisibility;
+  const resolvedLayerVisibility = useMemo(() => ({...layerDefaults, ...activeLayerVisibility}), [layerDefaults, activeLayerVisibility]);
+  useEffect(() => replayScene.setVisibility(resolvedLayerVisibility), [replayScene, resolvedLayerVisibility]);
   const [observationOffset, setObservationOffset] = useState(() => -new Date().getTimezoneOffset());
   const [observationClock, setObservationClock] = useState(() => observationNow(observationOffset));
   const [observationPoint, setObservationPoint] = useState<ObservationPoint | null>(null);
@@ -172,11 +177,39 @@ export function App() {
   const [alignmentPreviewOffset, setAlignmentPreviewOffset] = useState(0);
   const mediaRange = useMemo(() => mediaActive ? videoTimeBounds(mediaSource) : null, [mediaActive, mediaSource]);
   const [rawPointDataset, setPointDataset] = useState<PointDataset | null>(null);
-  const [motionGps,setMotionGps]=useState<{raw:PointDataset;path:string;result:MotionGpsResult}|null>(null);
-  const pointDataset=useMemo(()=>rawPointDataset&&motionGps?.raw===rawPointDataset&&motionGps.path===mediaSource?.sourcePath
-    && (mediaActive || motionGps.result.videoStartSeconds===mediaSource.creationTimeSeconds)
-    ? withProcessedTrajectory(rawPointDataset,motionGps.result) : rawPointDataset,
-  [rawPointDataset,motionGps,mediaSource?.sourcePath,mediaSource?.creationTimeSeconds,mediaActive]);
+  const previousNativeDataset = useRef<number | undefined>(undefined);
+  const nativeDatasetId = rawPointDataset?.nativeDatasetId;
+  useEffect(() => {
+    const previous = previousNativeDataset.current;
+    previousNativeDataset.current = nativeDatasetId;
+    if (previous !== undefined && previous !== nativeDatasetId) window.replaymod?.releaseNativeDataset(previous);
+  }, [nativeDatasetId]);
+  const [motionGps,setMotionGps]=useState<{raw:PointDataset;path:string;result:AppliedMotionResult}|null>(null);
+  const previousNativeMotion = useRef<number | undefined>(undefined);
+  const nativeMotionId = motionGps && "nativeDatasetId" in motionGps.result ? motionGps.result.nativeDatasetId : undefined;
+  useEffect(() => {
+    const previous = previousNativeMotion.current;
+    previousNativeMotion.current = nativeMotionId;
+    if (previous !== undefined && previous !== nativeMotionId) window.replaymod?.releaseNativeDataset(previous);
+  }, [nativeMotionId]);
+  const [derivedMotion, setDerivedMotion] = useState<{request: NonNullable<typeof motionGps>; dataset: PointDataset} | null>(null);
+  useEffect(() => {
+    if (!motionGps || motionGps.raw !== rawPointDataset || motionGps.path !== mediaSource?.sourcePath) {
+      setDerivedMotion(null);
+      return;
+    }
+    let current = true;
+    void withProcessedTrajectory(motionGps.raw, motionGps.result).then(dataset => {
+      if (current) setDerivedMotion({request: motionGps, dataset});
+    }).catch(error => {
+      if (current) console.error("Unable to apply native trajectory columns", error);
+    });
+    return () => { current = false; };
+  }, [motionGps, rawPointDataset, mediaSource?.sourcePath]);
+  const pointDataset = rawPointDataset && motionGps && derivedMotion?.request === motionGps &&
+    motionGps.raw === rawPointDataset && motionGps.path === mediaSource?.sourcePath &&
+    (mediaActive || motionGps.result.videoStartSeconds === mediaSource.creationTimeSeconds)
+      ? derivedMotion.dataset : rawPointDataset;
   const gpsInputRef=useRef<{raw:PointDataset|null;path:string|null}>({raw:rawPointDataset,path:null});
   const [flightRoutes, setFlightRoutes] = useState<readonly (readonly [number, number])[][]>([]);
   const [flightRouteSegments, setFlightRouteSegments] = useState<readonly FlightRouteSegment[]>([]);
@@ -204,8 +237,11 @@ export function App() {
     if (!duration || rawPointDataset.timeBounds[1] < start * 1000 || rawPointDataset.timeBounds[0] > (start + duration) * 1000) {
       return pointDataset ?? undefined;
     }
-    const points = motionInputPoints(rawPointDataset, start, duration);
-    if (!points.length) return pointDataset ?? undefined;
+    const input = rawPointDataset.nativeDatasetId === undefined
+      ? {points: await motionInputPoints(rawPointDataset, start, duration)}
+      : {datasetId: rawPointDataset.nativeDatasetId};
+    signal.throwIfAborted();
+    if (input.points?.length === 0) return pointDataset ?? undefined;
     const id = crypto.randomUUID();
     return new Promise<PointDataset>((resolve, reject) => {
       const cleanup = () => {
@@ -219,22 +255,43 @@ export function App() {
       };
       const unsubscribe = bridge.onMediaGpsResult(update => {
         if (update.id !== id) return;
-        cleanup();
-        try {
-          if ("error" in update) throw new Error(update.error);
-          resolve(withProcessedTrajectory(rawPointDataset, update.result));
-        } catch (error) { reject(error); }
+        unsubscribe();
+        if ("error" in update) {
+          cleanup();
+          reject(new Error(update.error));
+          return;
+        }
+        void withProcessedTrajectory(rawPointDataset, update.result).then(dataset => {
+          signal.throwIfAborted();
+          resolve(dataset);
+        }).catch(error => {
+          if ("nativeDatasetId" in update.result) bridge.releaseNativeDataset(update.result.nativeDatasetId);
+          reject(error);
+        }).finally(cleanup);
       });
       signal.addEventListener("abort", abort, {once: true});
       try {
-        bridge.postMediaGps(id, {sourcePath: mediaSource.sourcePath, creationTimeSeconds, offsetSeconds, points, precision: "export", sampleRateHz});
+        bridge.postMediaGps(id, {...input, sourcePath: mediaSource.sourcePath, creationTimeSeconds, offsetSeconds, precision: "export", sampleRateHz});
       } catch (error) { cleanup(); reject(error); }
     });
   }, [mediaOffsetMs, mediaSource, pointDataset, rawPointDataset]);
   const overlayPreviewTime = currentTime === null ? null : currentTime + mediaOffsetMs;
   const hasTrajectoryAtPreviewTime = pointDataset !== null && overlayPreviewTime !== null
     && overlayPreviewTime >= pointDataset.timeBounds[0] && overlayPreviewTime <= pointDataset.timeBounds[1];
-  const hasGpsGap = pointDataset !== null && overlayPreviewTime !== null && !hasProcessedCoverage(pointDataset, overlayPreviewTime);
+  const coverageMetrics = useTimelineMetricClient(pointDataset);
+  const coverageKey = useRef(Symbol());
+  const [coverage, setCoverage] = useState<{dataset: PointDataset; timestamp: number; covered: boolean} | null>(null);
+  useEffect(() => {
+    if (!coverageMetrics || !pointDataset?.processedMotion || overlayPreviewTime === null) return;
+    let current = true;
+    void coverageMetrics.request(coverageKey.current, {
+      operation: "coverage", start: 0, end: 0, count: 1, times: Float64Array.of(overlayPreviewTime),
+    }).then(values => {
+      if (values && current) setCoverage({dataset: pointDataset, timestamp: overlayPreviewTime, covered: values[0] === 1});
+    }).catch(error => { if (current) console.error("Trajectory coverage query failed", error); });
+    return () => { current = false; };
+  }, [coverageMetrics, pointDataset, overlayPreviewTime]);
+  const hasGpsGap = coverage?.dataset === pointDataset && coverage?.timestamp === overlayPreviewTime && !coverage.covered;
   const playbackBounds = mediaRange ?? pointDataset?.timeBounds;
   const [playing, setPlaying] = useState(false);
   const playbackRef = useRef<ReplayPlayback | null>(null);
@@ -602,22 +659,28 @@ export function App() {
           <span>{isLoadingData ? "正在读取轨迹…" : pointDataset?.sourceName ?? "选择轨迹文件…"}</span>
           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg>
         </button>
-        <nav className="titlebar-map-tools" aria-label="地图工具">
+        {!mediaActive && maptilerKey && <nav className="titlebar-map-tools" aria-label="地图工具">
           <div className="render-layer-toggles" aria-label="图层开关">
             {(Object.keys(renderLayerLabels) as RenderLayerId[]).map(id => <button
               key={id} type="button" aria-pressed={resolvedLayerVisibility[id]}
               title={id === "transit" ? "轨道交通 · 城市级别显示线路，放大后显示站点、站名和出入口" : renderLayerLabels[id]}
-              onClick={() => setLayerVisibility(previous => ({...defaultLayerVisibility, ...previous, [id]: !(previous[id] ?? defaultLayerVisibility[id])}))}
+              onClick={() => setActiveLayerVisibility(previous => ({...layerDefaults, ...previous, [id]: !(previous[id] ?? layerDefaults[id])}))}
             >{renderLayerLabels[id]}</button>)}
           </div>
-          {([
+          {!astronomyActive && ([
             {mode: "select", label: "选择", path: "M5 3l14 9-7 1-3 7Z"},
             {mode: "point", label: "标点", path: "M12 21s7-6 7-12a7 7 0 1 0-14 0c0 6 7 12 7 12Z M15 9a3 3 0 1 1-6 0 3 3 0 0 1 6 0"},
             {mode: "route", label: "画路线", path: "M6 6h9a4 4 0 0 1 0 8H9a4 4 0 0 0 0 8 M6 3v6 M3 6h6 M18 19v4 M16 21h4"},
           ] as const).map(tool => <button key={tool.mode} className={`tool-button ${drawMode === tool.mode ? "active" : ""}`}
             type="button" title={tool.label} aria-label={tool.label} aria-pressed={drawMode === tool.mode}
-            disabled={astronomyActive || (tool.mode !== "select" && !annotationsReady)}
-            onClick={() => {setDrawMode(tool.mode); setDraftCoordinates([]);}}>
+            disabled={tool.mode !== "select" && !annotationsReady}
+            onClick={() => {
+              if (tool.mode !== "select" && !resolvedLayerVisibility.annotations) {
+                setLayerVisibility(previous => ({...previous, annotations: true}));
+              }
+              setDrawMode(tool.mode);
+              setDraftCoordinates([]);
+            }}>
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={tool.path}/></svg>
           </button>)}
           {!astronomyActive && drawMode === "route" && <>
@@ -628,7 +691,7 @@ export function App() {
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M9 5 4 10l5 5 M4 10h10a6 6 0 0 1 0 12"/></svg>
             </button>
           </>}
-        </nav>
+        </nav>}
         <div className="titlebar-legend-slot" ref={setMapLegendContainer} />
       </header>
 
@@ -642,7 +705,10 @@ export function App() {
                 setLeftPanelCollapsed(true);
                 return;
               }
-              if (tab.id === "astronomy") setBottomPanelCollapsed(false);
+              if (tab.id === "astronomy") {
+                if (!astronomyActive) setAstronomyLayerVisibility(defaultAstronomyLayerVisibility);
+                setBottomPanelCollapsed(false);
+              }
               setActiveTab(tab.id);
               setLeftPanelCollapsed(false);
             }}>
@@ -720,7 +786,7 @@ export function App() {
                 if (!result) { setMotionGps(null); return; }
                 if(rawPointDataset&&gpsInputRef.current.raw===rawPointDataset&&gpsInputRef.current.path===mediaSource.sourcePath) {
                   startTransition(()=>setMotionGps({raw:rawPointDataset,path:mediaSource.sourcePath,result}));
-                }
+                } else if ("nativeDatasetId" in result) window.replaymod?.releaseNativeDataset(result.nativeDatasetId);
               }}
               onAligned={next=>{
                 const nextRange = videoTimeBounds(next);

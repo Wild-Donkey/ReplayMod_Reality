@@ -18,6 +18,7 @@ const entryName = /^[a-z0-9-]+\.bin$/;
 // last use across launches, independently of the provider's refresh timestamp.
 export class ResourceCache {
   private readonly entries = new Map<string, number>();
+  private readonly pinned = new Map<string, number>();
   private bytes = 0;
   private lastUse = 0;
   private queue: Promise<unknown>;
@@ -81,7 +82,7 @@ export class ResourceCache {
   private async trim() {
     for (const file of this.entries.keys()) {
       if (this.bytes <= this.limit) break;
-      await this.remove(file);
+      if (!this.pinned.has(file)) await this.remove(file);
     }
   }
 
@@ -113,29 +114,96 @@ export class ResourceCache {
     });
   }
 
+  private async store(file: string, bytes: Uint8Array) {
+    const target = path.join(this.directory, file);
+    const temporary = `${target}.tmp`;
+    try {
+      await writeFile(temporary, bytes, { mode: 0o600 });
+      const now = this.nextUse() / 1000;
+      await utimes(temporary, now, now);
+      await rename(temporary, target);
+    } catch (error) {
+      await rm(temporary, { force: true }).catch(console.warn);
+      throw error;
+    }
+    this.forget(file);
+    this.entries.set(file, bytes.byteLength);
+    this.bytes += bytes.byteLength;
+  }
+
   write(namespace: Namespace, key: string, value: unknown): Promise<boolean> {
     const file = this.file(namespace, key);
     return this.enqueue(async () => {
       const bytes = serialize(value);
       if (bytes.byteLength > this.limit) return false;
-      const target = path.join(this.directory, file);
-      const temporary = `${target}.tmp`;
-      try {
-        await writeFile(temporary, bytes, { mode: 0o600 });
-        // Retain the old entry until the replacement has been committed.
-        const now = this.nextUse() / 1000;
-        await utimes(temporary, now, now);
-        await rename(temporary, target);
-      } catch (error) {
-        await rm(temporary, { force: true }).catch(console.warn);
-        throw error;
-      }
-      this.forget(file);
-      this.entries.set(file, bytes.byteLength);
-      this.bytes += bytes.byteLength;
+      await this.store(file, bytes);
       await this.trim();
       return true;
     });
+  }
+
+  /** Pin raw cache bytes until an external consumer closes the file. */
+  async useRawFile<T>(namespace: Namespace, key: string, load: () => Promise<Uint8Array>,
+    use: (filename: string) => Promise<T>): Promise<T> {
+    const file = this.file(namespace, key);
+    const target = path.join(this.directory, file);
+    const acquire = async () => {
+      const size = this.entries.get(file);
+      if (size === undefined) return false;
+      const now = this.nextUse();
+      try {
+        await utimes(target, now / 1000, now / 1000);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        this.forget(file);
+        return false;
+      }
+      this.entries.delete(file);
+      this.entries.set(file, size);
+      this.pinned.set(file, (this.pinned.get(file) ?? 0) + 1);
+      return true;
+    };
+    if (!await this.enqueue(acquire)) {
+      const bytes = await load();
+      await this.enqueue(async () => {
+        if (await acquire()) return;
+        await this.store(file, bytes);
+        this.pinned.set(file, 1);
+      });
+    }
+    try {
+      return await use(target);
+    } finally {
+      await this.enqueue(async () => {
+        const count = this.pinned.get(file)!;
+        if (count === 1) this.pinned.delete(file);
+        else this.pinned.set(file, count - 1);
+        await this.trim();
+      });
+    }
+  }
+
+  /** Track a file whose binary format is owned by the native service. */
+  async useNativeFile<T>(namespace: Namespace, key: string, use: (filename: string) => Promise<T>): Promise<T> {
+    const file = this.file(namespace, key);
+    const target = path.join(this.directory, file);
+    await this.queue;
+    const result = await use(target);
+    await this.enqueue(async () => {
+      try {
+        const info = await stat(target);
+        const now = this.nextUse() / 1000;
+        await utimes(target, now, now);
+        this.forget(file);
+        this.entries.set(file, info.size);
+        this.bytes += info.size;
+        await this.trim();
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") this.forget(file);
+        else console.warn(error);
+      }
+    });
+    return result;
   }
 
   recentKeys(namespace: Namespace, prefix: string, budget: number): Promise<string[]> {

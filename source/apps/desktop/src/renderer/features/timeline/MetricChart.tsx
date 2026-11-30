@@ -6,8 +6,8 @@ import type { ReplayMetricSeries } from "../../render-engine/MetricSeries";
 import { MetricCanvasFallback } from "../../render-engine/MetricCanvasFallback";
 import { useReplayVisual } from "../../render-engine/useReplayVisual";
 import type { ReplayScene } from "../../render-engine/ReplayScene";
-import { smoothSpeedCurve, metricCurve, smoothedSpeed, continuousDensity, type TimelineMetricsSettings } from "./metrics";
-import { SpeedCurveClient } from "./speedCurveClient";
+import type { TimelineMetricsSettings } from "./metrics";
+import { useTimelineMetricClient } from "./TimelineMetricClient";
 
 export function MetricChart({ scene, dataset, viewRange: requestedRange, metrics, axisContainer }: {
   scene: ReplayScene; dataset: PointDataset | null; viewRange: TimeBounds | null; metrics: TimelineMetricsSettings; axisContainer: RefObject<HTMLDivElement | null>;
@@ -18,25 +18,21 @@ export function MetricChart({ scene, dataset, viewRange: requestedRange, metrics
   const viewRange = useDeferredValue(requestedRange);
   const engineVisual = useReplayVisual(scene, "timeline");
   const density = metrics.mode === "density";
-  const speedClient = useRef<SpeedCurveClient | null>(null);
-  const [speed, setSpeed] = useState<{ dataset: PointDataset; start: number; end: number; values: Float64Array } | null>(null);
+  const client = useTimelineMetricClient(dataset);
+  const curveKey = useRef(Symbol()), hoverKey = useRef(Symbol()), hoverRevision = useRef(0);
+  const [computed, setComputed] = useState<{ dataset: PointDataset; density: boolean; start: number; end: number; values: Float64Array } | null>(null);
   const start = viewRange?.[0], end = viewRange?.[1];
   const count = Math.max(2, Math.min(8192, Math.ceil(width * 2)));
+  const bandwidth = (metrics.densitySmoothingSeconds ?? 60) * 1000;
   useEffect(() => {
-    const client = new SpeedCurveClient();
-    speedClient.current = client;
-    return () => { client.close(); speedClient.current = null; };
-  }, []);
-  useEffect(() => {
-    if (!dataset || density || start === undefined || end === undefined || end <= start) return;
+    if (!client || !dataset || start === undefined || end === undefined || end <= start) return;
     let current = true;
-    speedClient.current?.request({ dataset, start, end, count, complete: values => {
-      if (!current) return;
-      const curve = values ?? Float64Array.from(smoothSpeedCurve(dataset, start, end, count), ([, value]) => value ?? Number.NaN);
-      setSpeed({ dataset, start, end, values: curve });
-    } });
+    void client.request(curveKey.current, {operation: density ? "density" : "speed", start, end, count, bandwidth})
+      .then(values => {
+        if (current && values) setComputed({dataset, density, start, end, values});
+      }).catch(error => { if (current) console.error("Timeline metric calculation failed", error); });
     return () => { current = false; };
-  }, [dataset, density, start, end, count]);
+  }, [client, dataset, density, start, end, count, bandwidth]);
   useEffect(() => {
     if (!element.current) return;
     const observer = new ResizeObserver(([entry]) => {
@@ -45,12 +41,7 @@ export function MetricChart({ scene, dataset, viewRange: requestedRange, metrics
     observer.observe(element.current);
     return () => observer.disconnect();
   }, []);
-  const densityCurve = useMemo(() => {
-    if (!density || !dataset || start === undefined || end === undefined || end <= start) return null;
-    const values = metricCurve(dataset, "density", start, end, count, (metrics.densitySmoothingSeconds ?? 60) * 1000);
-    return { start, end, values };
-  }, [density, dataset, start, end, count, metrics.densitySmoothingSeconds]);
-  const curve = density ? densityCurve : speed?.dataset === dataset ? speed : null;
+  const curve = computed?.dataset === dataset && computed?.density === density ? computed : null;
   const plot = useMemo(() => {
     if (!dataset || !curve || curve.end <= curve.start) return null;
     const { start: plotStart, end: plotEnd, values } = curve;
@@ -74,6 +65,7 @@ export function MetricChart({ scene, dataset, viewRange: requestedRange, metrics
     return {series, axisRange: range ? yDomain : null};
   }, [dataset, density, curve]);
   useEffect(() => {
+    hoverRevision.current++;
     setHover(null);
     if (plot) return scene.registerMetricSeries("timeline", plot.series);
   }, [plot, scene]);
@@ -87,18 +79,21 @@ export function MetricChart({ scene, dataset, viewRange: requestedRange, metrics
     </>, axisContainer.current)}
     <div ref={element} className="timeline-metric-plot"
       onPointerMove={event => {
-        if (!dataset || !plot) return;
+        if (!client || !plot) return;
         const rect = event.currentTarget.getBoundingClientRect();
         const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left) / Math.max(1, rect.width)));
         const picked = scene.picking.pick({viewId: "timeline", target: "metric", x: event.clientX, y: event.clientY, radius: 5});
         const [plotStart, plotEnd] = plot.series.xDomain;
         const time = picked?.timestamp ?? plotStart + ratio * (plotEnd - plotStart);
-        const value = density
-          ? continuousDensity(dataset.footprintTimestamps, time, (metrics.densitySmoothingSeconds ?? 60) * 1000)
-          : smoothedSpeed(dataset, time);
-        setHover({ x: event.clientX, y: rect.top, time, value });
+        const x = event.clientX, revision = ++hoverRevision.current;
+        void client.request(hoverKey.current, {
+          operation: density ? "density" : "speed", start: time, end: time, count: 0, bandwidth,
+        }).then(values => {
+          if (!values || revision !== hoverRevision.current) return;
+          setHover({x, y: rect.top, time, value: Number.isFinite(values[0]) ? values[0] : null});
+        }).catch(error => console.error("Timeline metric query failed", error));
       }}
-      onPointerLeave={() => setHover(null)}
+      onPointerLeave={() => { hoverRevision.current++; setHover(null); }}
       style={{ position: "absolute", inset: 0, overflow: "hidden" }}>
       {axisRange && <div className="timeline-metric-grid" aria-hidden="true" />}
       {!engineVisual && plot && <MetricCanvasFallback series={plot.series} />}

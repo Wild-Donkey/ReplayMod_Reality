@@ -55,7 +55,7 @@ export class MapResources {
   private readonly transitDownloads = new DownloadQueue(4);
   private readonly batchDownloads = new DownloadQueue(4);
 
-  constructor(private readonly cache: Pick<ResourceCache, "read" | "write">, private readonly fetchResource: FetchResource) {}
+  constructor(private readonly cache: Pick<ResourceCache, "read" | "write" | "useRawFile">, private readonly fetchResource: FetchResource) {}
 
   async load(rawUrl: string, direct = false, signal?: AbortSignal): Promise<Uint8Array> {
     const url = new URL(rawUrl);
@@ -98,6 +98,24 @@ export class MapResources {
       const abort = () => { release(); reject(signal!.reason); };
       signal?.addEventListener("abort", abort, { once: true });
       request.promise.then(data => { release(); resolve(data); }, error => { release(); reject(error); });
+    });
+  }
+
+  async useFlightTerrainTile<T>(rawUrl: string, signal: AbortSignal, use: (filename: string) => Promise<T>) {
+    const url = new URL(rawUrl);
+    if (url.protocol !== "https:" || url.hostname !== "api.maptiler.com" || url.port ||
+      url.username || url.password || !url.pathname.startsWith("/tiles/terrain-rgb-v2/")) {
+      throw new Error("不支持的地形瓦片地址");
+    }
+    signal.throwIfAborted();
+    const key = createHash("sha256").update(url.href).digest("hex");
+    return this.cache.useRawFile("maps", "flight-dem-" + key, async () => {
+      const bytes = await this.load(url.href, true, signal);
+      if (!bytes.length || bytes.length > 32 * 1024 * 1024) throw new Error("无效的地形瓦片");
+      return bytes;
+    }, filename => {
+      signal.throwIfAborted();
+      return use(filename);
     });
   }
 
@@ -159,7 +177,7 @@ export class MapResources {
     signal.throwIfAborted();
     const value = { at: Date.now(), data };
     this.remember(key, value);
-    if (data.byteLength <= 32 * 1024 * 1024) {
+    if (!direct && data.byteLength <= 32 * 1024 * 1024) {
       // Persistent writes retain the cache's atomic ordering, but rendering does
       // not wait for serialization, disk writes or LRU eviction.
       void this.cache.write("maps", key, value).catch(console.warn);

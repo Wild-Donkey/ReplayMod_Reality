@@ -1,43 +1,39 @@
 const {app, BrowserWindow} = require('electron');
-const fs = require('node:fs');
-const path = require('node:path');
-const ts = require('typescript');
-const root = path.resolve(__dirname, '../..');
-const compile = file => ts.transpileModule(fs.readFileSync(path.join(root, file), 'utf8'), {compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
 app.whenReady().then(async()=>{
- const window = new BrowserWindow({show:false,webPreferences:{contextIsolation:true,nodeIntegration:false}});
+ const {startTerrainFixture,terrainWorkerFixture}=require("../map/fixtures/terrain-worker.cjs");
+ const terrain=await startTerrainFixture();
+ const window = new BrowserWindow({show:false,webPreferences:{contextIsolation:true,nodeIntegration:false,sandbox:true}});
  try {
-  await window.loadURL('data:text/html,<html></html>');
+  await window.loadURL(terrain.url);
   const result = await window.webContents.executeJavaScript(`(async()=>{
-   const range={exports:{}};new Function('exports',${JSON.stringify(compile('apps/desktop/src/renderer/features/map/elevationRange.ts'))})(range.exports);
-   const mask={exports:{}};new Function('exports','require',${JSON.stringify(compile('apps/desktop/src/renderer/features/map/terrainWaterMask.ts'))})(mask.exports,()=>range.exports);
+   const queryTerrainTileForTest=(${terrainWorkerFixture})();
    const canvas=document.createElement('canvas');canvas.width=8;canvas.height=8;
-   const ctx=canvas.getContext('2d');ctx.fillStyle='rgb(2,54,104)';ctx.fillRect(0,0,8,8);
+   const tile={z:0,x:0,y:0};
+   const ctx=canvas.getContext('2d');
+   const apply=async(rings,ocean=false)=>{
+    ctx.fillStyle=ocean?'rgb(1,95,144)':'rgb(2,54,104)';
+    ctx.fillRect(0,0,8,8);
+    const image=await new Promise(resolve=>canvas.toBlob(resolve));
+    const {width,height,numeric}=await queryTerrainTileForTest({kind:'prepare',
+      request:{image:new Uint8Array(await image.arrayBuffer()),tile,ocean,mask:true},water:[{rings,ocean}]});
+    if(width!==8||height!==8||numeric.length!==8*8*2)throw new Error('Invalid float texture');
+    return numeric;
+   };
    const polygon=[
     [[-90,-66.513260443],[90,-66.513260443],[90,66.513260443],[-90,66.513260443],[-90,-66.513260443]],
     [[-45,-40.97989807],[45,-40.97989807],[45,40.97989807],[-45,40.97989807],[-45,-40.97989807]]
    ];
-   const map={getStyle:()=>({layers:[{id:'Water',type:'fill',source:'planet','source-layer':'water'}]}),getSource:()=>({}),isSourceLoaded:()=>true,querySourceFeatures:()=>[{geometry:{type:'Polygon',coordinates:polygon}}]};
-   await mask.exports.maskTerrainWater(map,canvas,{z:0,x:0,y:0},new AbortController().signal);
-   const pixel=(x,y)=>Array.from(ctx.getImageData(x,y,1,1).data).slice(0,3).join(',');
-   const basic={land:pixel(0,0),water:pixel(2,3),island:pixel(3,3)};
-   ctx.fillStyle='rgb(2,54,104)';ctx.fillRect(0,0,8,8);
-   const edgeMap={...map,querySourceFeatures:()=>[{geometry:{type:'Polygon',coordinates:[[
-    [-112.5,-55.776573],[112.5,-55.776573],[112.5,55.776573],[-112.5,55.776573],[-112.5,-55.776573]
-   ]]}}]};
-   await mask.exports.maskTerrainWater(edgeMap,canvas,{z:0,x:0,y:0},new AbortController().signal);
-   const raw=ctx.getImageData(0,0,8,8).data;const values=[];
-   for(let i=0;i<raw.length;i+=4)values.push(Math.round((-10000+(raw[i]*65536+raw[i+1]*256+raw[i+2])*.1)*10)/10);
-   const edgeValues=[...new Set(values)].sort((a,b)=>a-b);
-   ctx.fillStyle='rgb(1,95,144)';ctx.fillRect(0,0,8,8);
-   await mask.exports.maskTerrainWater(map,canvas,{z:0,x:0,y:0},new AbortController().signal,'water');
-   return {...basic,edgeValues,oceanLand:pixel(0,0),oceanWater:pixel(2,3),oceanIsland:pixel(3,3)};
+   const land=await apply(polygon),ocean=await apply(polygon,true);
+   const height=(values,x,y)=>values[(y*8+x)*2];
+   return {land:[height(land,0,0),height(land,2,3),height(land,3,3)],
+    ocean:[height(ocean,0,0),height(ocean,2,3),height(ocean,3,3)],
+    coastValues:[...new Set(ocean.filter((_,i)=>i%2===0))].sort((a,b)=>a-b)};
   })()`);
-  if(result.land!=='2,54,104'||result.water!=='1,134,160'||result.island!=='2,54,104')throw new Error(JSON.stringify(result));
-  if(result.edgeValues.some(value=>value!==0&&value!==4500))throw new Error('Coastal mask invented elevations: '+JSON.stringify(result.edgeValues));
-  if(result.oceanLand!=='1,134,160'||result.oceanWater!=='1,95,144'||result.oceanIsland!=='1,134,160')throw new Error('Ocean boundary mask failed: '+JSON.stringify(result));
-  console.log('Coastal edge decoded elevations:',result.edgeValues);
-  console.log('Terrain water mask passed: real canvas clears white elevation inside water, preserves land and lake islands.');
- }finally{window.destroy();}
+  const assert=require('node:assert/strict');
+  assert.deepEqual(result.land,[4500,4500,4500],'inland lakes and islands retain their original heights');
+  assert.deepEqual(result.ocean,[0,-1000,0],'bathymetry is limited to ocean coverage and preserves islands');
+  assert.deepEqual(result.coastValues,[-1000,0],'coastal masking does not invent intermediate elevations');
+  console.log('Terrain water mask passed:',result);
+ }finally{window.destroy();terrain.close();}
  app.quit();
 }).catch(error=>{console.error(error);app.exit(1);});

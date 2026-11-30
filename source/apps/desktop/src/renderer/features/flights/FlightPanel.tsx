@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { PointDataset } from "../../../../../../packages/data/src";
 import { screenDatasetFlight } from "../map/flightScreening";
-import { detectFlight, type FlightDetectionResult } from "../map/flightDetection";
+import { EMPTY_FLIGHT_DETECTION, type FlightDetectionResult } from "../../../shared/flightDetection";
 import {
   createAirportDatabase,
   fetchAirportNameZh,
@@ -279,8 +279,7 @@ export function FlightPanel({ dataset, apiKey, active, mapLanguage, systemLangua
       candidateHistoryRef.current = flights;
       setScreeningProgress(cache);
       if (flights.length > 0) {
-        const detection = detectFlight([],[],[],[]);
-        setState({detection,flights});
+        setState({detection: EMPTY_FLIGHT_DETECTION, flights});
       }
     }).catch(() => {});
     // cachedCandidates 为组件内纯函数，刻意不列入依赖。
