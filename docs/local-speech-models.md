@@ -1,10 +1,12 @@
 # 本地语音模型
 
-应用提供编辑器、FFmpeg 接入、Python / MLX 推理环境和模型管理，不在发行包内分发模型权重。新安装没有模型，也没有默认模型选择。现有用户已经下载的文件保留，通过刷新列出。
+应用提供编辑器、FFmpeg 接入、本地 Python 推理环境和模型管理。模型权重通过界面单独下载或手动添加。新安装没有默认模型选择，已有文件可通过刷新列出。
 
 ## 来源与文件格式
 
-原模型由 [Qwen](https://github.com/QwenLM/Qwen3-ASR) 发布。当前推理后端使用 Apple Silicon 的 MLX，因此下载的是 `mlx-community` 转换的 MLX 模型，不能直接使用原始 PyTorch 权重。
+原模型由 [Qwen](https://github.com/QwenLM/Qwen3-ASR) 发布。Apple Silicon Mac 使用 `mlx-community` 的 MLX 模型，Windows x64 使用 Qwen 发布的 Transformers 权重。
+
+Windows 的模型分别为 [Qwen3-ASR-0.6B](https://huggingface.co/Qwen/Qwen3-ASR-0.6B)（1.88 GB）、[Qwen3-ASR-1.7B](https://huggingface.co/Qwen/Qwen3-ASR-1.7B)（4.70 GB）和 [Qwen3-ForcedAligner-0.6B](https://huggingface.co/Qwen/Qwen3-ForcedAligner-0.6B)（1.84 GB）。版本和校验值见 [models-windows.json](../source/resources/speech/models-windows.json)。下面是 Mac 的内置清单。
 
 | 用途 | 下载源 | 全部文件约占空间 |
 | --- | --- | --- |
@@ -33,7 +35,7 @@ macOS 发行包的默认根目录：
     ...同样保留整个模型仓库的文件
 ```
 
-开发环境的根目录是仓库内 `.tools/qwen/models/`。界面的「打开模型目录」可直接打开实际位置。
+Windows 发行包的默认根目录是 `%APPDATA%\ReplayMod Reality\local-speech\models\`。开发环境的根目录是仓库内 `.tools/qwen/models/`。界面的「打开模型目录」可直接打开实际位置。
 
 下载整个模型仓库的文件并保留文件名。可使用浏览器、`curl` / `wget`、Hugging Face CLI 或自己的下载工具。例如：
 
@@ -53,7 +55,7 @@ hf download mlx-community/Qwen3-ForcedAligner-0.6B-8bit \
 
 ## 分层
 
-1. **推理运行环境**：发行包内的 Python 3.11、MLX、mlx-audio 和依赖。打包时由 `bundle-runtime.cjs` 生成独立可迁移目录；不包含模型。开发者的 `npm run setup:speech` 只准备环境，不下载模型。
+1. **推理运行环境**：Mac 发行包包含 Python 3.11 和 MLX，Windows x64 发行包包含 Python 3.12 和 CPU 版 PyTorch。打包时由 `bundle-runtime.cjs` 生成独立可迁移目录。开发者用 `npm run setup:speech` 准备环境，Windows 构建机需提供 `uv.exe`。
 2. **文件下载**：`download.cjs` 读取公开清单，执行 HTTPS GET，使用 `.part` 暂存、Range 续传、文件大小及权重 SHA-256 校验，最后重命名为正式文件。无需 Python，不加载模型，不转换权重，不写“已安装”回执。
 3. **文件发现与选择**：扫描模型目录与登记的外部路径，检查配置、词表、索引、权重头及实际长度。未完成文件、Git LFS 指针、缺失分片不进入可用列表。选择保存在 `local-speech/selection.json`，与下载方式无关。
 4. **离线推理**：只接收已选择模型的本地路径，设置 `HF_HUB_OFFLINE=1` 和 `TRANSFORMERS_OFFLINE=1`。ASR 转写文字，再由 ForcedAligner 标出时间；不会在识别过程中联网寻找或下载模型。
@@ -70,4 +72,8 @@ npm run check:audio-editor # token 编辑器及模型管理 UI 测试
 npm run package           # 打包钩子带入运行环境，不带入模型
 ```
 
-模型管理和推理目前面向 Apple Silicon macOS。生成的环境与权重均放在 Git 忽略目录；代码、下载清单及依赖声明随源码提供。
+Windows x64 本机用真实 Qwen 0.6B 模型验证了 Electron IPC。渲染器选择两个模型、打开含中文音轨的 MP4 并请求字幕，收到模型加载、识别和对齐进度，返回了 0.40–3.68 秒的中文字幕。生成的环境与权重均放在 Git 忽略目录。
+
+Windows CPU 推理默认最多使用四个 PyTorch 计算线程。使用安装包内的 PyTorch 运行时和新版 worker 验证，同一测试录音约 13 秒完成识别与对齐，返回 13 个带时间戳的字。显式设置 `OMP_NUM_THREADS` 或 `MKL_NUM_THREADS` 时由运行环境决定线程数。
+
+用最终发行包内的 Python 和 worker 对同一段中文样本复测，返回相同字幕和 13 个字级时间戳，进程以退出码 0 结束。计入模型加载的请求耗时约 9.9 秒，另有 Python 进程启动和依赖导入耗时。

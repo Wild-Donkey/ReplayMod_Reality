@@ -1,0 +1,58 @@
+[
+  {
+    "id": "Qwen3-ASR-0.6B",
+    "role": "asr",
+    "label": "Qwen3-ASR-0.6B",
+    "repository": "Qwen/Qwen3-ASR-0.6B",
+    "revision": "5eb144179a02acc5e5ba31e748d22b0cf3e303b0",
+    "source": "https://huggingface.co/Qwen/Qwen3-ASR-0.6B",
+    "files": [
+      {"name":"chat_template.json","size":1161},
+      {"name":"config.json","size":6193},
+      {"name":"generation_config.json","size":142},
+      {"name":"merges.txt","size":1671853},
+      {"name":"model.safetensors","size":1876091704,"sha256":"79d6cbd4c98c7bbffe9db2edac07f56cd6637d0d5944b27f6c2b8353840323ea"},
+      {"name":"preprocessor_config.json","size":330},
+      {"name":"tokenizer_config.json","size":12487},
+      {"name":"vocab.json","size":2776833}
+    ]
+  },
+  {
+    "id": "Qwen3-ASR-1.7B",
+    "role": "asr",
+    "label": "Qwen3-ASR-1.7B",
+    "repository": "Qwen/Qwen3-ASR-1.7B",
+    "revision": "7278e1e70fe206f11671096ffdd38061171dd6e5",
+    "source": "https://huggingface.co/Qwen/Qwen3-ASR-1.7B",
+    "files": [
+      {"name":"chat_template.json","size":1161},
+      {"name":"config.json","size":6194},
+      {"name":"generation_config.json","size":142},
+      {"name":"merges.txt","size":1671853},
+      {"name":"model-00001-of-00002.safetensors","size":4220320824,"sha256":"a4cd1f1a04d90b757dc7f7dd26254e69a013b19e80efe590a83c6a3bde8608d6"},
+      {"name":"model-00002-of-00002.safetensors","size":478200688,"sha256":"6e0b9d9e09e2e0238e7ef3cc8a484ab387e91b90f1900bedf88bc92d7929ccfc"},
+      {"name":"model.safetensors.index.json","size":64821},
+      {"name":"preprocessor_config.json","size":330},
+      {"name":"tokenizer_config.json","size":12487},
+      {"name":"vocab.json","size":2776833}
+    ]
+  },
+  {
+    "id": "Qwen3-ForcedAligner-0.6B",
+    "role": "aligner",
+    "label": "Qwen3-ForcedAligner-0.6B",
+    "repository": "Qwen/Qwen3-ForcedAligner-0.6B",
+    "revision": "c7cbfc2048c462b0d63a45797104fc9db3ad62b7",
+    "source": "https://huggingface.co/Qwen/Qwen3-ForcedAligner-0.6B",
+    "files": [
+      {"name":"chat_template.json","size":1161},
+      {"name":"config.json","size":5982},
+      {"name":"generation_config.json","size":115},
+      {"name":"merges.txt","size":1671853},
+      {"name":"model.safetensors","size":1835544544,"sha256":"47831d0e82f96b20e9034dba01a075ee06436654719f6a68289e49f1b65ce0e7"},
+      {"name":"preprocessor_config.json","size":330},
+      {"name":"tokenizer_config.json","size":12666},
+      {"name":"vocab.json","size":2776833}
+    ]
+  }
+]

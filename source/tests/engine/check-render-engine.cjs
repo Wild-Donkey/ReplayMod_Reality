@@ -13,6 +13,7 @@ const sharedDir = path.join('apps', 'desktop', 'src', 'renderer', 'shared');
 const moduleCache = new Map();
 const observers = [];
 const decks = [];
+const testPicking = {vs: "vec3 picking_getPickingColorFromInstanceID() { return picking_getPickingColorFromIndex(float(gl_InstanceID)); }"};
 class TestView {constructor(props){this.props=props;this.id=props.id;}}
 class TestDeck {
   constructor(props){this.props=props;this.isInitialized=true;this.finalized=0;this.draws=[];decks.push(this);}
@@ -57,7 +58,7 @@ const loadModule = file => {
     compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022},
   }).outputText;
   const localRequire = specifier => {
-    if (specifier === '@deck.gl/core') return {Layer: class {constructor(props){this.props=props;this.id=props.id;}}, WebMercatorViewport: TestView, COORDINATE_SYSTEM:{CARTESIAN:0},Deck:TestDeck,MapView:TestView,OrthographicView:TestView};
+    if (specifier === '@deck.gl/core') return {Layer: class {constructor(props){this.props=props;this.id=props.id;}}, WebMercatorViewport: TestView, COORDINATE_SYSTEM:{CARTESIAN:0},Deck:TestDeck,MapView:TestView,OrthographicView:TestView,picking:testPicking};
     if (specifier === '@deck.gl/layers') {
       class TestLayer { constructor(props) { this.id=props.id; this.props=props; } }
       return {ScatterplotLayer: TestLayer, GeoJsonLayer: TestLayer, LineLayer: TestLayer, SolidPolygonLayer: TestLayer};
@@ -781,6 +782,7 @@ assert.ok(Math.abs(scene.current.cursor.coordinate[0] - 0.0025) < 1e-12);
   scene.visuals.set({timeline:false,elevation:true});scene.visuals.set({timeline:false,elevation:true});
   assert.equal(notifications,1);assert.equal(scene.current.revision,before,'Visual ownership does not rebuild scene geometry');stop();
   const {DeckRenderBackend}=load('backends/DeckRenderBackend');
+  assert.equal(testPicking.vs, '#define picking_getPickingColorFromInstanceID() picking_getPickingColorFromIndex(float(gl_InstanceID))');
   const {createDeckLayerRegistry}=load('backends/DeckLayerRegistry');
   const series={id:'profile',space:'distanceProfile',x:new Float64Array([0,1000]),values:new Float64Array([0,100]),xDomain:[0,1000],yDomain:[0,100]};
   scene.registerMetricSeries('elevation',series);
@@ -1088,7 +1090,7 @@ function checkMinimapTrail() {
 checkMinimapTrail();
 
 function checkMinimapHeading() {
-  const {minimapHeading}=loadModule(path.join('apps','desktop','src','renderer','features','export','MinimapHeading.ts'));
+  const {minimapHeading,nearestAbsoluteHeading}=loadModule(path.join('apps','desktop','src','renderer','features','export','MinimapHeading.ts'));
   const corner=TrajectoryBuffer.fromPointDataset({
     timelineTimestamps:[0,3000,6000],
     timelineCoordinates:[0,0,0,.0003,.0003,.0003],
@@ -1101,6 +1103,10 @@ function checkMinimapHeading() {
   assert.ok(Math.abs(forward[1]-forward[3])<.2,'Heading should not snap at a GPS knot');
   assert.ok(Math.abs(forward[4]-90)<.01);
   assert.deepEqual([5000,3001,3000,2999,1000].map(at).reverse(),forward,'Reverse seeking must reproduce the same headings');
+  const times=[0,100,200],headings=[350,10,30];
+  assert.equal(nearestAbsoluteHeading(times,headings,149),10,'Absolute attitude must use the nearest sample without angle interpolation');
+  assert.equal(nearestAbsoluteHeading(times,headings,151),30);
+  assert.equal(nearestAbsoluteHeading(times,headings,451),null,'Stale attitude must fall back to velocity heading');
 }
 checkMinimapHeading();
 

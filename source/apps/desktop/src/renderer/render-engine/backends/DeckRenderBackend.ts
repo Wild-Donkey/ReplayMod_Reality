@@ -1,4 +1,4 @@
-import { Deck, MapView, OrthographicView, WebMercatorViewport, type Layer, type View } from "@deck.gl/core";
+import { Deck, MapView, OrthographicView, WebMercatorViewport, picking, type Layer, type View } from "@deck.gl/core";
 import type { ReplayViewport } from "../ReplayViewport";
 import type { ReplayRenderBackend } from "../RenderBackend";
 import { FootprintDensityLayer, footprintLayerId } from "../layers/FootprintDensityLayer";
@@ -10,6 +10,13 @@ import { sameVisualOwnership, type ReplayVisualOwnership } from "../VisualOwners
 import type { ReplayMetricSeries, ReplayMetricViewId } from "../MetricSeries";
 import { RenderCompletion } from "../RenderCompletion";
 import type { ReplayPickQuery } from "../ReplayPicking";
+
+// ANGLE's D3D11 compiler can lose gl_InstanceID when it is read inside a
+// helper. Pass the ID at the call site while retaining Deck's index encoder.
+picking.vs = picking.vs.replace(
+  /vec3 picking_getPickingColorFromInstanceID\(\) \{\s*return picking_getPickingColorFromIndex\(float\(gl_InstanceID\)\);\s*\}/,
+  "#define picking_getPickingColorFromInstanceID() picking_getPickingColorFromIndex(float(gl_InstanceID))",
+);
 
 // DOM drag targets have one copy each. At whole-world zooms keep those
 // markers visible so no second copy of a handle appears draggable.

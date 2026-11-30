@@ -66,16 +66,18 @@ export function withProcessedTrajectory(raw:PointDataset,result:MotionGpsResult)
  const after = context.filter(point => point.timeSeconds > result.videoEndSeconds);
  const processedTimes = new Float64Array(before.length + result.points.length + after.length);
  const processedCoordinates = new Float64Array(processedTimes.length * 2);
+ const headings = new Float64Array(processedTimes.length); headings.fill(Number.NaN);
  let sample = 0;
  for(const series of [before,result.points,after]) {
   for(const point of series){
    processedTimes[sample] = point.timeSeconds * 1000;
    processedCoordinates[sample*2] = point.longitude;
    processedCoordinates[sample*2+1] = point.latitude;
+   headings[sample] = point.heading ?? Number.NaN;
    sample++;
   }
  }
  return {...raw,timelineCoordinates:coordinates,timelineTimestamps:timestamps,timelineAltitudes:altitudes,
   processedMotion:{footprintTimestamps:processedTimes,footprintCoordinates:processedCoordinates,
-   timeBounds:[result.videoStartSeconds*1000,result.videoEndSeconds*1000]}};
+   headings,timeBounds:[result.videoStartSeconds*1000,result.videoEndSeconds*1000]}};
 }

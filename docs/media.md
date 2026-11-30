@@ -7,13 +7,13 @@
 | MP4 / MOV 探测 | PATH 中可调用的 ffprobe |
 | 编码、音频提取与动态变速 | PATH 中可调用的 ffmpeg；硬件编码还依赖本机硬件与驱动 |
 | 保留 DJI 私有轨的压缩 | ffmpeg、ffprobe 与 GPAC MP4Box |
-| 自动字幕 / 声音 token | ffmpeg、Apple Silicon、MLX 与本地 Qwen3-ASR / ForcedAligner |
+| 自动字幕 / 声音 token | ffmpeg 和本地 Qwen3-ASR / ForcedAligner。Apple Silicon 使用 MLX，Windows x64 使用 PyTorch CPU |
 
-根目录启动流程会优先加入项目本地媒体工具目录，包括 `.tools/ffmpeg-native/bin`、`.tools/ffmpeg` 和现有 `.tools/gpac-package/tmppkg.pkg/Payload/GPAC.app/Contents/MacOS`。也可将对应工具安装到系统 PATH。应用不会自动下载媒体工具或模型。
+Windows 可把 FFmpeg 和 FFprobe 放进仓库根目录或便携版 EXE 旁的 `.tools/ffmpeg/bin`，把 MP4Box 及其依赖放进同一位置的 `.tools/gpac`。macOS 启动器会查找仓库内的 `.tools/ffmpeg-native/bin`、`.tools/ffmpeg` 和 `.tools/gpac-package/tmppkg.pkg/Payload/GPAC.app/Contents/MacOS`。两端都支持从 PATH 查找这些工具。
 
-应用不附带语音模型，首次启动不下载、不默认选择模型。设置页或文字剪辑对话框分别选择已下载的 ASR 与 ForcedAligner，也可单独下载模型、打开模型目录，或添加其他位置的已有 MLX 模型文件夹。可下载 Qwen3-ASR-0.6B / 1.7B 与 Qwen3-ForcedAligner-0.6B 的 8-bit 版本，源为 Hugging Face 的 `mlx-community` 公共仓库；原模型来自 Qwen。仓库、固定版本、文件清单、SHA-256 与手动安装步骤见 [本地语音模型](local-speech-models.md)。
+首次使用时在设置页或文字剪辑对话框中下载或添加模型，再分别选择 ASR 与 ForcedAligner。macOS 使用 Hugging Face 的 `mlx-community` 8-bit 模型，Windows 使用 Qwen 官方 Transformers 模型。仓库、固定版本、文件清单、SHA-256 与手动配置步骤见 [本地语音模型](local-speech-models.md)。
 
-发行包包含 Python / MLX 推理环境，用户只需准备模型文件。开发环境运行 `cd source && npm run setup:speech` 仅准备运行环境；模型放在 `.tools/qwen/models/`。安装包的模型目录为应用数据下的 `local-speech/models/`，也支持选择外部文件夹。模型和生成的运行环境均不进入 Git。
+Apple Silicon Mac 和 Windows x64 发行包包含 Python 推理环境。Mac 使用 MLX 模型，Windows 使用官方 Qwen3 Transformers 模型，随包提供的 PyTorch 在 CPU 上运行。开发或构建环境在 `source` 下运行 `npm run setup:speech`，Windows 构建机需要在 PATH 上提供 `uv.exe`。该命令只准备运行环境。开发环境的模型目录为 `.tools/qwen/models/`，发行包的模型目录为应用数据下的 `local-speech/models/`，也支持选择外部文件夹。模型和生成的运行环境均不进入 Git。
 
 下载与推理独立：内置下载只传输公开源文件、断点续传和校验完整性；手动下载同样可用，不需要安装回执。推理强制使用本地文件。工作进程串行处理任务，30 秒分段转写并对齐，按标点、停顿和长度合成初始短句。结果按原文件与所选模型文件的大小、修改时间缓存在当前会话中，切换模型会清空缓存，双击拆分复用对齐结果；空闲 3 分钟释放模型内存。默认中文转写。ASR 负责“说了什么”，ForcedAligner 负责“这些字在原音的什么时间”；对齐器不会纠正 ASR 的错字，边界仍需试听校对。
 
@@ -35,7 +35,7 @@
 
 整秒部分写回 MP4 / MOV 的拍摄、轨道时间字段及已有 `tmcd` 时间码，写入前在原视频旁保留 `.before-alignment-…` 备份。亚秒余量存入本机 ReplayMod Reality 项目，重新打开视频时仍按完整偏移对齐。音视频及 DJI 遥测样本保持原样。保存后输入框和滑块归零，下次调整从已对齐时间起算。
 
-目前支持普通、单样本的非丢帧时间码轨；不支持的时间码格式会在写入前报错，原文件保持不变。没有时间码轨时仅修改已有拍摄时间字段。读取 DJI 姿态需要 ExifTool；源码工作区会查找 `.tools/exiftool/exiftool`，也可使用 PATH 中的版本。
+目前支持普通、单样本的非丢帧时间码轨；不支持的时间码格式会在写入前报错，原文件保持不变。没有时间码轨时仅修改已有拍摄时间字段。读取 DJI 姿态需要 ExifTool，应用会查找工作区的 `.tools/exiftool/exiftool`（Windows 为 `.tools/exiftool/exiftool.exe`），也可使用 PATH 中的版本。Windows 打包时会一并收录工作区中已准备好的便携版，发行包优先使用随包版本。便携版需要将 `exiftool_files` 目录与 `exiftool.exe` 放在一起。[ExifTool 安装说明](https://exiftool.org/install.html)
 
 验证命令为 `cd source && npm run check:media-alignment`。真实 DJI 样片副本已验证 −30 秒同时改变拍摄时间与时间码，全文件仅 24 字节改变；原视频未用于写入测试。
 
@@ -63,9 +63,9 @@
 
 小地图与主地图共用 PublicBasemap 初始化管线（dataviz-dark、浮点地形、水域、合成道路、建筑及公共交通），小地图只隐藏行政边界线。标注通过共享 Scene 和 AnnotationLayer 离屏绘制，未提交的草稿不进入成片。地图与标注按输出分辨率设定像素密度，不跟随显示器 Retina 倍率。离线导出逐帧等待地图 idle、样式和瓦片全部加载、道路和建筑副地图绘制、地形 GPU 队列完成，再合成、编码；失败或超时停止导出，不把加载占位帧写进视频。
 
-预览和导出按同一轨迹时间戳计算小地图的位置、航向、缩放及尾迹。航向取当前时刻前后各 1.5 秒的轨迹方向，避免在 GPS 采样点处突然转动。每次合成都等待同一相机位置的道路、建筑及底图画完。底图瓦片通过本地缓存复用，未缓存的资源仍需加载。离屏渲染容器独立于隐藏的工作区页面。运行 `cd source && npm run check:export:layout` 可检查生产 CSS 下 720p、1080p、4K 比例的真实 GPU 帧尺寸与清理行为。
+预览和导出按同一轨迹时间戳计算小地图的位置、航向、缩放及尾迹。小地图保持北向上，箭头表示朝向。DJI 四元数属于绝对姿态：完成一次地理方向与安装方向校准后，逐帧选取最近的真实姿态样本，不做姿态插值；姿态缺失或校准置信度不足时，回退到当前时刻前后各 1.5 秒的速度矢量方向。每次合成都等待同一相机位置的道路、建筑及底图画完。底图瓦片通过本地缓存复用，未缓存的资源仍需加载。离屏渲染容器独立于隐藏的工作区页面。运行 `cd source && npm run check:export:layout` 可检查生产 CSS 下 720p、1080p、4K 比例的真实 GPU 帧尺寸与清理行为。
 
-小地图为圆形，使用深灰色半透明底色（58% 不透明度）；按 1080p 基准直径 360 像素，外缘 24 像素羽化，随输出分辨率缩放。道路、轨迹及标注一起经过圆形透明蒙版，四个角完全透明。方向字母独立绘制在圆形外缘边界，保持不透明，不参与羽化；位置与字形随地图同步旋转，位置箭头保持朝上。预览与视频导出使用相同合成函数。
+小地图为圆形，使用深灰色半透明底色（58% 不透明度）；按 1080p 基准直径 360 像素，外缘 24 像素羽化，随输出分辨率缩放。道路、轨迹及标注一起经过圆形透明蒙版，四个角完全透明。方向字母独立绘制在圆形外缘边界，保持不透明，不参与羽化；地图和方向字母保持北向上，位置箭头随朝向旋转。预览与视频导出使用相同合成函数。
 
 小地图指针与尾迹直接共用主地图密度轨迹的薄荷绿 RGB(70,225,135)。指针为无描边的单色实心轮廓，固定完全不透明，不参与尾迹淡出或圆形羽化。尾迹仅保留当前时间之前 60 秒，在 GPS 点间插值，始终在指针后方连续生成。透明度按圆形视窗中实际可见的轨迹时间范围重新归一化：最旧为透明，最新为不透明；若仅可见 5 秒，则用这 5 秒铺满淡出范围。越界线段先与圆相交裁切，再计算可见时长，圆外历史不影响淡出。
 

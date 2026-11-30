@@ -1,7 +1,8 @@
 const {app,BrowserWindow,protocol}=require('electron');
 protocol.registerSchemesAsPrivileged([{scheme:'replay-media',privileges:{standard:true,secure:true,stream:true,supportFetchAPI:true}}]);
 const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),assert=require('node:assert/strict');
-const dir=fs.mkdtempSync(path.join(os.tmpdir(),'replay-token-editor-test-'));app.setPath('userData',dir);
+const dir=fs.mkdtempSync(path.join(os.tmpdir(),'replay-token-editor-test-'));
+if(!app.commandLine.hasSwitch('user-data-dir'))app.setPath('userData',dir);
 app.whenReady().then(async()=>{let win;try{
  const pcm=Buffer.alloc(44+48000*3*2);pcm.write('RIFF');pcm.writeUInt32LE(pcm.length-8,4);pcm.write('WAVEfmt ',8);pcm.writeUInt32LE(16,16);pcm.writeUInt16LE(1,20);pcm.writeUInt16LE(1,22);pcm.writeUInt32LE(48000,24);pcm.writeUInt32LE(96000,28);pcm.writeUInt16LE(2,32);pcm.writeUInt16LE(16,34);pcm.write('data',36);pcm.writeUInt32LE(pcm.length-44,40);
  protocol.handle('replay-media',()=>new Response(pcm,{headers:{'Content-Type':'audio/wav'}}));

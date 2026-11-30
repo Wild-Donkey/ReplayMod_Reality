@@ -1,7 +1,7 @@
 import {speechDownloadCatalog} from "../../../shared/speechCatalog";
 import {useEffect,useState} from "react";
 import type {LocalSpeechStatus,SpeechModelRole} from "../../../shared/localSpeech";
-const bundledCatalog=speechDownloadCatalog();
+const bundledCatalog=speechDownloadCatalog("",navigator.platform==="Win32");
 const restartMessage="当前应用主进程仍是旧版本，请完整退出应用后重新打开，再刷新本地模型。模型列表和手动下载说明仍可使用。";
 function statusError(error:unknown){const text=error instanceof Error?error.message:String(error);return /No handler registered|is not a function|旧版本/.test(text)?restartMessage:`无法读取本地模型状态：${text}。可刷新重试；手动下载说明仍可使用。`;}
 async function readStatus(){
@@ -44,12 +44,12 @@ export function LocalSpeechModels({disabled=false,onReady,onInstalling}:{disable
       <label>可下载模型<select aria-label="可下载模型" disabled={locked} value={downloadId} onChange={e=>setDownloadId(e.target.value)}>{catalog.map(m=><option key={m.id} value={m.id}>{m.label} · {(m.bytes/1e9).toFixed(2)} GB</option>)}</select></label>
       <button disabled={locked||!download||!status?.supported} onClick={()=>void task(async()=>{publish(await window.replaymod!.downloadSpeechModel(downloadId));setMessage("下载完成，请在上方下拉框选择模型。");})}>{busy?"正在处理…":"下载所选模型"}</button>
       {download&&<>
-        <p>来源：<a href={download.source} target="_blank" rel="noreferrer">{download.source}</a>（Qwen 原模型的 MLX Community 转换版）。</p>
+        <p>来源：<a href={download.source} target="_blank" rel="noreferrer">{download.source}</a></p>
         <p>固定版本：<code>{download.revision}</code></p>
         <p>{status?"存放目录":"手动下载目录（可自行修改）"}：<code>{download.directory}</code></p>
         <p>可从<a href={`${download.source}/tree/${download.revision}`} target="_blank" rel="noreferrer">此版本的文件列表</a>手动下载整个模型文件夹，或使用：</p>
-        <pre><code>{`hf download mlx-community/${download.id} --revision ${download.revision} --local-dir "${download.directory}"`}</code></pre>
-        <p>保留 config、tokenizer、预处理配置和完整 .safetensors 权重。放好后刷新即可选择；也可直接添加其他位置的兼容 MLX 模型文件夹。原始 PyTorch 权重不能直接使用。内置下载只传输文件、校验完整性，支持断点续传。</p>
+        <pre><code>{`hf download ${new URL(download.source).pathname.slice(1)} --revision ${download.revision} --local-dir "${download.directory}"`}</code></pre>
+        <p>保留 config、tokenizer、预处理配置和完整 .safetensors 权重。Windows 使用 Transformers 格式，Apple Silicon Mac 使用 MLX 格式。放好后刷新即可选择，也可直接添加其他位置的模型文件夹。内置下载校验文件完整性并支持断点续传。</p>
       </>}
     </details>
     <p>模型根目录：<code>{status?.modelDirectory??"尚未连接本地模型服务；可先下载到任意文件夹，重启应用后添加该文件夹。"}</code></p>

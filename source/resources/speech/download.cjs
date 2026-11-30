@@ -1,7 +1,7 @@
 // Pure file transfer. No Python, model loading, conversions, or install receipt.
 const fs=require('node:fs'),fsp=require('node:fs/promises'),path=require('node:path');
 const {createHash}=require('node:crypto');
-const catalog=require('./models.json');
+const catalog=process.platform==='win32'?require('./models-windows.json'):require('./models.json');
 async function digest(file){const hash=createHash('sha256');for await(const chunk of fs.createReadStream(file))hash.update(chunk);return hash.digest('hex');}
 async function complete(file,entry){try{return (await fsp.stat(file)).size===entry.size&&(!entry.sha256||await digest(file)===entry.sha256);}catch{return false;}}
 async function transfer(url,file,entry,progress=()=>{},fetcher=fetch){

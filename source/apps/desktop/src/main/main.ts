@@ -180,7 +180,7 @@ const localSpeech = new LocalSpeech(app.getAppPath(),process.resourcesPath,app.i
 ipcMain.handle("speech:status",()=>localSpeech.status());
 ipcMain.handle("speech:download",(event,id:string)=>localSpeech.download(id,update=>{if(!event.sender.isDestroyed())event.sender.send("speech:progress",update);}));
 ipcMain.handle("speech:select",(_event,role:"asr"|"aligner",id:string)=>localSpeech.select(role,id));
-ipcMain.handle("speech:folder",async()=>{const result=await dialog.showOpenDialog({title:"选择已下载的 MLX 模型文件夹",properties:["openDirectory"]});return result.canceled||!result.filePaths[0]?null:localSpeech.register(result.filePaths[0]);});
+ipcMain.handle("speech:folder",async()=>{const result=await dialog.showOpenDialog({title:"选择已下载的 Qwen3 模型文件夹",properties:["openDirectory"]});return result.canceled||!result.filePaths[0]?null:localSpeech.register(result.filePaths[0]);});
 ipcMain.handle("speech:open-directory",async()=>{await mkdir(localSpeech.modelDirectory,{recursive:true});const error=await shell.openPath(localSpeech.modelDirectory);if(error)throw new Error(error);});
 app.setPath("sessionData", paths.session);
 app.commandLine.appendSwitch("disable-http-cache");
@@ -810,7 +810,7 @@ const gpsJobs = new LatestJobQueue<GpsJob>(async (
       ? request.points.reduce((latest,point)=>Number.isFinite(point.timeSeconds)?Math.max(latest,point.timeSeconds):latest,start)
       : start+source.durationSeconds;
     const key = request.offsetSeconds === 0
-      ? createHash("sha256").update(JSON.stringify(["motion-gps-native-v3", rate, revision, start, end, request.points])).digest("hex")
+      ? createHash("sha256").update(JSON.stringify(["motion-gps-native-v4", rate, revision, start, end, request.points])).digest("hex")
       : null;
     if (key) {
       const cached = await resources.read<PackedMotionGpsResult>("snapshots", key);
@@ -818,7 +818,10 @@ const gpsJobs = new LatestJobQueue<GpsJob>(async (
     }
     const roots = [path.resolve(process.cwd(),".."),process.cwd(),app.getAppPath(),path.dirname(app.getPath("exe"))];
     const exiftoolName = platform === "win32" ? "exiftool.exe" : "exiftool";
-    const exiftool = await firstExistingPath(roots.map(root => path.join(root, ".tools", "exiftool", exiftoolName)));
+    const exiftool = await firstExistingPath([
+      ...(app.isPackaged && platform === "win32" ? [path.join(process.resourcesPath, exiftoolName)] : []),
+      ...roots.map(root => path.join(root, ".tools", "exiftool", exiftoolName)),
+    ]);
     if (!isCurrent() || sender.isDestroyed()) return;
     const result = await runTrajectoryWorker({sourcePath: request.sourcePath, revision, exiftool: exiftool ?? exiftoolName,
       points: request.points, start, end, sampleRateHz: rate}, signal, progress => {
@@ -1058,8 +1061,9 @@ ipcMain.handle("annotations:export", async (_event, content: string, format: str
   return result.filePath;
 });
 
-const installMacMenu = () => {
-  if (process.platform !== "darwin") return;
+const installDesktopMenu = () => {
+  const mac = process.platform === "darwin";
+  if (!mac && process.platform !== "win32") return;
   const command = (id: MenuAction, label: string, accelerator: string) => ({
     id, label, accelerator, enabled: false,
     click: () => BrowserWindow.getFocusedWindow()?.webContents.send(MENU_ACTION_CHANNEL, id),
@@ -1069,14 +1073,16 @@ const installMacMenu = () => {
       { role: "about", label: "关于 ReplayMod Reality" },
       { type: "separator" },
       { label: "打开缓存目录", click: () => { void shell.openPath(storage.paths.cache); } },
-      { type: "separator" }, { role: "services", label: "服务" },
-      { type: "separator" }, { role: "hide", label: "隐藏 ReplayMod Reality" },
-      { role: "hideOthers", label: "隐藏其他" }, { role: "unhide", label: "显示全部" },
+      ...(mac ? [
+        { type: "separator" }, { role: "services", label: "服务" },
+        { type: "separator" }, { role: "hide", label: "隐藏 ReplayMod Reality" },
+        { role: "hideOthers", label: "隐藏其他" }, { role: "unhide", label: "显示全部" },
+      ] as const : []),
       { type: "separator" }, { role: "quit", label: "退出 ReplayMod Reality" },
     ] },
     { label: "项目", submenu: [
-      command("open-location", "载入位置数据…", "Cmd+O"),
-      command("open-media", "载入 DJI 视频…", "Cmd+Shift+O"),
+      command("open-location", "载入位置数据…", "CommandOrControl+O"),
+      command("open-media", "载入 DJI 视频…", "CommandOrControl+Shift+O"),
       { type: "separator" }, { role: "close", label: "关闭窗口" },
     ] },
     { label: "编辑", submenu: [
@@ -1086,21 +1092,21 @@ const installMacMenu = () => {
       { role: "selectAll", label: "全选" },
     ] },
     { label: "视图", submenu: [
-      command("open-subtitles", "打开字幕编辑器", "Cmd+Shift+T"),
+      command("open-subtitles", "打开字幕编辑器", "CommandOrControl+Shift+T"),
       { type: "separator" }, { role: "resetZoom", label: "实际大小" },
       { role: "zoomIn", label: "放大界面" }, { role: "zoomOut", label: "缩小界面" },
       { type: "separator" }, { role: "togglefullscreen", label: "切换全屏" },
     ] },
     { label: "输出", submenu: [
-      command("set-in", "将播放头设为入点", "Cmd+Alt+I"),
-      command("set-out", "将播放头设为出点", "Cmd+Alt+O"),
+      command("set-in", "将播放头设为入点", "CommandOrControl+Alt+I"),
+      command("set-out", "将播放头设为出点", "CommandOrControl+Alt+O"),
     ] },
-    { role: "windowMenu", label: "窗口" },
+    ...(mac ? [{ role: "windowMenu", label: "窗口" } as const] : []),
   ]));
 };
 
 ipcMain.on(MENU_STATE_CHANNEL, (event, state: MenuState) => {
-  if (process.platform !== "darwin" || !state || typeof state !== "object") return;
+  if (!state || typeof state !== "object") return;
   const window = BrowserWindow.fromWebContents(event.sender);
   if (!window || window !== BrowserWindow.getFocusedWindow()) return;
   const menu = Menu.getApplicationMenu();
@@ -1196,7 +1202,7 @@ void app.whenReady().then(() => {
   }
   installMediaPreviewProtocol(openedMediaPaths);
   installDisplayHDR();
-  installMacMenu();
+  installDesktopMenu();
   createWindow();
   void nativeCore.ping().catch(error => {
     if (!shutdown.isQuitting()) console.warn("Native core probe failed", error);

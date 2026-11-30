@@ -18,11 +18,39 @@ export function installMapScrollInput(map: MapLibreMap) {
   const desktop = window.replaymod;
   let source: ScrollSource = "unknown";
   const stopSource = desktop?.onScrollSource(next => { source = next; });
-  const pan = (dx: number, dy: number) => map.panBy([dx, dy], { duration: 0 });
+  // Keep a single camera transition across consecutive input frames. Each
+  // moveend otherwise runs the map's persistence and layer refresh handlers.
+  const ease = { easeId: "replay-trackpad", duration: 64, essential: true };
+  let pendingCenter: ReturnType<MapLibreMap["getCenter"]> | undefined;
+  let pendingZoom: number | undefined;
+  let frame: number | undefined;
+  let panX = 0, panY = 0, zoom = 0;
+  let anchor: [number, number] = [0, 0];
+  const endGesture = () => { pendingCenter = undefined; pendingZoom = undefined; };
+  map.on("moveend", endGesture);
+  const flush = () => {
+    frame = undefined;
+    const dx = panX, dy = panY, delta = zoom;
+    panX = panY = zoom = 0;
+    if (delta) {
+      pendingCenter = undefined;
+      pendingZoom = Math.max(map.getMinZoom(), Math.min(map.getMaxZoom(), (pendingZoom ?? map.getZoom()) + delta));
+      map.easeTo({ ...ease, zoom: pendingZoom, around: map.unproject(anchor) });
+    } else if (dx || dy) {
+      pendingZoom = undefined;
+      const point = map.project(pendingCenter ?? map.getCenter());
+      pendingCenter = map.unproject([point.x + dx, point.y + dy]);
+      map.easeTo({ ...ease, center: pendingCenter });
+    }
+  };
+  const queue = () => { frame ??= requestAnimationFrame(flush); };
+  const pan = (dx: number, dy: number) => { panX += dx; panY += dy; queue(); };
   const stopGesture = desktop?.onMapScrollGesture?.(({ dx, dy, zoomDelta, x, y }) => {
     if (!zoomDelta) { pan(dx, dy); return; }
     const rect = canvas.getBoundingClientRect();
-    map.easeTo({ zoom: map.getZoom() + 2 * zoomDelta, around: map.unproject([x - rect.left, y - rect.top]), duration: 0 });
+    zoom += 2 * zoomDelta;
+    anchor = [x - rect.left, y - rect.top];
+    queue();
   });
 
   const listeners = new AbortController();
@@ -50,16 +78,22 @@ export function installMapScrollInput(map: MapLibreMap) {
   if (setTarget) {
     const enter = () => target(true);
     const leave = () => target(false);
-    const focus = () => target(canvas.matches(":hover"));
+    const focus = () => {
+      // Refresh hit testing after Chromium activates the window.
+      requestAnimationFrame(() => {
+        if (!signal.aborted && document.hasFocus()) target(canvas.matches(":hover"));
+      });
+    };
     canvas.addEventListener("pointerenter", enter, { signal });
     canvas.addEventListener("pointermove", enter, { signal });
     canvas.addEventListener("pointerleave", leave, { signal });
     window.addEventListener("focus", focus, { signal });
-    window.addEventListener("blur", leave, { signal });
     focus();
   }
   return () => {
     listeners.abort();
+    if (frame !== undefined) cancelAnimationFrame(frame);
+    map.off("moveend", endGesture);
     target(false);
     stopGesture?.();
     stopSource?.();

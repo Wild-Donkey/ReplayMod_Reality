@@ -7,12 +7,13 @@ const ts = require('typescript');
   const {default: maplibre} = await import('maplibre-gl');
   const load = (name) => {
     const exports = {};
-    vm.runInNewContext(ts.transpileModule(fs.readFileSync('apps/desktop/src/renderer/render-engine/' + name + '.ts', 'utf8'), {compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022}}).outputText, {exports});
+    vm.runInNewContext(ts.transpileModule(fs.readFileSync('apps/desktop/src/renderer/' + name + '.ts', 'utf8'), {compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022}}).outputText, {exports});
     return exports;
   };
-  const {metricSegments, metricXAt} = load('MetricSeries');
-  const {timelineDensityBuffer} = load('TimelineDensity');
-  const {footprintProjectionMatrix, normalizedMercator} = load('backends/FootprintProjection');
+  const {metricSegments, metricXAt} = load('render-engine/MetricSeries');
+  const {timelineDensityBuffer} = load('render-engine/TimelineDensity');
+  const {footprintProjectionMatrix, normalizedMercator} = load('render-engine/backends/FootprintProjection');
+  const {findNearestMapPoint, POINT_HIT_RADIUS} = load('features/map/nearestMapPoint');
   const epoch = 1_800_000_000_000;
   const series = {id: 'speed', space: 'timeline', x: new Float64Array([epoch, epoch + 1, epoch + 2]), values: new Float64Array([0, 10, 20]), xDomain: [epoch, epoch + 2], yDomain: [0, 20]};
   const data = metricSegments(series);
@@ -61,6 +62,20 @@ const ts = require('typescript');
     const screen = [(clip[0] / clip[3] + 1) * view.width / 2, (1 - clip[1] / clip[3]) * view.height / 2];
     const expected = view.project([point[0] + wrap * 360, point[1]]);
     assert(screen.every((value, index) => Math.abs(value - expected[index]) < 1e-6), 'Normalized footprint coordinates agree with Deck under pitch and world wrapping');
+    const map = {
+      project(coordinate) { const [x, y] = view.project(coordinate); return {x, y}; },
+      unproject(pixel) { const [lng, lat] = view.unproject(pixel); return {lng, lat}; },
+    };
+    const dataset = {
+      footprintCoordinates: new Float64Array(point), footprintTimestamps: new Float64Array([1000]),
+      photoCoordinates: new Float64Array(point), photoTimestamps: new Float64Array([2000]),
+    };
+    const [screenX, screenY] = expected;
+    const hit = findNearestMapPoint(map, {x: screenX + POINT_HIT_RADIUS - 1, y: screenY}, dataset);
+    assert.equal(hit?.timestamp, 2000, 'CPU picking reaches wrapped points and prefers photos at a tie');
+    assert.deepEqual(Array.from(hit.coordinate), point);
+    assert.equal(findNearestMapPoint(map, {x: screenX + POINT_HIT_RADIUS + 1, y: screenY}, dataset), null);
   }
   console.log('Footprint projection passed: MapLibre normalized Mercator coordinates match Deck with pitch, bearing and both antimeridian wraps.');
+  console.log('CPU map picking passed: pitched projection, both antimeridian wraps, hit radius and photo priority.');
 })().catch(error => {console.error(error); process.exitCode = 1;});

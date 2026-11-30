@@ -1,4 +1,4 @@
-import { app, ipcMain, type BrowserWindow, type IpcMainEvent } from "electron";
+import { app, ipcMain, screen, type BrowserWindow, type IpcMainEvent } from "electron";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { MAP_SCROLL_GESTURE_CHANNEL, MAP_SCROLL_TARGET_CHANNEL, SCROLL_SOURCE_CHANNEL, type MapScrollGesture, type ScrollSource } from "../shared/scrollInput";
@@ -57,6 +57,8 @@ function installWindowsScrollInput(window: BrowserWindow, native: { poll(frame: 
   const frame = Buffer.alloc(64);
   window.getNativeWindowHandle().copy(frame);
   let timer: ReturnType<typeof setInterval> | undefined;
+  let requested = false;
+  let displayId = screen.getDisplayMatching(window.getBounds()).id;
   const poll = () => {
     native.poll(frame);
     const gesture: MapScrollGesture = {
@@ -67,29 +69,47 @@ function installWindowsScrollInput(window: BrowserWindow, native: { poll(frame: 
       contents.send(MAP_SCROLL_GESTURE_CHANNEL, gesture);
     }
   };
-  const leave = () => {
+  const suspend = () => {
     clearInterval(timer);
     timer = undefined;
     frame.writeDoubleLE(0, 8);
-    native.poll(frame);
+    native.stop();
   };
-  const setTarget = (event: IpcMainEvent, active: unknown) => {
-    if (event.sender !== contents || event.senderFrame !== contents.mainFrame) return;
-    if (active !== true) { leave(); return; }
-    if (timer) return;
+  const resume = () => {
+    if (!requested || timer || !window.isFocused() || contents.isDestroyed()) return;
+    window.getNativeWindowHandle().copy(frame);
     frame.writeDoubleLE(1, 8);
     poll();
     timer = setInterval(poll, 16);
   };
+  const reset = () => {
+    requested = false;
+    suspend();
+  };
+  const move = () => {
+    const next = screen.getDisplayMatching(window.getBounds()).id;
+    if (next === displayId) return;
+    displayId = next;
+    suspend();
+    resume();
+  };
+  const setTarget = (event: IpcMainEvent, active: unknown) => {
+    if (event.sender !== contents || event.senderFrame !== contents.mainFrame) return;
+    if (active === true) { requested = true; resume(); }
+    else reset();
+  };
   ipcMain.on(MAP_SCROLL_TARGET_CHANNEL, setTarget);
-  window.on("blur", leave);
-  contents.on("did-start-loading", leave);
+  window.on("blur", suspend);
+  window.on("focus", resume);
+  window.on("move", move);
+  contents.on("did-start-loading", reset);
   return () => {
     ipcMain.off(MAP_SCROLL_TARGET_CHANNEL, setTarget);
-    window.off("blur", leave);
-    contents.off("did-start-loading", leave);
-    clearInterval(timer);
-    native.stop();
+    window.off("blur", suspend);
+    window.off("focus", resume);
+    window.off("move", move);
+    contents.off("did-start-loading", reset);
+    reset();
   };
 }
 

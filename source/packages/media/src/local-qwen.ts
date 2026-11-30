@@ -39,7 +39,7 @@ export class LocalQwen {
   private start() {
     if(this.child && this.ready)return this.ready;
     assertCanStartChild();
-    const child=trackChild(spawn(this.paths.python,[this.paths.worker,"--serve",this.paths.runtime,this.paths.asr??path.join(this.paths.runtime,"models/asr"),this.paths.aligner??path.join(this.paths.runtime,"models/aligner")],{stdio:["pipe","pipe","pipe"],env:{...process.env,...(this.paths.pythonPath?{PYTHONPATH:this.paths.pythonPath}:{}),PYTHONUNBUFFERED:"1",HF_HOME:path.join(this.paths.runtime,"huggingface"),HF_HUB_OFFLINE:"1",TRANSFORMERS_OFFLINE:"1",HF_HUB_DISABLE_TELEMETRY:"1"}}));
+    const child=trackChild(spawn(this.paths.python,[this.paths.worker,"--serve",this.paths.runtime,this.paths.asr??path.join(this.paths.runtime,"models/asr"),this.paths.aligner??path.join(this.paths.runtime,"models/aligner")],{windowsHide:true,stdio:["pipe","pipe","pipe"],env:{...process.env,...(this.paths.pythonPath?{PYTHONPATH:this.paths.pythonPath}:{}),PYTHONUNBUFFERED:"1",HF_HOME:path.join(this.paths.runtime,"huggingface"),HF_HUB_OFFLINE:"1",TRANSFORMERS_OFFLINE:"1",HF_HUB_DISABLE_TELEMETRY:"1"}}));
     this.child=child;this.stderr="";let buffer="";child.stdout.setEncoding("utf8");child.stderr.setEncoding("utf8");
     this.ready=new Promise<void>((resolve,reject)=>{
       const timeout=setTimeout(()=>{reject(new Error("本地 Qwen 启动超时。"));if(this.child===child)void this.stopWorker();},90000);

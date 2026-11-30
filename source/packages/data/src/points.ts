@@ -14,6 +14,11 @@ export interface PositionSamples {
   readonly footprintTimestamps: NumericColumn;
 }
 
+export interface HeadingSamples {
+  /** Degrees clockwise from geographic north; NaN means unavailable. */
+  readonly headings?: NumericColumn;
+}
+
 export interface PointDataset extends PositionSamples {
   readonly sourceName: string;
   readonly photoCoordinates: NumericColumn;
@@ -28,5 +33,5 @@ export interface PointDataset extends PositionSamples {
   readonly skippedRowCount: number;
   readonly bounds: CoordinateBounds;
   readonly timeBounds: TimeBounds;
-  readonly processedMotion?: PositionSamples & {readonly timeBounds: TimeBounds};
+  readonly processedMotion?: PositionSamples & HeadingSamples & {readonly timeBounds: TimeBounds};
 }

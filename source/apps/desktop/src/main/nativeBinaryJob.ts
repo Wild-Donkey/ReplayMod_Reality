@@ -16,7 +16,7 @@ export function runNativeBinaryJob(executable: string, command: string, input: B
   options.signal?.throwIfAborted();
   const output = options.exactBytes === undefined ? undefined : Buffer.allocUnsafe(options.exactBytes);
   const child = trackChild(spawn(executable, [command], {
-    stdio: ["pipe", "pipe", "pipe"], windowsHide: true, timeout: 60_000, killSignal: "SIGKILL",
+    stdio: ["pipe", "pipe", "pipe"], windowsHide: true, killSignal: "SIGKILL",
     signal: options.signal,
   }));
   return new Promise((resolve, reject) => {
@@ -27,6 +27,7 @@ export function runNativeBinaryJob(executable: string, command: string, input: B
       failure ??= error;
       if (child.pid && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
     };
+    const deadline = setTimeout(() => fail(new Error(`Native job ${command} timed out`)), 60_000).unref();
     child.on("error", fail);
     child.stdout.on("error", fail);
     child.stderr.on("error", fail);
@@ -70,6 +71,7 @@ export function runNativeBinaryJob(executable: string, command: string, input: B
       received += chunk.length;
     });
     child.once("close", (code, signal) => {
+      clearTimeout(deadline);
       if (failure) reject(failure);
       else if (code === 0 && (output === undefined || received === output.length)) resolve(output ?? Buffer.concat(chunks, received));
       else reject(new Error(`Native job ${command} exited (${signal ?? code}, ${received} bytes)`));

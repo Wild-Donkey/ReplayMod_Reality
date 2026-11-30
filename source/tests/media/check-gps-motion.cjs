@@ -32,7 +32,7 @@ assert(continuousSpeed(derived,(base+10)*1000)>0);
 const clipped = fixture(50.125, 53.425);
 const wireReference = {
   ...clipped,
-  points: clipped.points.map((p, i) => i % 3 === 0 ? {...p, altitude: i ? NaN : -0} : p),
+  points: clipped.points.map((p, i) => i % 3 === 0 ? {...p, altitude: i ? NaN : -0, heading: (i*7)%360} : p),
 };
 const packed = packMotionGpsResult(wireReference);
 const transferred = structuredClone(packed, {transfer: [packed.pointData.buffer, packed.altitudePresent.buffer]});

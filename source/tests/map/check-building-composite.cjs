@@ -2,13 +2,14 @@ const os = require('node:os');
 const {app, BrowserWindow} = require('electron');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const http = require('node:http');
 const path = require('node:path');
 const ts = require('typescript');
 
-const userData = fs.mkdtempSync(path.join(os.tmpdir(), 'replay-building-test-'));
-app.setPath('userData', userData);
+const userData = app.commandLine.hasSwitch('user-data-dir') ? null : fs.mkdtempSync(path.join(os.tmpdir(), 'replay-building-test-'));
+if (userData) app.setPath('userData', userData);
 const root = path.resolve(__dirname, '../../apps/desktop/src/renderer/features/map');
-const sources = Object.fromEntries(['BuildingHeightOverlay', 'basemapStyle'].map(name => [name,
+const sources = Object.fromEntries(['BuildingHeightOverlay', 'basemapStyle', 'nearestMapPoint'].map(name => [name,
   ts.transpileModule(fs.readFileSync(path.join(root, name + '.ts'), 'utf8'), {
     compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true},
   }).outputText,
@@ -47,9 +48,19 @@ app.whenReady().then(async () => {
     return [...pbf.finish()];
   };
   const tiles = {12: makeTile(12, 60), 13: makeTile(13, 5), 14: makeTile(14, 60)};
-  const window = new BrowserWindow({show: false});
+  const server = http.createServer((_request, response) => response.end('<html></html>'));
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const window = new BrowserWindow({show: false, webPreferences: {backgroundThrottling: false}});
+  let stage = 'loading the renderer';
+  window.webContents.on('console-message', ({message}) => {
+    if (message.startsWith('Building check: ')) stage = message;
+  });
+  const deadline = setTimeout(() => { console.error(`Building GPU check timed out: ${stage}`); app.exit(1); }, 20000);
   try {
-    await window.loadURL('data:text/html,<html></html>');
+    await window.loadURL(`http://127.0.0.1:${server.address().port}`);
     await window.webContents.executeJavaScript(fs.readFileSync(path.resolve(__dirname, '../../node_modules/maplibre-gl/dist/maplibre-gl.js'), 'utf8'));
     const result = await window.webContents.executeJavaScript(`(async () => {
       const sources = ${JSON.stringify(sources)}, loaded = {};
@@ -63,6 +74,7 @@ app.whenReady().then(async () => {
         return exports;
       }
       const {BuildingHeightOverlay} = load('BuildingHeightOverlay');
+      const {findNearestMapPoint} = load('nearestMapPoint');
       const tiles = ${JSON.stringify(tiles)};
       const requested = new Set();
       const batches = [];
@@ -91,7 +103,8 @@ app.whenReady().then(async () => {
         style: {version: 8, sources: {}, layers: [{id: 'black', type: 'background', paint: {'background-color': '#000'}}]},
         canvasContextAttributes: {preserveDrawingBuffer: true},
       });
-      await new Promise(resolve => map.once('load', resolve));
+      await Promise.race([map.once('load'), new Promise((_, reject) => setTimeout(() => reject(new Error('Base map did not load')), 5000))]);
+      console.info('Building check: base map loaded');
       let remembered = 0;
       window.addEventListener('building-cache-stats', event => { remembered = event.detail.features; });
       const style = {
@@ -100,6 +113,7 @@ app.whenReady().then(async () => {
         layers: [{id: 'Building', type: 'fill', source: 'planet', 'source-layer': 'building'}],
       };
       const overlay = new BuildingHeightOverlay(map, style);
+      console.info('Building check: waiting for initial mask');
       const snapshot = document.createElement('canvas');
       snapshot.width = 256;
       snapshot.height = 128;
@@ -112,16 +126,18 @@ app.whenReady().then(async () => {
           return context.getImageData(point.x, point.y, 1, 1).data[0];
         });
       };
-      const until = async condition => {
+      const until = async (condition, active = overlay) => {
         for (let i = 0; i < 150; i++) {
           if (condition()) return;
           await new Promise(resolve => setTimeout(resolve, 20));
         }
-        throw new Error('Building mask did not settle: ' + JSON.stringify({remembered, pixels: sample()}));
+        const dimensions = canvas => [canvas.width, canvas.height];
+        throw new Error('Building mask did not settle: ' + JSON.stringify({remembered, loaded:active.map.loaded(), base:dimensions(map.getCanvas()), mask:dimensions(active.map.getCanvas()), pixels:sample()}));
       };
       await until(() => remembered >= 3 && overlay.map.loaded() && sample()[0] > 0);
-      if (!await overlay.waitForFrame(new AbortController().signal)) throw Error("Building capture barrier failed");
+      if (!await overlay.waitForFrame(AbortSignal.timeout(5000))) throw Error("Building capture barrier failed");
       const current = sample();
+      console.info('Building check: switching tile levels');
       map.jumpTo({zoom: 13});
       await until(() => requested.has(13) && overlay.map.loaded() && sample()[3] > 0);
       const intermediate = sample();
@@ -144,12 +160,24 @@ app.whenReady().then(async () => {
       online = false;
       map.jumpTo({zoom: 11});
       const reopened = new BuildingHeightOverlay(map, style);
-      await until(() => remembered >= 3 && reopened.map.loaded() && sample()[3] > 0);
-      if (!await reopened.waitForFrame(new AbortController().signal)) throw Error("Restored building capture barrier failed");
+      console.info('Building check: restoring offline cache');
+      if (!await reopened.waitForFrame(AbortSignal.timeout(5000), true)) throw Error("Restored building capture barrier failed");
+      await until(() => remembered >= 3 && sample()[3] > 0, reopened);
       const reopenedOffline = sample();
       reopened.dispose();
+      map.jumpTo({center:[180.01,30],zoom:14,bearing:47,pitch:45});
+      const hitPoint=map.project([180.01,30]);
+      const nearest=findNearestMapPoint(map,{x:hitPoint.x+6,y:hitPoint.y-5},{footprintCoordinates:[-179.99,30],footprintTimestamps:[1000],photoCoordinates:[],photoTimestamps:[]});
+      map.addSource('annotation-pick-fixture',{type:'geojson',data:{type:'Feature',properties:{id:'sample-route'},geometry:{type:'LineString',coordinates:[[180.009,30],[180.011,30]]}}});
+      map.addLayer({id:'annotation-pick-fixture',type:'line',source:'annotation-pick-fixture',paint:{'line-width':3,'line-opacity':0}});
+      const annotationAtPointer=()=>map.queryRenderedFeatures([[hitPoint.x-5,hitPoint.y-5],[hitPoint.x+5,hitPoint.y+5]],{layers:['annotation-pick-fixture']})[0]?.properties?.id;
+      for (let attempt=0;attempt<40&&!annotationAtPointer();attempt++) {
+        map.redraw();
+        await new Promise(resolve=>setTimeout(resolve,25));
+      }
+      const annotation=annotationAtPointer();
       map.remove();
-      return {current, intermediate, coarse, cached, hidden, restored, withoutCache, disposed, reopenedOffline};
+      return {current, intermediate, coarse, cached, hidden, restored, withoutCache, disposed, reopenedOffline, nearest, annotation};
     })()`);
     assert(Math.abs(result.current[0] - 18) <= 1, 'original opacity for a low building');
     assert(Math.abs(result.current[3] - 87) <= 1, 'original opacity for a tall building');
@@ -163,13 +191,17 @@ app.whenReady().then(async () => {
     assert.deepEqual(result.withoutCache, result.current, 'the active provider footprints render with no memory budget');
     assert.deepEqual(result.disposed, result.hidden);
     assert.deepEqual(result.reopenedOffline, result.cached, 'saved footprints restore without provider tiles');
+    assert.deepEqual(result.nearest,{timestamp:1000,coordinate:[-179.99,30]},'CPU picker hits the repeated world on a pitched and rotated map');
+    assert.equal(result.annotation,'sample-route','MapLibre can still pick an annotation when the visible Deck layer owns drawing');
     console.log('Building composite passed:', result);
   } finally {
+    clearTimeout(deadline);
     window.destroy();
+    server.close();
   }
   app.quit();
 }).catch(error => {
   console.error(error);
   app.exit(1);
 });
-app.on('quit', () => fs.rmSync(userData, {recursive: true, force: true}));
+if (userData) app.on('quit', () => fs.rmSync(userData, {recursive: true, force: true}));
