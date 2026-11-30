@@ -10,7 +10,7 @@ import { VitePlugin } from "@electron-forge/plugin-vite";
 
 const requireFromSource = createRequire(path.resolve("package.json"));
 const { buildCore, resource: coreResource } = requireFromSource("./scripts/native/build-core.cjs") as {
-  buildCore(): string;
+  buildCore(force?: boolean): string;
   resource: string;
 };
 const windowsExifToolResources = ["../.tools/exiftool/exiftool.exe", "../.tools/exiftool/exiftool_files"];
@@ -35,7 +35,24 @@ class PortableZipMaker extends MakerZIP {
 
 const config: ForgeConfig = {
   hooks: {
-    preStart: async () => { buildCore(); },
+    preStart: async () => {
+      const rebuild = process.env.REPLAYMOD_REBUILD_NATIVE === "1";
+      if (rebuild || !existsSync(coreResource)) buildCore(rebuild);
+      const helpers = process.platform === "win32"
+        ? [["hdr-display.exe", "build-hdr.cjs"], ["scroll-input-win.node", "build-scroll-input.cjs"]]
+        : process.platform === "darwin"
+          ? [["hdr-display", "build-hdr.cjs"], ["scroll-input.node", "build-scroll-input.cjs"]]
+          : [];
+      for (const [output, script] of helpers) {
+        if (!rebuild && existsSync(path.join("native/build", output))) continue;
+        try {
+          requireFromSource(`./scripts/native/${script}`)(rebuild);
+        } catch (error) {
+          if (rebuild || process.platform !== "win32") throw error;
+          console.warn(`Windows native helper ${output} could not be built`, error);
+        }
+      }
+    },
     postStart: async (_config, child) => {
       if (process.platform !== "win32" || !process.env.REPLAYMOD_STOP_FILE) return;
       child.once("exit", code => {
@@ -47,16 +64,11 @@ const config: ForgeConfig = {
         process.exit(1);
       });
     },
-    prePackage: async (_forge, platform, arch) => {
+    prePackage: async (forge, platform, arch) => {
       if (platform !== process.platform || arch !== process.arch) {
         throw new Error(`Native resources must be packaged on the target platform and architecture (${platform}/${arch}).`);
       }
       buildCore();
-      if ((platform === "darwin" && arch === "arm64") || (platform === "win32" && arch === "x64")) {
-        execFileSync(process.execPath, [path.resolve("resources/speech/bundle-runtime.cjs")], { stdio: "inherit" });
-      }
-    },
-    generateAssets: async forge => {
       if (process.platform === "win32" && windowsExifToolResources.every(file => existsSync(file))) {
         const resources = forge.packagerConfig.extraResource as string[];
         forge.packagerConfig.extraResource = [...new Set([...resources, ...windowsExifToolResources])];
@@ -73,6 +85,9 @@ const config: ForgeConfig = {
       } catch (error) {
         if (process.platform !== "win32") throw error;
         console.warn("Windows touchpad helper could not be built", error);
+      }
+      if ((platform === "darwin" && arch === "arm64") || (platform === "win32" && arch === "x64")) {
+        execFileSync(process.execPath, [path.resolve("resources/speech/bundle-runtime.cjs")], { stdio: "inherit" });
       }
     },
   },

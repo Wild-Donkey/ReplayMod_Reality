@@ -9,9 +9,11 @@ npm --prefix source ci
 npm --prefix source start
 ```
 
-需要 Node.js 20.19+ 或 22.12+ 与 npm。Windows PowerShell 执行策略阻止 npm 时使用 `npm.cmd`。根目录三个 `Start-*` 入口共用 `source/scripts/start/launch.cjs`，自动切换目录、安装缺少的启动依赖，并验证 Electron 的实际运行文件；若 npm 安装了 Electron 包但跳过了其安装脚本，启动器会下载 Electron 压缩包并用系统解压工具展开运行时。macOS/Linux 需要 `unzip`，Windows 使用系统自带的 `tar.exe`。Linux 文件管理器的双击行为取决于本机设置。
+需要 Node.js 20.19+ 或 22.12+ 与 npm。Windows PowerShell 执行策略阻止 npm 时使用 `npm.cmd`。根目录的 `Start-*` 入口共用 `source/scripts/start/launch.cjs`，自动切换目录、安装缺少的启动依赖，并验证 Electron 的实际运行文件；若 npm 安装了 Electron 包但跳过了其安装脚本，启动器会下载 Electron 压缩包并用系统解压工具展开运行时。macOS/Linux 需要 `unzip`，Windows 使用系统自带的 `tar.exe`。Linux 文件管理器的双击行为取决于本机设置。
 
-macOS 原生背景模块在 Vite 主进程构建时编译，需要 Xcode Command Line Tools 与 Node.js C headers。可用 `REPLAYMOD_NODE_HEADERS` 指定 headers 目录。
+三个平台的普通启动入口和 `npm --prefix source start` 都复用 `source/native/build/` 中已有的原生组件，只编译缺失的文件。修改原生源码或切换 CPU 架构后，用对应的 `Start-*-Rebuild` 入口强制重编再启动。
+
+macOS 编译需要 Xcode Command Line Tools，触控板模块还需要 Node.js C headers。可用 `REPLAYMOD_NODE_HEADERS` 指定包含 `node_api.h` 的目录。Linux 编译 C++ 核心需要 C++17 编译器。
 
 已有项目本地工具链时，可在 macOS / Linux 使用：
 
@@ -36,7 +38,7 @@ npm.cmd --prefix source run package
 npm.cmd --prefix source run make
 ```
 
-Windows 开启「使用 HDR」后，源码版会根据窗口所在屏幕的 DXGI 峰值亮度和系统 SDR 白亮度计算 HDR 余量。首次构建检测程序需要 PATH 中的 MinGW-w64 `gcc.exe`，启动脚本会自动编译。缺少编译器时应用仍可按 SDR 亮度启动。
+Windows 开启「使用 HDR」后，源码版会根据窗口所在屏幕的 DXGI 峰值亮度和系统 SDR 白亮度计算 HDR 余量。编译 HDR 和触控板组件需要 PATH 中的 MinGW-w64 `gcc.exe` 和 `g++.exe`。普通启动时，已有 C++ 核心即可继续运行，即使这两个可选组件编译失败。强制重编时，编译失败会结束启动并报告错误。
 
 Windows x64 已使用测试窗口的实际句柄运行打包的 DXGI 和触控板组件。DXGI 读到了当前显示器的 HDR 状态与亮度余量。触控板组件已验证挂接 Chromium 子窗口、轮询和释放。Windows 接受了双指模拟输入，但测试窗口没有收到对应的平移或缩放事件。物理手势仍需设备实测。
 

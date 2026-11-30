@@ -163,10 +163,6 @@ async function main() {
   }
   if (stopping) return;
   await ensureElectronRuntime(electronBinary);
-  if (windows) {
-    try { require('../native/build-hdr.cjs')(); }
-    catch (error) { console.warn(`Windows HDR helper: ${error.message} ReplayMod Reality can still start in SDR.`); }
-  }
   const directory = logDirectory();
   fs.mkdirSync(directory, {recursive: true, mode: 0o700});
   const logPath = path.join(directory, 'desktop-start.log');

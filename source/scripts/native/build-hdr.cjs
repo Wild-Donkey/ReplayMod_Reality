@@ -2,12 +2,12 @@ const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const root = path.resolve(__dirname, '../..');
-function buildHDR() {
+function buildHDR(force = false) {
   const target = path.join(root, 'native/build');
   if (process.platform === 'win32') {
     const source = path.join(root, 'native/hdr-display-win.c');
     const output = path.join(target, 'hdr-display.exe');
-    if (fs.existsSync(output) && fs.statSync(output).mtimeMs >= fs.statSync(source).mtimeMs) return;
+    if (!force && fs.existsSync(output) && fs.statSync(output).mtimeMs >= fs.statSync(source).mtimeMs) return;
     fs.mkdirSync(target, {recursive: true});
     try {
       execFileSync('gcc.exe', [source, '-O2', '-o', output, '-ldxgi', '-ldxguid', '-luser32'], {stdio: 'inherit', windowsHide: true});
