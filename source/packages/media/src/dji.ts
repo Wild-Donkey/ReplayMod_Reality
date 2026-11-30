@@ -1,3 +1,4 @@
+import path from "node:path";
 import { runChild } from "./childProcesses";
 import type { OrientationSample } from "./types";
 
@@ -6,11 +7,19 @@ export const extractDjiOrientation = async (
   inputPath: string,
   exiftoolPath = "exiftool",
 ): Promise<OrientationSample[]> => {
-  const { stdout } = await runChild(exiftoolPath, [
+  const windows = process.platform === "win32";
+  const job = runChild(exiftoolPath, [
     "-ee", "-j", "-G3:1", "-n", "-api", "LargeFileSupport=1",
     "-Quaternion1", "-Quaternion2", "-Quaternion3", "-Quaternion4",
-    "-SampleTime", "-SampleDuration", inputPath,
+    "-SampleTime", "-SampleDuration",
+    ...(windows ? ["-charset", "filename=UTF8", "-@", "-"] : [inputPath]),
   ], { maxBuffer: 64 * 1024 * 1024, timeout: 120_000 });
+  if (windows && job.child.stdin) {
+    // ExifTool's Windows launcher accepts Unicode filenames via a UTF-8 argfile.
+    job.child.stdin.on("error", () => { /* The tracked process reports launch and exit errors. */ });
+    job.child.stdin.end(`${path.resolve(inputPath)}\n`, "utf8");
+  }
+  const { stdout } = await job;
   const document = (JSON.parse(stdout) as Record<string, unknown>[])[0];
   const grouped = new Map<number, Record<string, number>>();
 

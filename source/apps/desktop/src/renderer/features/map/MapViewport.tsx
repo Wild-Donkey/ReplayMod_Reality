@@ -21,6 +21,7 @@ import { visibleAnnotations } from "../annotations/annotations";
 import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import maplibregl from "maplibre-gl";
 import { installMapScrollInput } from "./mapScrollInput";
+import {findNearestMapPoint, POINT_HIT_RADIUS} from "./nearestMapPoint";
 import type { MapLanguage } from "../../../shared/settings";
 import { TRANSIT_MIN_ZOOM, TRANSIT_NETWORKS } from "../../../shared/transitTiles";
 import { createPortal } from "react-dom";
@@ -51,7 +52,6 @@ const FALLBACK_ROUTE_LAYER_ID = "footprint-route-line";
 const PHOTO_SOURCE_ID = "photo-points";
 const PHOTO_LAYER_ID = "photo-points-circle";
 const KEYBOARD_PAN_SPEED = 680;
-const POINT_HIT_RADIUS = 12;
 const AIRPORT_MIN_ZOOM = 10;
 // Bump when the imperative canvas renderer changes so Fast Refresh reinstalls
 // its render callback instead of retaining a stale effect closure.
@@ -153,89 +153,6 @@ const toFootprintRoutePaths = (
 };
 
 
-const normalizeLongitudeDelta = (longitude: number, reference: number) =>
-  ((longitude - reference + 540) % 360) - 180;
-
-const findNearestPointTimestamp = (
-  map: maplibregl.Map,
-  point: maplibregl.Point,
-  pointDataset: PointDataset,
-) => {
-  const clickLocation = map.unproject(point);
-  const topLeft = map.unproject([
-    point.x - POINT_HIT_RADIUS,
-    point.y - POINT_HIT_RADIUS,
-  ]);
-  const bottomRight = map.unproject([
-    point.x + POINT_HIT_RADIUS,
-    point.y + POINT_HIT_RADIUS,
-  ]);
-  const maximumLongitudeDelta = Math.max(
-    Math.abs(normalizeLongitudeDelta(topLeft.lng, clickLocation.lng)),
-    Math.abs(normalizeLongitudeDelta(bottomRight.lng, clickLocation.lng)),
-  );
-  const minimumLatitude = Math.min(topLeft.lat, bottomRight.lat);
-  const maximumLatitude = Math.max(topLeft.lat, bottomRight.lat);
-  let nearestTimestamp: number | null = null;
-  let nearestDistanceSquared = POINT_HIT_RADIUS * POINT_HIT_RADIUS;
-  let nearestPriority = -1;
-
-  const inspectPoints = (
-    coordinates: ArrayLike<number>,
-    timestamps: ArrayLike<number>,
-    priority: number,
-  ) => {
-    const pointCount = Math.min(
-      timestamps.length,
-      Math.floor(coordinates.length / 2),
-    );
-
-    for (let index = 0; index < pointCount; index += 1) {
-      const coordinateIndex = index * 2;
-      const longitude = coordinates[coordinateIndex];
-      const latitude = coordinates[coordinateIndex + 1];
-
-      if (
-        latitude < minimumLatitude ||
-        latitude > maximumLatitude ||
-        Math.abs(normalizeLongitudeDelta(longitude, clickLocation.lng)) >
-          maximumLongitudeDelta
-      ) {
-        continue;
-      }
-
-      const projectedPoint = map.project([longitude, latitude]);
-      const horizontalDistance = projectedPoint.x - point.x;
-      const verticalDistance = projectedPoint.y - point.y;
-      const distanceSquared =
-        horizontalDistance * horizontalDistance +
-        verticalDistance * verticalDistance;
-
-      if (
-        distanceSquared < nearestDistanceSquared ||
-        (distanceSquared === nearestDistanceSquared &&
-          priority > nearestPriority)
-      ) {
-        nearestTimestamp = timestamps[index];
-        nearestDistanceSquared = distanceSquared;
-        nearestPriority = priority;
-      }
-    }
-  };
-
-  inspectPoints(
-    pointDataset.footprintCoordinates,
-    pointDataset.footprintTimestamps,
-    0,
-  );
-  inspectPoints(
-    pointDataset.photoCoordinates,
-    pointDataset.photoTimestamps,
-    1,
-  );
-
-  return nearestTimestamp;
-};
 
 const pickMapAnnotationId = (map: maplibregl.Map, point: {x: number; y: number}, scene: ReplayScene, routesOnly = false): string | null => {
   if (!scene.current.visibility.annotations) return null;
@@ -1289,7 +1206,7 @@ export function MapViewport({
       const bounds = map.getCanvas().getBoundingClientRect();
       const picked = scene.picking.pick({viewId: "map", target: "trajectory", x: bounds.left + event.point.x, y: bounds.top + event.point.y, radius: POINT_HIT_RADIUS});
       // Preserve the verified fallback until real-GPU parity is established.
-      const timestamp = picked?.timestamp ?? findNearestPointTimestamp(map, event.point, pointDataset);
+      const timestamp = picked?.timestamp ?? findNearestMapPoint(map, event.point, pointDataset)?.timestamp ?? null;
 
       if (timestamp !== null) {
         onPointSelect(timestamp);
@@ -1298,8 +1215,11 @@ export function MapViewport({
 
     let hoverFrame: number | null = null;
     let hoverPoint: {x: number; y: number} | null = null;
+    let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
     const clearHover = () => {
       hoverPoint = null;
+      clearTimeout(fallbackTimer);
+      fallbackTimer = undefined;
       if (hoverFrame !== null) cancelAnimationFrame(hoverFrame);
       hoverFrame = null;
       if (scene.current.cursor?.source === "map") scene.setCursor(null);
@@ -1313,8 +1233,20 @@ export function MapViewport({
         if (!hoverPoint || !scene.current.visibility.trajectory) { clearHover(); return; }
         const bounds = map.getCanvas().getBoundingClientRect();
         const picked = scene.picking.pick({viewId: "map", target: "trajectory", x: bounds.left + hoverPoint.x, y: bounds.top + hoverPoint.y, radius: POINT_HIT_RADIUS});
-        if (picked?.timestamp !== null && picked?.timestamp !== undefined && picked.coordinate) scene.setCursor({source: "map", timestamp: picked.timestamp, trajectoryIndex: picked.trajectoryIndex, coordinate: [picked.coordinate[0], picked.coordinate[1]]});
-        else clearHover();
+        if (picked?.timestamp != null && picked.coordinate) {
+          clearTimeout(fallbackTimer);
+          fallbackTimer = undefined;
+          scene.setCursor({source: "map", timestamp: picked.timestamp, trajectoryIndex: picked.trajectoryIndex, coordinate: [picked.coordinate[0], picked.coordinate[1]]});
+        } else if (fallbackTimer === undefined) {
+          // A failed GPU readback still permits hover. Coalesce CPU scans of large datasets.
+          fallbackTimer = setTimeout(() => {
+            fallbackTimer = undefined;
+            if (!hoverPoint || map.isMoving() || !scene.current.visibility.trajectory) { clearHover(); return; }
+            const nearest = findNearestMapPoint(map, hoverPoint, pointDataset);
+            if (nearest) scene.setCursor({source: "map", ...nearest, trajectoryIndex: null});
+            else clearHover();
+          }, 50);
+        }
       });
     };
     map.on("click", handleClick);

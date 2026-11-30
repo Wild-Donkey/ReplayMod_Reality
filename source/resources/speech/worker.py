@@ -52,16 +52,28 @@ def phrase_cues(text, words, offset, duration):
     return result
 
 def main():
+    sys.stdin.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
     mode = sys.argv[1]
     runtime = Path(sys.argv[2]).resolve()
     os.environ["HF_HOME"] = str(runtime / "huggingface")
     os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
-    import mlx.core as mx
-    if not mx.metal.is_available():
-        raise RuntimeError("没有可用的 Apple Metal GPU。")
-    from mlx_audio.stt import load
+    windows = sys.platform == "win32"
+    if windows:
+        import torch
+        from qwen_asr import Qwen3ASRModel, Qwen3ForcedAligner
+        device = "cuda:0" if torch.cuda.is_available() else "cpu"
+        dtype = torch.float16 if device == "cuda:0" else torch.float32
+        if device == "cpu" and not any(name in os.environ for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS")):
+            torch.set_num_threads(min(4, torch.get_num_threads()))
+    else:
+        import mlx.core as mx
+        if not mx.metal.is_available():
+            raise RuntimeError("没有可用的 Apple Metal GPU。")
+        from mlx_audio.stt import load
     asr_directory = Path(sys.argv[3]).resolve()
     aligner_directory = Path(sys.argv[4]).resolve()
     asr = None
@@ -87,9 +99,11 @@ def main():
             chunks = max(1, int(np.ceil(len(audio) / (30 * sr))))
             with contextlib.redirect_stdout(sys.stderr):
                 if aligner is None:
-                    aligner = load(str(aligner_directory))
+                    aligner = (Qwen3ForcedAligner.from_pretrained(str(aligner_directory), device_map=device, dtype=dtype)
+                               if windows else load(str(aligner_directory)))
                 if request.get("text") is None and asr is None:
-                    asr = load(str(asr_directory))
+                    asr = (Qwen3ASRModel.from_pretrained(str(asr_directory), device_map=device, dtype=dtype, max_new_tokens=1024)
+                           if windows else load(str(asr_directory)))
                 for index in range(chunks):
                     offset = index * 30.0
                     waveform = audio[index * 30 * sr:(index + 1) * 30 * sr]
@@ -99,17 +113,22 @@ def main():
                     emit({"type": "progress", "id": request["id"], "done": index, "total": chunks, "stage": "asr"})
                     text = request.get("text")
                     if text is None:
-                        text = asr.generate(waveform, language="Chinese", max_tokens=1024, temperature=0.0).text.strip()
+                        recognition = (asr.transcribe(audio=(waveform, sr), language="Chinese")[0] if windows else
+                                       asr.generate(waveform, language="Chinese", max_tokens=1024, temperature=0.0))
+                        text = recognition.text.strip()
                     if not text:
                         continue
                     emit({"type": "progress", "id": request["id"], "done": index, "total": chunks, "stage": "align"})
-                    aligned = aligner.generate(audio=waveform, text=text, language="Chinese")
+                    aligned = (aligner.align(audio=(waveform, sr), text=text, language="Chinese")[0] if windows else
+                               aligner.generate(audio=waveform, text=text, language="Chinese"))
                     items = getattr(aligned, "items", aligned)
                     chunk_words = word_cues(items, offset, duration)
                     words.extend(chunk_words)
                     sentences.extend(phrase_cues(text, chunk_words, offset, duration))
-            emit({"type": "result", "id": request["id"], "sentences": sentences, "words": words, "elapsedSeconds": time.monotonic() - started, "peakMemoryBytes": mx.get_peak_memory()})
-            mx.clear_cache()
+            peak_memory = torch.cuda.max_memory_allocated() if windows and device == "cuda:0" else 0 if windows else mx.get_peak_memory()
+            emit({"type": "result", "id": request["id"], "sentences": sentences, "words": words, "elapsedSeconds": time.monotonic() - started, "peakMemoryBytes": peak_memory})
+            if not windows:
+                mx.clear_cache()
         except Exception as error:
             import traceback
             traceback.print_exc(file=sys.stderr)

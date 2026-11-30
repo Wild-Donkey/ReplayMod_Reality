@@ -2,7 +2,8 @@ name: Native migration checks
 
 on:
   push:
-    branches: [cpp-migration]
+    branches: [main, cpp-migration]
+  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -38,4 +39,10 @@ jobs:
       - run: npm --prefix source ci
       - run: npm --prefix source run typecheck
       - run: npm --prefix source run check:native-core
+      - run: npm --prefix source run check:shutdown -- window
+        if: runner.os == 'Windows'
+      - uses: astral-sh/setup-uv@v6
+        if: runner.os == 'Windows'
+      - run: npm --prefix source run setup:speech
+        if: runner.os == 'Windows'
       - run: npm --prefix source run check:native-package

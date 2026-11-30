@@ -3,6 +3,12 @@ const {mkdtempSync, readFileSync, rmSync} = require('node:fs');
 const {tmpdir} = require('node:os');
 const path = require('node:path');
 const assert = require('node:assert/strict');
+if (process.env.REPLAY_IPC_PROFILE) {
+  for (const name of ['appData', 'userData', 'sessionData', 'crashDumps']) {
+    app.setPath(name, path.join(process.env.REPLAY_IPC_PROFILE, name));
+  }
+  app.setAppLogsPath(path.join(process.env.REPLAY_IPC_PROFILE, 'logs'));
+}
 // Each DPR gets its own renderer. Keep Electron alive between windows;
 // the finally block owns application shutdown.
 app.on('window-all-closed', () => {});
@@ -29,6 +35,21 @@ app.whenReady().then(async () => {
   let window;
   let stage = 'build renderer harness';
   let targetDpr;
+  const close = (code) => {
+    window?.destroy();
+    try { rmSync(directory, {recursive: true, force: true}); }
+    finally { app.exit(code); }
+  };
+  let timeout;
+  const startDeadline = () => {
+    if (!process.env.REPLAY_IPC_PROFILE) return;
+    clearTimeout(timeout);
+    timeout = setTimeout(() => {
+      console.error(`GPU acceptance timed out at ${stage} (target DPR=${targetDpr ?? 'pending'})`);
+      close(1);
+    }, 30_000);
+  };
+  startDeadline();
   try {
     const {build} = await import('vite');
     const {default: react} = await import('@vitejs/plugin-react');
@@ -45,6 +66,7 @@ app.whenReady().then(async () => {
     for (const dpr of [1, 2, 3]) {
       targetDpr = dpr;
       stage = 'load test window';
+      startDeadline();
       window = new BrowserWindow({show: false, width: 500, height: 400, webPreferences: {contextIsolation: true, backgroundThrottling: false}});
       window.webContents.on('console-message', event => {
         if (event.level === 'warning' || event.level === 'error') {
@@ -66,6 +88,26 @@ app.whenReady().then(async () => {
       `);
       stage = 'initialize renderer harness';
       await runRenderer(window.webContents, bundle);
+      if (process.env.REPLAY_TEST_SCROLL === '1') {
+        stage = 'map scroll cadence';
+        window.showInactive();
+        const scroll = await runRenderer(window.webContents, 'return runScrollCadenceCheck();');
+        assert.equal(scroll.baseline, 36);
+        assert.equal(scroll.pan.moveEnds, 1, JSON.stringify(scroll));
+        assert(Math.abs(scroll.pan.dx-108)<0.5 && Math.abs(scroll.pan.dy-72)<0.5, JSON.stringify(scroll));
+        assert.equal(scroll.pinch.moveEnds, 1, JSON.stringify(scroll));
+        assert(Math.abs(scroll.pinch.zoom-0.5)<0.001 && scroll.pinch.anchorError<0.5, JSON.stringify(scroll));
+        console.log('Map scroll cadence passed:', scroll);
+        break;
+      }
+      if (['1', 'orthographic'].includes(process.env.REPLAY_PICK_VANILLA)) {
+        stage = 'vanilla Deck picking';
+        const mode = JSON.stringify(process.env.REPLAY_PICK_VANILLA);
+        assert(await runRenderer(window.webContents, `return runVanillaPickingProbe(${mode});`), 'Deck ScatterplotLayer missed the center point');
+        console.log('Vanilla Deck picking passed:', {dpr});
+        window.destroy(); window = null;
+        continue;
+      }
       stage = 'trajectory picking';
       const result = await runRenderer(window.webContents, 'return runTrajectoryPickingCheck();');
       assert.equal(result.count, 180000);
@@ -137,5 +179,5 @@ app.whenReady().then(async () => {
     console.error(error);
     process.exitCode = 1;
   }
-  finally { window?.destroy(); rmSync(directory, {recursive: true, force: true}); app.quit(); }
+  finally { clearTimeout(timeout); close(process.exitCode || 0); }
 });

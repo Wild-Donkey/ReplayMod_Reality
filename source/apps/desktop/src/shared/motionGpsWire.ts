@@ -1,6 +1,6 @@
 import type { MotionGpsResult, MotionPoint } from "../../../../packages/media/src/gps-motion";
 
-const POINT_STRIDE = 4;
+const POINT_STRIDE = 5;
 
 export type PackedMotionGpsResult = Omit<MotionGpsResult, "points" | "contextPoints"> & {
   pointCount: number;
@@ -24,6 +24,7 @@ export function packMotionGpsResult({ points, contextPoints, ...summary }: Motio
       altitudePresent[index >>> 3] |= 1 << (index & 7);
       pointData[offset + 3] = point.altitude;
     }
+    pointData[offset + 4] = point.heading ?? Number.NaN;
   }
   return { ...summary, pointCount: points.length, pointData, altitudePresent };
 }
@@ -40,6 +41,7 @@ export function unpackMotionGpsResult({ pointCount, pointData, altitudePresent, 
       latitude: pointData[offset + 2],
     };
     if (altitudePresent[index >>> 3] & (1 << (index & 7))) point.altitude = pointData[offset + 3];
+    if (Number.isFinite(pointData[offset + 4])) point.heading = pointData[offset + 4];
     if (index < pointCount) points[index] = point;
     else contextPoints[index - pointCount] = point;
   }

@@ -35,6 +35,7 @@ class Touchpad {
   static LRESULT CALLBACK WindowProc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
   bool Begin(UINT32 pointer);
   void Reset(bool force = false);
+  bool Rearm();
 
   HWND child_ = nullptr;
   ComPtr<IDirectManipulationManager> manager_;
@@ -88,6 +89,7 @@ void Touchpad::Detach() {
   const HWND child = child_;
   child_ = nullptr;
   capture_ = active_ = moved_ = pinch_ = false;
+  next_attach_attempt_ = 0;
   previous_scale_ = 1;
   previous_x_ = previous_y_ = 0;
   if (child && !destroyed_) RemoveWindowSubclass(child, WindowProc, kSubclass);
@@ -111,7 +113,13 @@ bool Touchpad::Begin(UINT32 pointer) {
       Reset(true);
     }
   }
-  if (viewport_->SetContact(pointer) != S_OK) return false;
+  if (viewport_->SetContact(pointer) != S_OK) {
+    DIRECTMANIPULATION_STATUS status{};
+    if (SUCCEEDED(viewport_->GetStatus(&status)) && status == DIRECTMANIPULATION_RUNNING) return false;
+    // A contact that never moved can leave active_ set after the viewport
+    // stops tracking it. Use the viewport's status when accepting a new one.
+    if (!Rearm() || viewport_->SetContact(pointer) != S_OK) return false;
+  }
   GetCursorPos(&anchor_);
   ScreenToClient(GetParent(child_), &anchor_);
   dpi_ = GetDpiForWindow(child_) / 96.0f;
@@ -123,6 +131,12 @@ bool Touchpad::Begin(UINT32 pointer) {
 LRESULT CALLBACK Touchpad::WindowProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam, UINT_PTR, DWORD_PTR data) {
   auto& input = *reinterpret_cast<Touchpad*>(data);
   if (message == DM_POINTERHITTEST && input.capture_ && input.Begin(GET_POINTERID_WPARAM(wparam))) return 0;
+  if (input.active_ && (message == WM_MOUSEWHEEL || message == WM_MOUSEHWHEEL ||
+      message == WM_LBUTTONDOWN || message == WM_RBUTTONDOWN ||
+      message == WM_MBUTTONDOWN || message == WM_XBUTTONDOWN)) {
+    INPUT_MESSAGE_SOURCE source{};
+    if (GetCurrentInputMessageSource(&source) && source.deviceType == IMDT_MOUSE) input.Rearm();
+  }
   if (message == WM_NCDESTROY) {
     input.destroyed_ = true;
     RemoveWindowSubclass(hwnd, WindowProc, kSubclass);
@@ -130,7 +144,14 @@ LRESULT CALLBACK Touchpad::WindowProc(HWND hwnd, UINT message, WPARAM wparam, LP
   return DefSubclassProc(hwnd, message, wparam, lparam);
 }
 
+bool Touchpad::Rearm() {
+  viewport_->Stop();
+  Reset(true);
+  return SUCCEEDED(viewport_->Enable());
+}
+
 void Touchpad::Reset(bool force) {
+  viewport_->ReleaseAllContacts();
   if (force || previous_scale_ != 1 || previous_x_ || previous_y_) {
     viewport_->ZoomToRect(0, 0, static_cast<float>(rect_.right), static_cast<float>(rect_.bottom), FALSE);
     update_->Update(nullptr);

@@ -1,6 +1,7 @@
 const {app,BrowserWindow}=require('electron');
 const fs=require('node:fs'),path=require('node:path'),os=require('node:os');
-const dir=fs.mkdtempSync(path.join(os.tmpdir(),'replay-model-ui-'));app.setPath('userData',dir);
+const dir=fs.mkdtempSync(path.join(os.tmpdir(),'replay-model-ui-'));
+if(!app.commandLine.hasSwitch('user-data-dir'))app.setPath('userData',dir);
 app.whenReady().then(async()=>{let win;try{
  const entry=path.join(dir,'entry.tsx');
  fs.writeFileSync(entry,`import React from ${JSON.stringify(require.resolve('react'))};import {createRoot} from ${JSON.stringify(require.resolve('react-dom/client'))};import {LocalSpeechModels} from ${JSON.stringify(path.resolve('apps/desktop/src/renderer/features/audio/LocalSpeechModels.tsx'))};
@@ -22,8 +23,9 @@ app.whenReady().then(async()=>{let win;try{
  window.replaymod.getLocalSpeechStatus=async()=>{throw Error("No handler registered for 'speech:status'");};window.mountModels();
  await wait(()=>document.body.textContent.includes('旧版本')&&select('可下载模型').options.length===3);
  document.querySelector('.local-model-download').open=true;
- check(document.body.innerText.includes('hf download mlx-community/Qwen3-ASR-0.6B-8bit'),'manual instructions survive a missing IPC handler');
- check(select('可下载模型').value==='Qwen3-ASR-0.6B-8bit','bundled catalog has a usable default');
+ const windows=navigator.platform==='Win32',defaultId=windows?'Qwen3-ASR-0.6B':'Qwen3-ASR-0.6B-8bit';
+ check(document.body.innerText.includes('hf download '+(windows?'Qwen':'mlx-community')+'/'+defaultId),'manual instructions survive a missing IPC handler');
+ check(select('可下载模型').value===defaultId,'bundled catalog has a usable default');
  check(button('下载所选模型').disabled,'offline instructions do not enable broken IPC actions');
  check(!document.body.innerText.includes('正在读取'),'failed status is not shown as endless loading');
  delete window.replaymod.getLocalSpeechStatus;delete window.replaymod.onLocalSpeechProgress;window.mountModels();

@@ -5,7 +5,7 @@ const path=require('node:path');
 const assert=require('node:assert/strict');
 const os=require('node:os');
 const cache=fs.mkdtempSync(path.join(os.tmpdir(),'replay-capture-layout-'));
-app.setPath('userData',cache);
+if(!app.commandLine.hasSwitch('user-data-dir'))app.setPath('userData',path.join(cache,'profile'));
 app.whenReady().then(async()=>{
  let window;
  try {
@@ -18,6 +18,7 @@ app.whenReady().then(async()=>{
   window.checkCapture=async()=>{
     const host=document.createElement('section');host.className='overlay-export';document.body.append(host);
     const preview=document.createElement('canvas');host.append(preview);
+    const previewBorder=getComputedStyle(preview).borderLeftWidth;
     const parent=document.createElement('div');parent.className='navigation-map-renderer';host.append(parent);
     const results=[];
     for(const pixelRatio of [1,2/3,2]){
@@ -29,7 +30,7 @@ app.whenReady().then(async()=>{
         results.push({pixelRatio,width:canvas.width,height:canvas.height,clientWidth:canvas.clientWidth,clientHeight:canvas.clientHeight,border:getComputedStyle(canvas).borderLeftWidth});
       }finally{clearTimeout(timer);capture.destroy();}
     }
-    results.push({previewBorder:getComputedStyle(preview).borderLeftWidth,childrenAfterCapture:parent.children.length});
+    results.push({previewBorder:getComputedStyle(preview).borderLeftWidth,expectedPreviewBorder:previewBorder,childrenAfterCapture:parent.children.length});
     const output=document.createElement('canvas');output.width=1920;output.height=1080;
     const ctx=output.getContext('2d');ctx.fillStyle='red';ctx.fillRect(600,800,20,20);
     drawCircularMinimap(ctx,null,null,0);
@@ -48,8 +49,10 @@ app.whenReady().then(async()=>{
     ctx.clearRect(0,0,1920,1080);drawCircularMinimap(ctx,null,null,0);
     if(north(180,0)<20)throw Error('North must be fully opaque on the outer boundary');
     ctx.clearRect(0,0,1920,1080);drawCircularMinimap(ctx,null,null,90);
-    if(north(0,180)<20||north(180,0)!==0)throw Error('Compass must rotate with the map');
-    results.push({backgroundAlpha:background,featherInnerAlpha:inner,featherOuterAlpha:outer,roadCornersTransparent:true,statsPreserved:true,compassOpaqueAtBoundary:true,compassRotates:true});
+    if(north(180,0)<20||north(0,180)!==0)throw Error('North-up compass must remain fixed while the pointer rotates');
+    const eastPointer=ctx.getImageData(60+190,662+180,1,1).data;
+    if(eastPointer[1]<180||eastPointer[3]!==255)throw Error('Heading must be expressed by the pointer direction');
+    results.push({backgroundAlpha:background,featherInnerAlpha:inner,featherOuterAlpha:outer,roadCornersTransparent:true,statsPreserved:true,compassOpaqueAtBoundary:true,compassNorthUp:true,pointerRotates:true});
     const trail=document.createElement('canvas');trail.width=trail.height=360;
     const tc=trail.getContext('2d');
     drawMinimapTrail(tc,[{x:-180,y:180,time:0},{x:180,y:180,time:10000}],360);
@@ -73,7 +76,11 @@ app.whenReady().then(async()=>{
   await window.webContents.executeJavaScript(bundle);
   const results=await window.webContents.executeJavaScript('window.checkCapture()');
   for(const r of results.slice(0,3)){assert.equal(r.width,Math.floor(410*r.pixelRatio));assert.equal(r.height,Math.floor(302*r.pixelRatio));assert.equal(r.clientWidth,410);assert.equal(r.clientHeight,302);assert.equal(r.border,'0px');}
-  assert.equal(results[3].previewBorder,'1px');assert.equal(results[3].childrenAfterCapture,0);
+  assert.ok(parseFloat(results[3].expectedPreviewBorder)>0);assert.equal(results[3].previewBorder,results[3].expectedPreviewBorder);assert.equal(results[3].childrenAfterCapture,0);
   console.log('Capture layout passed: real GPU frames at 720p/1080p/4K ratios retain exact buffers under production/host CSS; preview border and cleanup verified.',results);
- }catch(e){console.error(e);process.exitCode=1;}finally{window?.destroy();fs.rmSync(cache,{recursive:true,force:true});app.exit(process.exitCode||0);}
+ }catch(e){console.error(e);process.exitCode=1;}finally{
+  window?.destroy();
+  try{fs.rmSync(cache,{recursive:true,force:true,maxRetries:3});}catch(e){console.warn('Capture fixture cleanup failed:',e.message);}
+  app.exit(process.exitCode||0);
+ }
 });

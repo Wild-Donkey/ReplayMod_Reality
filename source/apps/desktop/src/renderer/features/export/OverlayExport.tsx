@@ -19,7 +19,7 @@ import type { ReplayScene } from "../../render-engine/ReplayScene";
 import { committedAnnotationGeometry } from "../../render-engine/AnnotationGeometry";
 import { waitForMapFrame } from "../../render-engine/MapFrameBarrier";
 import { smoothedSpeed, hasProcessedCoverage } from "../timeline/metrics";
-import { HEADING_HALF_WINDOW_MS, minimapHeading } from "./MinimapHeading";
+import { HEADING_HALF_WINDOW_MS, minimapHeading, nearestAbsoluteHeading } from "./MinimapHeading";
 
 const exportTrajectory = (dataset: PointDataset) => TrajectoryBuffer.fromPointDataset(dataset);
 
@@ -137,7 +137,8 @@ const sample = (dataset: PointDataset, timestamp: number) => {
     speed: smoothedSpeed(dataset, timestamp) ?? Math.hypot(dx, dy) / seconds * 3.6,
     altitude,
     grade: hasAltitude && Math.hypot(dx, dy) > Math.min(1, seconds) ? (altitude1 - altitude0) / Math.hypot(dx, dy) * 100 : Number.NaN,
-    bearing: minimapHeading(trajectory, timestamp, headingBounds, shared?.heading ?? 0),
+    bearing: nearestAbsoluteHeading(processed?.footprintTimestamps ?? [], processed?.headings, timestamp)
+      ?? minimapHeading(trajectory, timestamp, headingBounds, shared?.heading ?? 0),
   };
 };
 
@@ -198,6 +199,7 @@ export function OverlayExport({ dataset, range, apiKey, scene, source = null, me
   const [settings, setSettings] = useCachedState<ExportSettings>("export-settings", { width: 1920, height: 1080, fps: 30, bitrate: 12, showStats: true, showMap: true, followSource: false });
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isMapReady, setIsMapReady] = useState(false);
+  const [mapFailure, setMapFailure] = useState<string | null>(null);
   const [progress, setProgress] = useState<number | null>(null);
   const [activeEncoder, setActiveEncoder] = useState<string | null>(null);
   const [estimating, setEstimating] = useState(false);
@@ -270,7 +272,7 @@ export function OverlayExport({ dataset, range, apiKey, scene, source = null, me
     }
     coordinates.push(value.longitude, value.latitude);
     timestamps.push(timestamp);
-    map.jumpTo({ center: [value.longitude, value.latitude], bearing: value.bearing, zoom: 16.8 - Math.min(value.speed, 140) / 42 });
+    map.jumpTo({ center: [value.longitude, value.latitude], bearing: 0, zoom: 16.8 - Math.min(value.speed, 140) / 42 });
     trailRef.current = timestamps.map((time, index) => {
       const point = map.project([coordinates[index * 2], coordinates[index * 2 + 1]]);
       return {x: point.x, y: point.y, time};
@@ -366,7 +368,13 @@ export function OverlayExport({ dataset, range, apiKey, scene, source = null, me
     const container = navigationContainerRef.current;
     if (!container || !apiKey) return;
     const controller = new AbortController();
-    mapFailureRef.current=null;
+    let redrawTimer: ReturnType<typeof setInterval> | undefined;
+    const reportFailure = (message: string | null) => {
+      if (controller.signal.aborted) return;
+      mapFailureRef.current = message;
+      setMapFailure(message);
+    };
+    reportFailure(null);
     let map: maplibregl.Map;
     try {
       map = new maplibregl.Map({
@@ -378,12 +386,12 @@ export function OverlayExport({ dataset, range, apiKey, scene, source = null, me
     } catch (error) {
       container.replaceChildren();
       console.error("Minimap renderer initialization failed", error);
-      mapFailureRef.current = "无法初始化小地图。可关闭「轨迹小地图」后导出。";
+      reportFailure("无法初始化小地图。可关闭「轨迹小地图」后导出。");
       return;
     }
     navigationMapRef.current = map;
-    map.on("error",event=>{mapFailureRef.current=event.error?.message ?? "地图资源加载失败";});
-    map.once("load", () => {
+    map.on("error",event=>reportFailure(event.error?.message ?? "地图资源加载失败"));
+    map.once("style.load", () => {
       const publicMap=createPublicBasemap(map,apiKey,controller.signal,{
         language:window.replaymod?.settings.mapLanguage ?? "auto",
         buildingCacheLimitMB:window.replaymod?.settings.buildingCacheLimitMB,
@@ -391,15 +399,29 @@ export function OverlayExport({ dataset, range, apiKey, scene, source = null, me
         onRaw:raw=>raw?.setVisible(scene.current.visibility.elevation),
       });
       publicMapRef.current=publicMap;
-      void publicMap.ready.catch(error=>{mapFailureRef.current=String(error);});
+      void publicMap.ready.then(() => {
+        if (controller.signal.aborted) return;
+        setIsMapReady(true);
+        map.redraw();
+      }).catch(error=>reportFailure(String(error)));
       map.addSource("export-annotations", {type: "geojson", data: committedAnnotationGeometry(scene.current.annotationGeometry)});
       map.addLayer({id: "export-annotation-routes", type: "line", source: "export-annotations", paint: {"line-color": ["get", "color"], "line-width": 2}});
+      const timeoutMessage = "小地图首帧加载超时。可关闭「轨迹小地图」后导出。";
       map.once("idle", () => {
-        setIsMapReady(true);
+        clearInterval(redrawTimer);
+        if (mapFailureRef.current === timeoutMessage) reportFailure(null);
       });
       void requestPreviewRef.current();
+      // The offscreen map may not receive animation frames while loading tiles.
+      const deadline = performance.now() + 60_000;
+      redrawTimer = setInterval(() => {
+        if (performance.now() >= deadline) {
+          clearInterval(redrawTimer);
+          if (!mapFailureRef.current) reportFailure(timeoutMessage);
+        } else map.redraw();
+      }, 100);
     });
-    return () => { controller.abort(); previewFrameRef.current?.abort(); publicMapRef.current?.roads.dispose(); publicMapRef.current?.buildings.dispose(); publicMapRef.current=null; setIsMapReady(false); navigationMapRef.current = null; map.remove(); };
+    return () => { controller.abort(); clearInterval(redrawTimer); previewFrameRef.current?.abort(); publicMapRef.current?.roads.dispose(); publicMapRef.current?.buildings.dispose(); publicMapRef.current=null; setIsMapReady(false); navigationMapRef.current = null; map.remove(); };
   }, [apiKey]);
 
   const bindNavigationScene = useCallback((renderScene: ReplayScene, engineAnnotations = false) => {
@@ -647,7 +669,7 @@ export function OverlayExport({ dataset, range, apiKey, scene, source = null, me
         </div>
         <label className="check-row"><input type="checkbox" checked={settings.showStats} onChange={(event) => updateSettings({ showStats: event.target.checked })} />时间 / 速度 / 海拔 / 坡度</label>
         <label className="check-row"><input type="checkbox" checked={settings.showMap} onChange={(event) => updateSettings({ showMap: event.target.checked })} />轨迹小地图</label>
-        {settings.showMap && !isMapReady && <p role="status">{mapFailureRef.current ?? "正在加载道路地图…"}</p>}
+        {settings.showMap && (mapFailure || !isMapReady) && <p role="status">{mapFailure ?? "正在加载道路地图…"}</p>}
         <div className="dialog-actions">
           <button type="button" onClick={() => setIsSettingsOpen(false)}>关闭</button>
           <button type="button" disabled={progress !== null || !canStart} onClick={() => void exportVideo()}>导出</button>

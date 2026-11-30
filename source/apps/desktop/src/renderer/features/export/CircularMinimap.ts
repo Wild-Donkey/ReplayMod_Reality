@@ -38,21 +38,25 @@ export function drawCircularMinimap(
   context.fillStyle = MINIMAP_TRAJECTORY_COLOR;
   context.globalAlpha = 1;
   context.shadowBlur = 0;
+  context.save();
+  context.translate(center,center);
+  context.rotate(bearing*Math.PI/180);
+  context.translate(-center,-center);
   context.beginPath();
   context.moveTo(center,center-14);
   context.lineTo(center+10,center+11);
   context.lineTo(center,center+6);
   context.lineTo(center-10,center+11);
   context.closePath();context.fill();
+  context.restore();
   context.shadowBlur = 0;
   target.save();
   target.shadowBlur = 0;
   target.globalAlpha = 1;
   target.drawImage(canvas,60,662,MINIMAP_SIZE,MINIMAP_SIZE);
   // The compass sits across the circle's boundary, outside the feather mask.
-  // Rotate its positions and glyphs with the map's world, not the camera arrow.
+  // The map is north-up; heading belongs to the pointer, so the compass stays fixed.
   target.translate(60+center,662+center);
-  target.rotate(-bearing*Math.PI/180);
   target.globalAlpha = 1;
   target.font = "700 22px sans-serif";
   target.textAlign = "center";

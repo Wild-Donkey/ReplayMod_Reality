@@ -26,20 +26,25 @@ bash source/scripts/tools/with-local-tools.sh npm --prefix source start
 
 ## Windows
 
-在项目根目录双击 `Start-Windows.cmd`，或用 PowerShell 执行：
+在项目根目录双击 `Start-Windows.cmd`。也可以在 PowerShell 安装依赖、从源码运行并生成便携包：
 
 ```powershell
-.\Start-Windows.cmd --check
-.\Start-Windows.cmd
+npm.cmd --prefix source ci
+npm.cmd --prefix source start
+npm.cmd --prefix source run setup:speech
 npm.cmd --prefix source run package
 npm.cmd --prefix source run make
 ```
 
 Windows 开启「使用 HDR」后，源码版会根据窗口所在屏幕的 DXGI 峰值亮度和系统 SDR 白亮度计算 HDR 余量。首次构建检测程序需要 PATH 中的 MinGW-w64 `gcc.exe`，启动脚本会自动编译。缺少编译器时应用仍可按 SDR 亮度启动。
 
-`package` 生成可直接运行的应用目录。`make` 在 `source/out/make/` 生成 Squirrel 安装器和便携 ZIP。启动日志位于 `%APPDATA%\ReplayMod Reality\desktop-start.log`。
+Windows x64 已使用测试窗口的实际句柄运行打包的 DXGI 和触控板组件。DXGI 读到了当前显示器的 HDR 状态与亮度余量。触控板组件已验证挂接 Chromium 子窗口、轮询和释放。Windows 接受了双指模拟输入，但测试窗口没有收到对应的平移或缩放事件。物理手势仍需设备实测。
 
-视频工具可以放进 PATH，也可放进项目根目录或应用 EXE 旁的 `.tools`。在 `.tools/ffmpeg/bin` 或 `.tools/ffmpeg` 中放置 `ffmpeg.exe` 和 `ffprobe.exe`。在 `.tools/exiftool` 中放置 `exiftool.exe` 和随包的 `exiftool_files`。在 `.tools/gpac` 中放置 GPAC 的 `MP4Box.exe` 及其依赖。透明 WebM 导出需要包含 `libvpx-vp9` 的 FFmpeg。本地 Qwen 语音识别依赖 Apple Silicon 上的 MLX 后端。
+`package` 生成可直接运行的应用目录。`make` 在 `source/out/make/zip/win32/x64/` 生成便携 ZIP，解压后运行 `ReplayModReality.exe`。Windows 构建需在 PATH 上提供 MinGW-w64 的 `gcc.exe`、`g++.exe` 和系统自带的 `tar.exe`。Windows x64 打包前使用 `uv.exe` 运行 `setup:speech`。开发启动日志位于 `%APPDATA%\ReplayMod Reality\desktop-start.log`。
+
+在 `source` 目录运行 `npm run check:shutdown -- window` 可复验 Windows 开发启动。先正常关闭已有的开发窗口。检查使用 `REPLAYMOD_WINDOWS_TEST_PROFILE` 将 Electron 配置、会话、崩溃转储和磁盘缓存集中到仓库的 `.tools/windows-test/`，并将 `APPDATA`、`LOCALAPPDATA`、`TEMP` 和 `TMP` 指向其中的子目录。它验证 Vite 页面渲染和 C++ CSV 导入，再关窗并确认启动器及受跟踪的进程退出。Windows CI 也运行这项检查。
+
+视频工具可以放进 PATH，也可放进项目根目录或应用 EXE 旁的 `.tools`。在 `.tools/ffmpeg/bin` 或 `.tools/ffmpeg` 中放置 `ffmpeg.exe` 和 `ffprobe.exe`。在 `.tools/exiftool` 中放置 `exiftool.exe` 和随包的 `exiftool_files`。在 `.tools/gpac` 中放置 GPAC 的 `MP4Box.exe` 及其依赖。透明 WebM 导出需要包含 `libvpx-vp9` 的 FFmpeg。Windows x64 的本地 Qwen 语音识别使用 PyTorch CPU 后端，模型安装方式见 [本地语音模型](local-speech-models.md)。
 
 ## 检查与打包
 
@@ -66,6 +71,14 @@ npm --prefix source run make
 - `check:picking:gpu`：独立 Electron 窗口验证 18 万点拾取、DPR 1/2/3、可见标注与曲线、背景交接、图层隐藏恢复和离屏尺寸；需要可正常启动 Electron 与 WebGL2 的图形会话，无法由普通类型检查代替。
 - `package`：构建当前平台应用，产物位于根目录 `out/`。
 - `make`：通过 Forge 生成当前平台配置的分发产物。打包不等于已经配置签名、公证或跨平台构建环境。
+
+Windows x64 在 AMD Radeon 890M 上以默认 ANGLE D3D11 后端通过了 DPR 1、2、3 的完整拾取用例。修复前，Deck 在着色器辅助函数内读取 `gl_InstanceID` 时，拾取缓冲返回空结果。改为在调用处读取实例编号，继续使用 Deck 的颜色编码和排除规则。用例同时验证地图轨迹、标注、时间轴曲线以及 WebGL 上下文丢失后的回退和恢复。
+
+同一台机器改用 Vulkan 后，应用仍能用模拟底图导出带小地图的 H.264 成片，但 `check:terrain:gpu` 和 `check:display:gpu` 均因 WebGPU 无可用适配器而失败。默认后端通过了这两个 WebGPU 用例。
+
+设置 `REPLAY_PICK_VANILLA=1` 可单独运行 Deck 的地图单点测试，设为 `orthographic` 可测试正交视图。
+
+地图交互的 CPU 拾取通过了命中半径、照片重合优先级、倾斜视角和日期变更线两侧的测试。
 
 macOS 双击 `Install-MacOS.command` 会打包并安装至 `~/Applications/ReplayMod Reality.app`，更新前退出旧版。打包应用无需目标用户安装 Node.js；媒体工具和识别模型仍需按实际分发方案准备。
 

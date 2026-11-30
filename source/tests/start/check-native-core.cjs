@@ -107,7 +107,7 @@ async function checkTrajectoryWorker(executable) {
   `, { eval: true, workerData: executable });
   try {
     const start = 1_800_000_000;
-    for (const [duration, sampleRateHz] of [[60, 5], [1800, 10]]) {
+    for (const [duration, sampleRateHz] of [[60, 5], [1800, 10], [3600, 10]]) {
       const messages = on(worker, 'message', { signal: AbortSignal.timeout(15_000) });
       const points = Array.from({length: duration + 1}, (_, index) => ({
         timeSeconds: start + index, longitude: 120 + index * 0.0001, latitude: 30,
@@ -195,7 +195,9 @@ async function checkTrajectory(executable) {
     }
     if (attitude) {
       assert(native.attitudeConstraints > 0);
+      assert(native.points.every(point => Number.isFinite(point.heading)), 'Absolute attitude heading must reach every fitted video sample');
       const gpsOnly = unpackMotionGpsResult(await fitNativeTrajectory(executable, [], points, start, end, rate));
+      assert(gpsOnly.points.every(point => point.heading === undefined), 'Velocity-only fits must not masquerade as attitude headings');
       const rmse = fit => Math.sqrt(withheld.reduce((sum, point) => {
         const estimate = fit.points[Math.round((point.timeSeconds - start) * rate)];
         return sum + (scale * Math.hypot(estimate.longitude - point.longitude, estimate.latitude - point.latitude)) ** 2;

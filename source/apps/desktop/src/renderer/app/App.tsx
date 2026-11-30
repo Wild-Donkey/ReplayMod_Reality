@@ -523,9 +523,9 @@ export function App() {
     }
   };
 
-  const isMac = window.replaymod?.platform === "darwin";
+  const hasDesktopMenu = window.replaymod?.platform === "darwin" || window.replaymod?.platform === "win32";
   useEffect(() => {
-    if (!isMac || !window.replaymod) return;
+    if (!hasDesktopMenu || !window.replaymod) return;
     const bridge = window.replaymod;
     const update = () => bridge.updateMenuState({
       openLocation: !isLoadingData,
@@ -549,7 +549,7 @@ export function App() {
       }
     });
     return () => { unsubscribe(); window.removeEventListener("focus", update); };
-  }, [isMac, isLoadingData, isLoadingMedia, mediaSource, mediaRange, overlayPreviewTime, exportRange, setActiveTab, setBottomPanelCollapsed, setCurrentTime]);
+  }, [hasDesktopMenu, isLoadingData, isLoadingMedia, mediaSource, mediaRange, overlayPreviewTime, exportRange, setActiveTab, setBottomPanelCollapsed, setCurrentTime]);
 
   return (
     <main className={`app-shell ${mediaActive ? "media-workspace" : ""}`}>

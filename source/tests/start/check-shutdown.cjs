@@ -8,6 +8,14 @@ const { setTimeout: delay } = require('node:timers/promises');
 const root = path.resolve(__dirname, '../..');
 
 function processes() {
+  if (process.platform === 'win32') {
+    const output = execFileSync('powershell.exe', ['-NoProfile', '-Command',
+      'Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CommandLine | ConvertTo-Json -Compress',
+    ], { encoding: 'utf8', windowsHide: true, timeout: 5000, maxBuffer: 8 * 1024 * 1024 });
+    return JSON.parse(output).map(row => ({
+      pid: row.ProcessId, parent: row.ParentProcessId, name: row.Name, command: row.CommandLine ?? '',
+    }));
+  }
   const output = execFileSync('ps', ['-axo', 'pid=,ppid=,pgid=,stat=,command='], { encoding: 'utf8' });
   return output.trim().split('\n').map(line => {
     const [, pid, parent, group, status, command] = line.trim().match(/^(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/);
@@ -22,6 +30,86 @@ function tree(rows, pid) {
     for (const process of rows) if (pids.has(process.parent)) pids.add(process.pid);
   }
   return rows.filter(process => pids.has(process.pid));
+}
+
+async function checkWindowsWindow() {
+  const launcher = path.join(root, 'scripts', 'start', 'launch.cjs').toLowerCase();
+  assert(!processes().some(row => row.command.toLowerCase().includes(launcher)),
+    'Close the existing ReplayMod Reality development window before running this integration test.');
+  const profile = path.resolve(root, '../.tools/windows-test');
+  const tmp = path.join(profile, 'tmp');
+  const logs = path.join(profile, 'logs');
+  const appData = path.join(profile, 'appData');
+  const data = path.join(appData, 'ReplayMod Reality');
+  for (const directory of [tmp, logs, data]) fs.mkdirSync(directory, {recursive: true});
+  const lock = path.join(profile, 'running.lock');
+  const descriptor = fs.openSync(lock, 'wx');
+  const fixture = path.join(tmp, `shutdown-${process.pid}.csv`);
+  const archive = path.join(data, 'user-archive.json');
+  const log = path.join(logs, 'desktop-start.log');
+  let original, archiveChanged = false, writingFixture = false;
+  let npm, exited, output = '';
+  try {
+    fs.writeFileSync(fixture, 'dataTime,longitude,latitude,stepType\n1577836801,120,30,0\n1577836802,121,31,0\n1577836803,122,32,0\n', {flag: 'wx'});
+    writingFixture = true;
+    original = fs.existsSync(archive) ? fs.readFileSync(archive) : undefined;
+    const state = original ? JSON.parse(original) : {format: 'replaymod.user-archive', version: 1, settings: {}, workspace: {}, services: {}};
+    state.lastDatasetSource = {mainFilePath: fixture, photoFilePath: null};
+    delete state.lastDatasetCacheKey;
+    fs.writeFileSync(archive, JSON.stringify(state));
+    archiveChanged = true;
+    const previousLogSize = fs.existsSync(log) ? fs.statSync(log).size : 0;
+    npm = spawn('cmd.exe', ['/d', '/c', 'npm.cmd', 'start', '--', '--', '--inspect=127.0.0.1:0'], {
+      cwd: root, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+      env: {...process.env, TEMP: tmp, TMP: tmp, APPDATA: appData,
+        LOCALAPPDATA: path.join(profile, 'sessionData'), REPLAYMOD_WINDOWS_TEST_PROFILE: profile},
+    });
+    for (const stream of [npm.stdout, npm.stderr]) stream.on('data', chunk => { output += chunk; });
+    npm.once('exit', (code, signal) => { exited = {code, signal}; });
+    npm.once('error', error => { exited = {error}; });
+    const readLog = () => fs.existsSync(log) ? fs.readFileSync(log).subarray(previousLogSize).toString() : '';
+    const url = await until('the Windows Electron inspector', () => {
+      if (exited) throw new Error(output + readLog());
+      return readLog().match(/Debugger listening on (ws:\/\/127\.0\.0\.1:\d+\/\S+)/)?.[1];
+    });
+    const electron = 'process.mainModule.require("electron")';
+    const imported = await until('the Windows app renderer and CSV import', () => evaluate(url, `(async () => {
+      if (!process.mainModule) return;
+      const {app, BrowserWindow} = ${electron};
+      const [window] = BrowserWindow.getAllWindows();
+      if (!window || window.webContents.isLoading()) return;
+      const result = await window.webContents.executeJavaScript(${JSON.stringify(`(async () => {
+        if (!document.querySelector('#root')?.childElementCount) return;
+        const result = await window.replaymod.loadDefaultLocationCsv();
+        return {name: result.sourceName, coordinates: Array.from(result.timelineCoordinates),
+          typed: result.timelineCoordinates instanceof Float64Array};
+      })()`)});
+      return result && {pid: process.pid, data: app.getPath('userData'), url: window.webContents.getURL(), ...result};
+    })()`));
+    assert.match(imported.url, /^http:\/\/(localhost|127\.0\.0\.1|\[::1\]):/);
+    assert.equal(fs.realpathSync(imported.data), fs.realpathSync(data));
+    assert.deepEqual([imported.name, imported.coordinates, imported.typed], [path.basename(fixture), [120, 30, 121, 31, 122, 32], true]);
+    const owned = tree(processes(), npm.pid);
+    assert(owned.some(row => row.pid === imported.pid), 'Electron must belong to this test launch');
+    assert(owned.some(row => row.name === 'replaymod-core.exe'), 'Expected the C++ core in the process tree');
+    await evaluate(url, `setTimeout(() => ${electron}.BrowserWindow.getAllWindows()[0].close(), 50); true`);
+    const pids = new Set(owned.map(row => row.pid));
+    await until('the Windows launcher and helpers to exit', () => exited && !processes().some(row => pids.has(row.pid)), 15000);
+    assert.ifError(exited.error);
+    assert.equal(exited.code, 0, output + readLog());
+    assert.doesNotMatch(readLog(), /Timed out waiting for the desktop app to shut down/);
+    console.log('Windows: Vite rendered, the C++ core imported three CSV points, and the launcher and all tracked helpers exited.');
+  } finally {
+    if (npm?.pid && !exited) {
+      try { execFileSync('taskkill.exe', ['/PID', String(npm.pid), '/T', '/F'], {windowsHide: true, stdio: 'ignore', timeout: 5000}); }
+      catch { npm.kill(); }
+    }
+    if (archiveChanged && original) fs.writeFileSync(archive, original);
+    else if (archiveChanged) fs.rmSync(archive, {force: true});
+    if (writingFixture) fs.unlinkSync(fixture);
+    fs.closeSync(descriptor);
+    fs.unlinkSync(lock);
+  }
 }
 
 async function until(label, callback, timeout = 30000) {
@@ -363,7 +451,8 @@ async function check(mode) {
 
 (async () => {
   if (process.platform === 'win32') {
-    console.log('The desktop process-group integration test requires macOS or Linux.');
+    assert(process.argv.slice(2).every(mode => mode === 'window'), 'Windows shutdown integration supports the window mode');
+    await checkWindowsWindow();
     return;
   }
   assert(!processes().some(row => row.command.includes('electron-forge.js start') && row.command.includes(root)), 'Close the existing development session before running this integration test.');

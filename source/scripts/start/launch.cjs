@@ -121,6 +121,11 @@ async function ensureElectronRuntime(electronBinary) {
 }
 
 function logDirectory() {
+  if (windows) {
+    const testProfile = process.env.REPLAYMOD_WINDOWS_TEST_PROFILE;
+    if (testProfile === '1') return path.resolve(root, '../.tools/windows-test/logs');
+    if (testProfile && path.isAbsolute(testProfile)) return path.join(testProfile, 'logs');
+  }
   const home = os.homedir();
   const appData = {
     darwin: path.join(home, 'Library', 'Application Support'),

@@ -1,8 +1,10 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { mkdir, rename, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import path from "node:path";
+import { promisify } from "node:util";
 import type { ForgeConfig } from "@electron-forge/shared-types";
-import { MakerSquirrel } from "@electron-forge/maker-squirrel";
 import { MakerZIP } from "@electron-forge/maker-zip";
 import { VitePlugin } from "@electron-forge/plugin-vite";
 
@@ -11,6 +13,25 @@ const { buildCore, resource: coreResource } = requireFromSource("./scripts/nativ
   buildCore(): string;
   resource: string;
 };
+const windowsExifToolResources = ["../.tools/exiftool/exiftool.exe", "../.tools/exiftool/exiftool_files"];
+
+class PortableZipMaker extends MakerZIP {
+  override async make(options: Parameters<MakerZIP["make"]>[0]): Promise<string[]> {
+    if (options.targetPlatform !== "win32") return super.make(options);
+    const { dir, makeDir, packageJSON, targetArch } = options;
+    const output = path.join(makeDir, "zip", "win32", targetArch, `${path.basename(dir)}-${packageJSON.version}.zip`);
+    const temporary = `${output}.${process.pid}.tmp`;
+    await mkdir(path.dirname(output), { recursive: true });
+    try {
+      // Forge's Windows .NET ZIP writer fails on long PyTorch resource paths.
+      await promisify(execFile)("tar.exe", ["--format=zip", "-cf", temporary, "-C", dir, "."], { windowsHide: true });
+      await rename(temporary, output);
+      return [output];
+    } finally {
+      await rm(temporary, { force: true });
+    }
+  }
+}
 
 const config: ForgeConfig = {
   hooks: {
@@ -31,13 +52,24 @@ const config: ForgeConfig = {
         throw new Error(`Native resources must be packaged on the target platform and architecture (${platform}/${arch}).`);
       }
       buildCore();
+      if ((platform === "darwin" && arch === "arm64") || (platform === "win32" && arch === "x64")) {
+        execFileSync(process.execPath, [path.resolve("resources/speech/bundle-runtime.cjs")], { stdio: "inherit" });
+      }
     },
     generateAssets: async forge => {
-      if(process.platform === "darwin" && process.arch === "arm64") execFileSync(process.execPath,[path.resolve("resources/speech/bundle-runtime.cjs")],{stdio:"inherit"});
-      if (process.platform === "darwin") execFileSync(process.execPath, [path.resolve("scripts/native/build-hdr.cjs")], { stdio: "inherit" });
+      if (process.platform === "win32" && windowsExifToolResources.every(file => existsSync(file))) {
+        const resources = forge.packagerConfig.extraResource as string[];
+        forge.packagerConfig.extraResource = [...new Set([...resources, ...windowsExifToolResources])];
+      }
+      if (process.platform === "darwin" || process.platform === "win32") {
+        execFileSync(process.execPath, [path.resolve("scripts/native/build-hdr.cjs")], { stdio: "inherit" });
+      }
       try {
         execFileSync(process.execPath, [path.resolve("scripts/native/build-scroll-input.cjs")], { stdio: "inherit" });
-        if (process.platform === "win32") forge.packagerConfig.extraResource = [coreResource, "native/build/scroll-input-win.node"];
+        if (process.platform === "win32") {
+          const resources = forge.packagerConfig.extraResource as string[];
+          forge.packagerConfig.extraResource = [...new Set([...resources, "native/build/scroll-input-win.node"])];
+        }
       } catch (error) {
         if (process.platform !== "win32") throw error;
         console.warn("Windows touchpad helper could not be built", error);
@@ -52,15 +84,11 @@ const config: ForgeConfig = {
     asar: true,
     extraResource: process.platform === "darwin"
       ? [coreResource, "native/build/hdr-display", "native/build/scroll-input.node", "resources/speech", ...(process.arch === "arm64" ? ["../.tools/speech-runtime"] : [])]
-      : [coreResource],
+      : process.platform === "win32" ? [coreResource, "native/build/hdr-display.exe", "resources/speech", ...(process.arch === "x64" ? ["../.tools/speech-runtime"] : [])] : [coreResource],
     executableName: process.platform === "win32" ? "ReplayModReality" : "ReplayMod Reality",
   },
   makers: [
-    new MakerSquirrel({
-      name: "replaymod_reality",
-      authors: "ReplayMod Reality",
-    }),
-    new MakerZIP({}, ["darwin", "linux", "win32"]),
+    new PortableZipMaker({}, ["darwin", "linux", "win32"]),
   ],
   plugins: [
     new VitePlugin({

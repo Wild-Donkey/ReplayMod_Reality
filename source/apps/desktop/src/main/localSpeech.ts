@@ -4,9 +4,12 @@ import path from "node:path";
 import {LocalQwen,type LocalTranscript} from "../../../../packages/media/src/local-qwen";
 import {assertCanStartChild,stopChild,trackChild} from "../../../../packages/media/src/childProcesses";
 import catalog from "../../../../resources/speech/models.json";
+import windowsCatalog from "../../../../resources/speech/models-windows.json";
 import {discoverSpeechModels,inspectSpeechModel} from "./speechModels";
 import type {LocalSpeechStatus,LocalSpeechUpdate,SpeechModelRole} from "../shared/localSpeech";
 interface Selection {asr:string;aligner:string;folders:string[]}
+const windowsSpeech=process.platform==="win32"&&process.arch==="x64";
+const availableCatalog=windowsSpeech?windowsCatalog:catalog;
 export class LocalSpeech {
   private worker?:LocalQwen;
   private downloading?:Promise<LocalSpeechStatus>;
@@ -26,8 +29,8 @@ export class LocalSpeech {
     this.runtime=packaged?persistentRuntime:path.resolve(appPath,"../.tools/qwen");
     this.resources=packaged?path.join(resourcesPath,"speech"):path.join(appPath,"resources/speech");
     this.modelDirectory=path.join(this.runtime,"models");
-    this.python=packaged?path.join(resourcesPath,"speech-runtime/python/bin/python3.11"):path.join(this.runtime,"venv/bin/python");
-    this.pythonPath=packaged?path.join(resourcesPath,"speech-runtime/site-packages"):undefined;
+    this.python=windowsSpeech?(packaged?path.join(resourcesPath,"speech-runtime/python/python.exe"):path.join(this.runtime,"venv/Scripts/python.exe")):packaged?path.join(resourcesPath,"speech-runtime/python/bin/python3.11"):path.join(this.runtime,"venv/bin/python");
+    this.pythonPath=packaged&&!windowsSpeech?path.join(resourcesPath,"speech-runtime/site-packages"):undefined;
   }
   private async selection():Promise<Selection>{
     try{const value=JSON.parse(await readFile(path.join(this.runtime,"selection.json"),"utf8"));return {asr:typeof value.asr==="string"?value.asr:"",aligner:typeof value.aligner==="string"?value.aligner:"",folders:Array.isArray(value.folders)?value.folders.filter((p:unknown)=>typeof p==="string"):[]};}
@@ -35,12 +38,12 @@ export class LocalSpeech {
   }
   private async save(value:Selection){await mkdir(this.runtime,{recursive:true});const file=path.join(this.runtime,"selection.json");await writeFile(file+".tmp",JSON.stringify(value,null,2));await rename(file+".tmp",file);}
   async status():Promise<LocalSpeechStatus> {
-    const supported=process.platform==="darwin"&&process.arch==="arm64";
+    const supported=windowsSpeech||(process.platform==="darwin"&&process.arch==="arm64");
     const runtimeReady=await access(this.python).then(()=>true,()=>false);
     const selected=await this.selection(),{installed,issues}=await discoverSpeechModels(this.modelDirectory,selected.folders);
     const asr=installed.find(m=>m.id===selected.asr&&m.role==="asr"),aligner=installed.find(m=>m.id===selected.aligner&&m.role==="aligner");
     const ready=supported&&runtimeReady&&!!asr&&!!aligner;
-    return {supported,ready,runtimeReady,modelDirectory:this.modelDirectory,installed,issues,selected:{asr:selected.asr,aligner:selected.aligner},asrModel:asr?.label??"未选择",alignerModel:aligner?.label??"未选择",catalog:catalog.map(m=>({id:m.id,role:m.role as SpeechModelRole,label:m.label,source:m.source,revision:m.revision,bytes:m.files.reduce((n,f)=>n+f.size,0),directory:path.join(this.modelDirectory,m.id)})),message:!supported?"本地 MLX 识别需要 Apple Silicon Mac。":!runtimeReady?"缺少推理运行环境；开发环境请运行 npm run setup:speech，发行包应包含运行环境。":ready?"所选模型已就绪，推理离线运行。":"请选择已下载的 ASR 和对齐模型；可单独下载，也可手动放入模型目录后刷新。"};
+    return {supported,ready,runtimeReady,modelDirectory:this.modelDirectory,installed,issues,selected:{asr:selected.asr,aligner:selected.aligner},asrModel:asr?.label??"未选择",alignerModel:aligner?.label??"未选择",catalog:availableCatalog.map(m=>({id:m.id,role:m.role as SpeechModelRole,label:m.label,source:m.source,revision:m.revision,bytes:m.files.reduce((n,f)=>n+f.size,0),directory:path.join(this.modelDirectory,m.id)})),message:!supported?"本地识别支持 Apple Silicon Mac 和 Windows x64。":!runtimeReady?(windowsSpeech?`缺少 Windows 推理环境。请运行 npm run setup:speech -- "${this.runtime}"。`:"缺少推理运行环境；开发环境请运行 npm run setup:speech，发行包应包含运行环境。"):ready?"所选模型已就绪，推理离线运行。":windowsSpeech?"请选择 Transformers 格式的 Qwen3 ASR 和 ForcedAligner 模型文件夹。":"请选择已下载的 ASR 和对齐模型；可单独下载，也可手动放入模型目录后刷新。"};
   }
   select(role:SpeechModelRole,id:string){return this.configure(async()=>{
     if(!["asr","aligner"].includes(role)||typeof id!=="string")throw new Error("模型选择无效。");
@@ -52,7 +55,7 @@ export class LocalSpeech {
     const model=await inspectSpeechModel(directory),value=await this.selection();if(!value.folders.includes(model.directory))value.folders.push(model.directory);await this.save(value);return this.status();
   });}
   download(id:string,progress:(value:LocalSpeechUpdate)=>void):Promise<LocalSpeechStatus>{
-    if(!catalog.some(m=>m.id===id))return Promise.reject(new Error("未知模型。"));
+    if(!availableCatalog.some(m=>m.id===id))return Promise.reject(new Error("未知模型。"));
     if(this.downloading)return Promise.reject(new Error("已有模型正在下载，请稍候。"));
     this.downloading=this.doDownload(id,progress).finally(()=>{this.downloading=undefined;});return this.downloading;
   }

@@ -6,7 +6,9 @@ const compile=file=>ts.transpileModule(fs.readFileSync(path.join(root,file),'utf
 const hdrCode=ts.transpileModule(fs.readFileSync(path.resolve(root,'../../shared/hdr.ts'),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
 const exposure={exports:{}};vm.runInNewContext(compile('terrainExposure.ts'),{exports:exposure.exports});
 const shaders={exports:{}};vm.runInNewContext(compile('terrainShaders.ts'),{exports:shaders.exports,require:()=>exposure.exports});
-app.setPath('userData',fs.mkdtempSync(path.join(os.tmpdir(), 'replay-gray-test-')));
+if (!app.commandLine.hasSwitch('user-data-dir')) {
+ app.setPath('userData',fs.mkdtempSync(path.join(os.tmpdir(), 'replay-gray-test-')));
+}
 app.whenReady().then(async()=>{
  const server=http.createServer((q,r)=>r.end('<body style="margin:0;display:flex"><canvas width="200" height="100" style="flex-shrink:0;width:200px;height:100px"></canvas><div style="flex-shrink:0;width:100px;height:100px;background:rgb(26,26,26)"></div><div style="flex-shrink:0;width:100px;height:100px;background:rgb(20,20,20)"></div>'));
  await new Promise(r=>server.listen(0,'127.0.0.1',r));
@@ -15,14 +17,16 @@ app.whenReady().then(async()=>{
   await window.loadURL('http://127.0.0.1:'+server.address().port);
   await window.webContents.executeJavaScript(`(async()=>{
    const device=await(await navigator.gpu.requestAdapter()).requestDevice();window.testDevice=device;
-   const context=document.querySelector('canvas').getContext('webgpu');context.configure({device,format:'rgba16float',alphaMode:'opaque',toneMapping:{mode:'standard'}});
+   const format='rgba16float';
+   const context=document.querySelector('canvas').getContext('webgpu');context.configure({device,format,alphaMode:'opaque',toneMapping:{mode:'standard'}});
    const texture=device.createTexture({size:[200,100],format:'rg32float',usage:6});const data=new Float32Array(200*100*2);
+   const buildings=device.createTexture({size:[200,100],format:'rgba8unorm',usage:4});
    for(let y=0;y<100;y++)for(let x=0;x<200;x++){data[(y*200+x)*2]=x<100?0:1000000;data[(y*200+x)*2+1]=Number(x>=100);}
    device.queue.writeTexture({texture},data,{bytesPerRow:1600},[200,100]);
    const settings=device.createBuffer({size:32,usage:0x48});device.queue.writeBuffer(settings,0,new Float32Array([0,1,400,0,0,1,400,0]));
    const module=device.createShaderModule({code:${JSON.stringify(shaders.exports.toneShader)}});
-   const pipeline=await device.createRenderPipelineAsync({layout:'auto',vertex:{module,entryPoint:'vertex'},fragment:{module,entryPoint:'fragment',targets:[{format:'rgba16float'}]}});
-   const binding=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[{binding:0,resource:texture.createView()},{binding:1,resource:{buffer:settings}}]});
+   const pipeline=await device.createRenderPipelineAsync({layout:'auto',vertex:{module,entryPoint:'vertex'},fragment:{module,entryPoint:'fragment',targets:[{format}]}});
+   const binding=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[{binding:0,resource:texture.createView()},{binding:1,resource:{buffer:settings}},{binding:2,resource:buildings.createView()}]});
    const encoder=device.createCommandEncoder(),pass=encoder.beginRenderPass({colorAttachments:[{view:context.getCurrentTexture().createView(),loadOp:'clear',storeOp:'store',clearValue:[0,0,0,1]}]});
    pass.setPipeline(pipeline);pass.setBindGroup(0,binding);pass.draw(3);pass.end();device.queue.submit([encoder.finish()]);await device.queue.onSubmittedWorkDone();
   })()`);
