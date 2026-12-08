@@ -37,7 +37,15 @@ const config: ForgeConfig = {
   hooks: {
     preStart: async () => {
       const rebuild = process.env.REPLAYMOD_REBUILD_NATIVE === "1";
-      if (rebuild || !existsSync(coreResource)) buildCore(rebuild);
+      if (process.platform === "win32") {
+        try { requireFromSource("./scripts/native/build-export-texture.cjs")(); }
+        catch (error) { console.warn("Windows GPU export helper could not be built", error); }
+      }
+      if (rebuild || !existsSync(coreResource)) {
+        console.log("Building C++ core...");
+        buildCore(rebuild);
+        console.log("C++ core ready.");
+      }
       const helpers = process.platform === "win32"
         ? [["hdr-display.exe", "build-hdr.cjs"], ["scroll-input-win.node", "build-scroll-input.cjs"]]
         : process.platform === "darwin"
@@ -46,7 +54,9 @@ const config: ForgeConfig = {
       for (const [output, script] of helpers) {
         if (!rebuild && existsSync(path.join("native/build", output))) continue;
         try {
+          console.log(`Building ${output}...`);
           requireFromSource(`./scripts/native/${script}`)(rebuild);
+          console.log(`${output} ready.`);
         } catch (error) {
           if (rebuild || process.platform !== "win32") throw error;
           console.warn(`Windows native helper ${output} could not be built`, error);
@@ -69,6 +79,15 @@ const config: ForgeConfig = {
         throw new Error(`Native resources must be packaged on the target platform and architecture (${platform}/${arch}).`);
       }
       buildCore();
+      if (platform === "win32") {
+        const gpuExporter = requireFromSource("./scripts/native/build-export-texture.cjs")() as string;
+        const resources = forge.packagerConfig.extraResource as string[];
+        forge.packagerConfig.extraResource = [...new Set([...resources, gpuExporter])];
+        if (process.env.REPLAYMOD_AMF_SDK_INCLUDE) {
+          const amfExporter = requireFromSource("./scripts/native/build-export-texture.cjs")(true) as string;
+          forge.packagerConfig.extraResource.push(amfExporter);
+        }
+      }
       if (process.platform === "win32" && windowsExifToolResources.every(file => existsSync(file))) {
         const resources = forge.packagerConfig.extraResource as string[];
         forge.packagerConfig.extraResource = [...new Set([...resources, ...windowsExifToolResources])];

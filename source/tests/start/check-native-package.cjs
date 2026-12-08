@@ -34,6 +34,8 @@ async function check() {
       const hdr = fs.readFileSync(path.join(resources, 'hdr-display.exe'));
       assert.equal(hdr.toString('ascii', 0, 2), 'MZ', 'Expected a packaged Windows HDR executable');
       console.log('Packaged Windows HDR executable is present.');
+      const gpuExporter = fs.readFileSync(path.join(resources, 'export-texture-win.exe'));
+      assert.equal(gpuExporter.toString('ascii', 0, 2), 'MZ', 'Expected a packaged Windows GPU export executable');
       if (fs.existsSync(path.resolve(source, '../.tools/exiftool/exiftool.exe')) &&
           fs.existsSync(path.resolve(source, '../.tools/exiftool/exiftool_files'))) {
         const exiftool = spawnSync(path.join(resources, 'exiftool.exe'), ['-ver'], {encoding: 'utf8', timeout: 30000, windowsHide: true});
@@ -63,6 +65,7 @@ async function check() {
       const entries = new Set(contents.stdout.split(/\r?\n/).map(name => name.replace(/^\.\//, '')));
       assert(entries.has('ReplayModReality.exe'));
       assert(entries.has('resources/replaymod-core.exe'));
+      assert(entries.has('resources/export-texture-win.exe'));
       if (arch === 'x64') assert(entries.has('resources/speech-runtime/python/python.exe'));
       console.log('Windows make produced one portable ZIP with the app and its runtime.');
     }

@@ -23,7 +23,7 @@ export class RoadOverlay {
   private syncing = false;
   private sync = () => this.synchronize();
 
-  constructor(private base: GLMap, style: StyleSpecification) {
+  constructor(private base: GLMap, style: StyleSpecification, maxTileCacheZoomLevels?: number) {
     this.container.dataset.roadComposite = "true";
     Object.assign(this.container.style, {
       position: "absolute", inset: "0", pointerEvents: "none", opacity: `var(--road-composite-opacity, ${ROAD_OPACITY_SCALE})`,
@@ -39,6 +39,7 @@ export class RoadOverlay {
       center: [center.lng, center.lat], zoom: base.getZoom(), bearing: base.getBearing(), pitch: base.getPitch(),
       interactive: false, attributionControl: false,
       transformRequest: cachedMapRequest,
+      ...(maxTileCacheZoomLevels === undefined ? {} : {maxTileCacheZoomLevels}),
       // The composited road mask should be ready as soon as its tiles are.
       pixelRatio: base.getPixelRatio(), fadeDuration: 0,
       canvasContextAttributes: {alpha: true, preserveDrawingBuffer: true},
@@ -78,6 +79,7 @@ export class RoadOverlay {
 
   getCanvas() { return this.overlay.getCanvas(); }
   async waitForFrame(signal: AbortSignal, immediate = false) {
+    if (!this.visible) return !signal.aborted;
     if (this.resourceFailed) return false;
     this.synchronize();
     if (this.overlay.getPixelRatio() !== this.base.getPixelRatio()) this.overlay.setPixelRatio(this.base.getPixelRatio());

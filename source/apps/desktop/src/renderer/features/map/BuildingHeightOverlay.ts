@@ -76,8 +76,10 @@ export class BuildingHeightOverlay {
   private memoryBytes = 0;
   private current = new Map<string, Building>();
   private remembered = new Map<string, Building>();
+  private vectorRevision = 0;
 
-  constructor(private base: GLMap, style: StyleSpecification, private memoryLimitMB = 256) {
+  constructor(private base: GLMap, style: StyleSpecification, private memoryLimitMB = 256, maxTileCacheZoomLevels?: number,
+              private readonly persistBuildingMemory = true) {
     const templates = style.layers.filter(layer => "source-layer" in layer && layer["source-layer"] === "building");
     const template = templates.find(layer => layer.type === "fill" || layer.type === "fill-extrusion") ?? templates[0];
     this.providerSource = template && "source" in template ? template.source : undefined;
@@ -100,6 +102,7 @@ export class BuildingHeightOverlay {
       // This canvas supplies a height mask, so tile fades only defer readiness.
       pixelRatio: base.getPixelRatio(), fadeDuration: 0,
       interactive: false, attributionControl: false, transformRequest: cachedMapRequest,
+      ...(maxTileCacheZoomLevels === undefined ? {} : {maxTileCacheZoomLevels}),
       canvasContextAttributes: {alpha: true, preserveDrawingBuffer: true, antialias: false},
     });
 
@@ -179,17 +182,22 @@ export class BuildingHeightOverlay {
   }
 
   async waitForFrame(signal: AbortSignal, immediate = false) {
-    if (this.resourceFailed) return false;
+    if (!this.visible) return !signal.aborted;
     if (this.map.getPixelRatio() !== this.base.getPixelRatio()) this.map.setPixelRatio(this.base.getPixelRatio());
     this.synchronize();
+    if (this.base.getZoom() < BUILDING_MIN_ZOOM) return !signal.aborted;
+    if (this.resourceFailed) return false;
     // The startup load event initializes restoration. Once ready, one idle
     // barrier after restoration is enough for the current camera and mask.
     if (!this.initialized && !await waitForMapFrame(this.map, signal, undefined, immediate)) return false;
     await this.restoration;
     if (signal.aborted || this.resourceFailed || !await waitForMapFrame(this.map, signal, undefined, immediate)) return false;
     if (!this.visible || this.base.getZoom() >= BUILDING_VECTOR_ZOOM || this.raster.failed) return true;
+    const vectorRevision = this.vectorRevision;
     if (!await this.raster.waitForView(signal)) return false;
-    return !this.vectorVisible || await waitForMapFrame(this.map, signal, undefined, immediate);
+    if (this.resourceFailed || signal.aborted) return false;
+    return !this.vectorVisible || this.vectorRevision === vectorRevision ||
+      await waitForMapFrame(this.map, signal, undefined, immediate);
   }
 
   setVisible(visible: boolean) {
@@ -247,10 +255,12 @@ export class BuildingHeightOverlay {
       (this.vectorVisible && !this.raster.coversView()));
     if (this.vectorVisible !== visible) {
       this.vectorVisible = visible;
+      this.vectorRevision++;
       this.map.setLayoutProperty(MEMORY_LAYER, "visibility", visible ? "visible" : "none");
     }
     if (visible && this.vectorDirty) {
       this.vectorDirty = false;
+      this.vectorRevision++;
       const collection: FeatureCollection = {type: "FeatureCollection", features: this.features};
       this.map.getSource<GeoJSONSource>(MEMORY_SOURCE)?.setData(collection);
     }
@@ -263,6 +273,7 @@ export class BuildingHeightOverlay {
   };
 
   private async restoreMemory() {
+    if (!this.persistBuildingMemory) return;
     const bridge = window.replaymod;
     const source = this.cacheSource;
     if (!bridge?.listBuildingCache || !source) return;
@@ -288,6 +299,7 @@ export class BuildingHeightOverlay {
   }
 
   private persistFootprints(entries: {json: string; bytes: number}[]) {
+    if (!this.persistBuildingMemory) return;
     const bridge = window.replaymod;
     const source = this.cacheSource;
     if (!bridge?.writeBuildingCache || !source) return;

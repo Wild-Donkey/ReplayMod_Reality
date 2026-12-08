@@ -21,10 +21,10 @@ export class ReplayRenderEngine<LayerType extends ReplayLayerHandle> {
   private layers: readonly LayerType[] = [];
   private destroyed = false;
 
-  constructor(parent: HTMLDivElement, private readonly scene: ReplayScene, backend: ReplayRenderBackend<LayerType>, registry: ReplayLayerRegistry<LayerType>, options?: {views: readonly ReplayViewport[]; picking?: boolean; syncCamera?: boolean}) {
+  constructor(parent: HTMLDivElement, private readonly scene: ReplayScene, backend: ReplayRenderBackend<LayerType>, registry: ReplayLayerRegistry<LayerType>, options?: {views: readonly ReplayViewport[]; picking?: boolean; syncCamera?: boolean; staticLayers?: boolean}) {
     this.backend = backend;
     this.mapViewState = scene.current.mapViewState;
-    this.scheduler = new RenderScheduler(() => this.renderFrame(registry));
+    this.scheduler = new RenderScheduler(() => this.renderFrame(registry, options?.staticLayers === true));
     if (options) {
       this.viewLayout = null;
       this.backend.setViews(options.views);
@@ -45,7 +45,7 @@ export class ReplayRenderEngine<LayerType extends ReplayLayerHandle> {
         scene.projection.invalidate();
       }
     });
-    this.unsubscribeClock = scene.clock.subscribe(() => this.scheduler.invalidate("clock"));
+    this.unsubscribeClock = options?.staticLayers ? () => {} : scene.clock.subscribe(() => this.scheduler.invalidate("clock"));
     this.unsubscribePicking = options?.picking === false ? () => {} : scene.picking.attach(query => {
       const rect = parent.getBoundingClientRect();
       return this.pick({...query, x: query.x - rect.left, y: query.y - rect.top});
@@ -85,10 +85,10 @@ export class ReplayRenderEngine<LayerType extends ReplayLayerHandle> {
   // Layers only depend on scene content and the clock frame; camera-only
   // invalidations reuse the previously built layer instances so repeated move
   // events within a frame never rebuild them.
-  private renderFrame(registry: ReplayLayerRegistry<LayerType>) {
+  private renderFrame(registry: ReplayLayerRegistry<LayerType>, staticLayers: boolean) {
     const snapshot = this.scene.current;
     const clock: ReplayClockSnapshot = this.scene.clock.current;
-    if (snapshot.contentRevision !== this.builtSceneRevision || clock.frame !== this.builtClockFrame) {
+    if (snapshot.contentRevision !== this.builtSceneRevision || (!staticLayers && clock.frame !== this.builtClockFrame)) {
       this.layers = registry.build(snapshot, clock);
       this.builtSceneRevision = snapshot.contentRevision;
       this.builtClockFrame = clock.frame;

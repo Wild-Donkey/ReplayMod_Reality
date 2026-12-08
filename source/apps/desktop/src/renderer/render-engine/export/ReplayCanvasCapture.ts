@@ -17,7 +17,7 @@ export class ReplayCanvasCapture {
   private destroyed = false;
   private busy = false;
   constructor(parent: HTMLElement, private readonly scene: ReplayScene, options: {
-    width: number; height: number; views?: readonly ReplayViewport[]; annotations?: boolean; metrics?: boolean; pixelRatio?: number;
+    width: number; height: number; views?: readonly ReplayViewport[]; annotations?: boolean; metrics?: boolean; pixelRatio?: number; annotationsOnly?: boolean;
   }) {
     if (!Number.isInteger(options.width) || !Number.isInteger(options.height) || options.width <= 0 || options.height <= 0) throw new Error("Invalid capture dimensions");
     if (options.pixelRatio !== undefined && (!Number.isFinite(options.pixelRatio) || options.pixelRatio <= 0 || options.pixelRatio > 8)) throw new Error("Invalid capture pixel ratio");
@@ -42,8 +42,12 @@ export class ReplayCanvasCapture {
     try {
       // Offline resolution is explicit and must not change with the monitor.
       this.backend = backend = new DeckRenderBackend(this.surface, scene.current, {canvas, devicePixels: pixelRatio});
-      this.engine = new ReplayRenderEngine(this.surface, scene, this.backend, createDeckLayerRegistry({annotations: options.annotations ?? true, metrics: options.metrics ?? true, picking: false}), {
+      this.engine = new ReplayRenderEngine(this.surface, scene, this.backend, createDeckLayerRegistry({
+        annotations: options.annotations ?? true, metrics: !options.annotationsOnly && (options.metrics ?? true),
+        picking: false, synchronizedPoint: !options.annotationsOnly,
+      }), {
         views: options.views ?? [{id: "map", kind: "map", x: 0, y: 0, width: options.width, height: options.height}], picking: false, syncCamera: false,
+        staticLayers: options.annotationsOnly,
       });
     } catch (error) { try { backend?.destroy(); } finally { this.surface.remove(); } throw error; }
   }

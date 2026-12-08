@@ -6,7 +6,8 @@ import { elevationShader, toneShader, meterShader, composeElevationShader } from
 
 export interface ElevationTile { z: number; x: number; y: number; ocean: boolean; width: number; height: number; numeric: Float32Array; reload?: () => Promise<void> }
 type Resident = Omit<ElevationTile, "numeric"> & { texture?: GPU; loading?: boolean; retryAt?: number; draws: Map<number, { uniform: GPU; binding: GPU }>; used: number };
-const LIMIT = 96;
+const INTERACTIVE_TILE_LIMIT = 96;
+const EXPORT_TILE_LIMIT = 48;
 const NO_DATA = -1e20;
 
 export class RawTerrain {
@@ -60,10 +61,11 @@ export class RawTerrain {
   private failed = false;
   private outputMode = "";
   private stopDisplay = () => {};
+  private readonly toneSettings = new Float32Array(8);
   private layer: CustomLayerInterface;
   private bridgeAdded = false;
   private errorListener = () => this.fail();
-  private constructor(private map: GLMap, private onFailure: () => void, private onAppearance?: (appearance: TerrainAppearance | null) => void) {
+  private constructor(private map: GLMap, private onFailure: () => void, private onAppearance: ((appearance: TerrainAppearance | null) => void) | undefined, private readonly sdrOutput: boolean) {
     this.canvas.setAttribute("aria-hidden", "true");
     this.canvas.dataset.terrainPrecision = "raw-rg32float";
     Object.assign(this.canvas.style, { position: "absolute", inset: "0", width: "100%", height: "100%", pointerEvents: "none", display: "none" });
@@ -71,8 +73,8 @@ export class RawTerrain {
       this.render(Array.from(options.defaultProjectionData.mainMatrix));
     } };
   }
-  static async create(map: GLMap, onFailure: () => void, onAppearance?: (appearance: TerrainAppearance | null) => void) {
-    const instance = new RawTerrain(map, onFailure, onAppearance);
+  static async create(map: GLMap, onFailure: () => void, onAppearance?: (appearance: TerrainAppearance | null) => void, sdrOutput = false) {
+    const instance = new RawTerrain(map, onFailure, onAppearance, sdrOutput);
     try { await instance.initialize(); return instance; }
     catch (error) { instance.dispose(); throw error; }
   }
@@ -98,7 +100,7 @@ export class RawTerrain {
     const first = this.map.getStyle().layers?.[0]?.id;
     this.map.addLayer(this.layer, first);
     this.bridgeAdded = true;
-    this.stopDisplay = watchDisplayHDR(() => this.schedulePresentation());
+    if (!this.sdrOutput) this.stopDisplay = watchDisplayHDR(() => this.schedulePresentation());
   }
   addTile(tile: ElevationTile) {
     if (this.disposed || this.failed) return;
@@ -121,6 +123,7 @@ export class RawTerrain {
     this.revision++;
   }
   async waitForFrame() {
+    if (!this.visible) return;
     if (this.failed) throw new Error("浮点地形绘制失败");
     await this.device.queue.onSubmittedWorkDone();
   }
@@ -150,7 +153,7 @@ export class RawTerrain {
     ] });
     this.revision++;
   }
-  private drawElevation(encoder: GPU, matrix: number[]) {
+  private drawElevation(encoder: GPU, matrix: number[], now: number) {
     const centerWrap = Math.floor((this.map.getCenter().lng + 180) / 360);
     const ordered = [...this.tiles.values()].sort((a, b) => Number(a.ocean) - Number(b.ocean) || a.z - b.z);
     for (const oceanPass of [false,true]) {
@@ -169,7 +172,7 @@ export class RawTerrain {
           return [(matrix[0]*x+matrix[4]*y+matrix[12])/w, (matrix[1]*x+matrix[5]*y+matrix[13])/w];
         });
         if (corners.every(p => p[0] < -1) || corners.every(p => p[0] > 1) || corners.every(p => p[1] < -1) || corners.every(p => p[1] > 1)) continue;
-        tile.used = performance.now();
+        tile.used = now;
         if (!tile.texture) {
           if (tile.reload && !tile.loading && tile.used >= (tile.retryAt ?? 0)) {
             tile.loading = true;
@@ -224,7 +227,7 @@ export class RawTerrain {
       const encoder = this.device.createCommandEncoder();
       if(this.buildingCanvas&&this.buildingCanvas.dataset.buildingFrameReady!=="0"&&this.buildingCanvas.width===this.canvas.width&&this.buildingCanvas.height===this.canvas.height)this.device.queue.copyExternalImageToTexture({source:this.buildingCanvas},{texture:this.buildingTexture},[this.canvas.width,this.canvas.height]);
       if (changed) {
-        this.drawElevation(encoder,matrix);
+        this.drawElevation(encoder,matrix,now);
         this.matrix = matrix; this.renderedRevision = this.revision; this.imageRevision++;
       }
       const elapsed = Math.min(100,now-(this.lastFrame || now));
@@ -233,13 +236,19 @@ export class RawTerrain {
       this.oceanBlack = adaptExposure(this.oceanBlack,this.targetOceanBlack,elapsed);
       this.oceanWhite = adaptExposure(this.oceanWhite,this.targetOceanWhite,elapsed);
       this.lastFrame = now;
-      const headroom = currentHDRHeadroom();
-      const mode = getHDRState().active ? "extended" : "standard";
+      const headroom = this.sdrOutput ? 1 : currentHDRHeadroom();
+      const mode = !this.sdrOutput && getHDRState().active ? "extended" : "standard";
       if (mode !== this.outputMode) {
         this.context.configure({ device: this.device, format: "rgba16float", alphaMode: "opaque", toneMapping: { mode } });
         this.outputMode = mode;
       }
-      this.device.queue.writeBuffer(this.settings,0,new Float32Array([this.black,headroom,this.white,0,this.oceanBlack,headroom,this.oceanWhite,0]));
+      this.toneSettings[0] = this.black;
+      this.toneSettings[1] = headroom;
+      this.toneSettings[2] = this.white;
+      this.toneSettings[4] = this.oceanBlack;
+      this.toneSettings[5] = headroom;
+      this.toneSettings[6] = this.oceanWhite;
+      this.device.queue.writeBuffer(this.settings,0,this.toneSettings);
       const pass = encoder.beginRenderPass({ colorAttachments: [{ view: this.context.getCurrentTexture().createView(), clearValue: [0,0,0,1], loadOp: "clear", storeOp: "store" }] });
       pass.setPipeline(this.tonePipeline); pass.setBindGroup(0,this.toneBinding); pass.draw(3); pass.end();
       const meter = !this.metering && this.measuredRevision !== this.imageRevision && now-this.lastMeter >= 200;
@@ -253,7 +262,7 @@ export class RawTerrain {
       this.device.queue.submit([encoder.finish()]);
       this.canvas.style.display = "block";
       if (meter) void this.readMeter(measuredImage);
-      if (changed) this.evict();
+      if (changed) this.evict(now);
       const adapting = Math.abs(this.black-this.targetBlack)>.1 || Math.abs(this.white-this.targetWhite)>.1 || Math.abs(this.oceanBlack-this.targetOceanBlack)>.1 || Math.abs(this.oceanWhite-this.targetOceanWhite)>.1;
       if (this.onAppearance && (now-this.lastAppearance>100 || !adapting)) {
         this.lastAppearance = now;
@@ -287,16 +296,25 @@ export class RawTerrain {
       this.render(this.matrix);
     });
   }
-  private evict() {
-    const resident = [...this.tiles.values()].filter(tile => tile.texture).sort((a,b) => a.used-b.used);
-    for (const tile of resident.slice(0,Math.max(0,resident.length-LIMIT))) {
-      tile.texture.destroy(); tile.texture = undefined;
-      tile.draws.forEach(draw => draw.uniform.destroy()); tile.draws.clear();
+  private evict(now: number) {
+    const limit = this.sdrOutput ? EXPORT_TILE_LIMIT : INTERACTIVE_TILE_LIMIT;
+    if (this.tiles.size > limit) {
+      const resident = [...this.tiles.values()].filter(tile => tile.texture);
+      const excess = resident.length - limit;
+      if (excess > 0) {
+        const inactive = resident.filter(tile => tile.used < now).sort((a,b) => a.used-b.used);
+        for (const tile of inactive.slice(0,excess)) {
+          tile.texture.destroy(); tile.texture = undefined;
+          tile.draws.forEach(draw => draw.uniform.destroy()); tile.draws.clear();
+        }
+      }
     }
     // Retain only small reload descriptors. Original PNG bytes remain in the
     // disk cache, so revisiting an evicted tile does not require a download.
-    const oldest = [...this.tiles.entries()].filter(([,tile]) => !tile.texture && !tile.loading).sort((a,b) => a[1].used-b[1].used);
-    for (const [key] of oldest.slice(0,Math.max(0,this.tiles.size-2048))) this.tiles.delete(key);
+    if (this.tiles.size > 2048) {
+      const oldest = [...this.tiles.entries()].filter(([,tile]) => !tile.texture && !tile.loading).sort((a,b) => a[1].used-b[1].used);
+      for (const [key] of oldest.slice(0,this.tiles.size-2048)) this.tiles.delete(key);
+    }
   }
 
   private fail() {

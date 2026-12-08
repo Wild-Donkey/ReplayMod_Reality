@@ -1,8 +1,11 @@
-import {MINIMAP_TRAJECTORY_COLOR} from "./MinimapTrail";
+import {drawMinimapTrail, MINIMAP_TRAJECTORY_COLOR, type TrailPoint} from "./MinimapTrail";
 export const MINIMAP_SIZE = 360;
 
 const FEATHER = 24;
-const surfaces = new WeakMap<CanvasRenderingContext2D, HTMLCanvasElement>();
+const surfaces = new WeakMap<CanvasRenderingContext2D, {
+  canvas: HTMLCanvasElement;
+  mask?: CanvasGradient;
+}>();
 
 /** Compose and feather the whole map, including roads, rather than its background alone. */
 export function drawCircularMinimap(
@@ -10,37 +13,51 @@ export function drawCircularMinimap(
   navigation: HTMLCanvasElement | null,
   annotations: HTMLCanvasElement | null,
   bearing: number,
+  mapBearing = 0,
+  trail?: readonly TrailPoint[],
 ) {
   const pixels = Math.max(1, Math.round(MINIMAP_SIZE * target.getTransform().a));
-  let canvas = surfaces.get(target);
-  if (!canvas) { canvas = document.createElement("canvas"); surfaces.set(target, canvas); }
-  if (canvas.width !== pixels || canvas.height !== pixels) { canvas.width = pixels; canvas.height = pixels; }
+  let surface = surfaces.get(target);
+  if (!surface) {
+    surface = {canvas: document.createElement("canvas")};
+    surfaces.set(target, surface);
+  }
+  const {canvas} = surface;
+  if (canvas.width !== pixels || canvas.height !== pixels) {
+    canvas.width = pixels;
+    canvas.height = pixels;
+    surface.mask = undefined;
+  }
+  const center = MINIMAP_SIZE / 2;
+  const scale = pixels / MINIMAP_SIZE;
   const context = canvas.getContext("2d")!;
+  if (!surface.mask) {
+    const gradient = context.createRadialGradient(center, center, center - FEATHER, center, center, center);
+    gradient.addColorStop(0, "rgba(0,0,0,1)");
+    gradient.addColorStop(.35, "rgba(0,0,0,.85)");
+    gradient.addColorStop(.7, "rgba(0,0,0,.35)");
+    gradient.addColorStop(1, "rgba(0,0,0,0)");
+    surface.mask = gradient;
+  }
   context.setTransform(1,0,0,1,0,0);
   context.clearRect(0,0,pixels,pixels);
-  const scale = pixels / MINIMAP_SIZE;
   context.setTransform(scale,0,0,scale,0,0);
   context.globalCompositeOperation = "source-over";
   context.fillStyle = "rgba(14, 20, 26, 0.58)";
   context.fillRect(0,0,MINIMAP_SIZE,MINIMAP_SIZE);
   if (navigation) context.drawImage(navigation,0,0,MINIMAP_SIZE,MINIMAP_SIZE);
+  if (trail) drawMinimapTrail(context, trail, MINIMAP_SIZE);
   if (annotations) context.drawImage(annotations,0,0,MINIMAP_SIZE,MINIMAP_SIZE);
-  const center = MINIMAP_SIZE / 2;
   context.globalCompositeOperation = "destination-in";
-  const mask = context.createRadialGradient(center,center,center-FEATHER,center,center,center);
-  mask.addColorStop(0,"rgba(0,0,0,1)");
-  mask.addColorStop(.35,"rgba(0,0,0,.85)");
-  mask.addColorStop(.7,"rgba(0,0,0,.35)");
-  mask.addColorStop(1,"rgba(0,0,0,0)");
-  context.fillStyle = mask;
-  context.fillRect(0,0,MINIMAP_SIZE,MINIMAP_SIZE);
+  context.fillStyle = surface.mask;
+  context.fillRect(0, 0, MINIMAP_SIZE, MINIMAP_SIZE);
   context.globalCompositeOperation = "source-over";
   context.fillStyle = MINIMAP_TRAJECTORY_COLOR;
   context.globalAlpha = 1;
   context.shadowBlur = 0;
   context.save();
   context.translate(center,center);
-  context.rotate(bearing*Math.PI/180);
+  context.rotate((bearing-mapBearing)*Math.PI/180);
   context.translate(-center,-center);
   context.beginPath();
   context.moveTo(center,center-14);
@@ -55,7 +72,6 @@ export function drawCircularMinimap(
   target.globalAlpha = 1;
   target.drawImage(canvas,60,662,MINIMAP_SIZE,MINIMAP_SIZE);
   // The compass sits across the circle's boundary, outside the feather mask.
-  // The map is north-up; heading belongs to the pointer, so the compass stays fixed.
   target.translate(60+center,662+center);
   target.globalAlpha = 1;
   target.font = "700 22px sans-serif";
@@ -65,7 +81,7 @@ export function drawCircularMinimap(
   target.lineJoin = "round";
   target.strokeStyle = "rgba(0,0,0,.85)";
   for (const [label, direction] of [["N",0],["E",90],["S",180],["W",270]] as const) {
-    const angle = direction*Math.PI/180-Math.PI/2;
+    const angle = (direction-mapBearing)*Math.PI/180-Math.PI/2;
     const x = Math.cos(angle)*center, y = Math.sin(angle)*center;
     target.fillStyle = label === "N" ? "#ff4a40" : "white";
     target.strokeText(label,x,y);

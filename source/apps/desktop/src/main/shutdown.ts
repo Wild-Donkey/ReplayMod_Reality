@@ -1,7 +1,7 @@
 import { app } from "electron";
 import { existsSync } from "node:fs";
 
-export function installShutdown(cleanup: () => Promise<void>, forceCleanup: () => void) {
+export function installShutdown(cleanup: () => Promise<void>, forceCleanup: () => void, quitOnLastWindow = true) {
   let quitting = false;
   let cleaned = false;
   let deadline: ReturnType<typeof setTimeout> | undefined;
@@ -9,7 +9,8 @@ export function installShutdown(cleanup: () => Promise<void>, forceCleanup: () =
   const quit = () => { if (!quitting) app.quit(); };
   const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
   for (const signal of signals) process.on(signal, quit);
-  app.on("window-all-closed", quit);
+  if (quitOnLastWindow) app.on("window-all-closed", quit);
+  else app.on("window-all-closed", () => {});
   app.on("before-quit", () => {
     if (quitting) return;
     quitting = true;

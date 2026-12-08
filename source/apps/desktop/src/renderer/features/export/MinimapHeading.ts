@@ -1,6 +1,6 @@
-import { normalizeLongitudeDelta } from "../../shared/geography";
+import { haversineMetres, normalizeLongitudeDelta } from "../../shared/geography";
 import { sortedBound } from "../../shared/sortedBounds";
-import type { TimeBounds } from "../../../../../../packages/data/src";
+import type { PointDataset, TimeBounds } from "../../../../../../packages/data/src";
 import type { TrajectoryBuffer } from "../../render-engine/buffers/TrajectoryBuffer";
 import { directionBearing } from "../../shared/trajectoryDirection";
 
@@ -13,6 +13,46 @@ export function nearestAbsoluteHeading(times: ArrayLike<number>, headings: Array
     if (Math.abs(times[index] - time) <= 250 && Number.isFinite(headings[index])) return headings[index];
   }
   return null;
+}
+
+export function calibrateMediaHeading(dataset: PointDataset, times: Float64Array, headings: Float64Array, start: number) {
+  const gps = dataset.footprintTimestamps;
+  const coords = dataset.footprintCoordinates;
+  const bins = new Map<number, {x: number; y: number; time: number; count: number}>();
+  for (let i = Math.max(1, sortedBound(gps, start)); i < gps.length && gps[i - 1] <= start + times[times.length - 1]; i++) {
+    const duration = gps[i] - gps[i - 1];
+    if (duration <= 0 || duration > 30_000) continue;
+    const from = [coords[2 * i - 2], coords[2 * i - 1]] as const;
+    const to = [coords[2 * i], coords[2 * i + 1]] as const;
+    if (haversineMetres(from, to) < duration * .002) continue;
+    const time = (gps[i] + gps[i - 1]) / 2 - start;
+    const yaw = nearestAbsoluteHeading(times, headings, time);
+    if (yaw === null) continue;
+    const angle = (directionBearing(from, to) - yaw) * Math.PI / 180;
+    const key = Math.floor(time / 60_000);
+    const bin = bins.get(key) ?? {x: 0, y: 0, time: 0, count: 0};
+    bin.x += Math.cos(angle);
+    bin.y += Math.sin(angle);
+    bin.time += time;
+    bin.count++;
+    bins.set(key, bin);
+  }
+  const anchors: {time: number; offset: number}[] = [];
+  for (const {x, y, time, count} of bins.values()) {
+    if (count < 3 || Math.hypot(x, y) < .8 * count) continue;
+    const angle = Math.atan2(y, x) * 180 / Math.PI;
+    const previous = anchors.at(-1)?.offset ?? angle;
+    anchors.push({time: time / count, offset: previous + normalizeLongitudeDelta(angle, previous)});
+  }
+  const anchorTimes = anchors.map(anchor => anchor.time);
+  return (time: number) => {
+    const yaw = nearestAbsoluteHeading(times, headings, time);
+    if (yaw === null || !anchors.length) return null;
+    const right = Math.min(sortedBound(anchorTimes, time), anchors.length - 1);
+    const a = anchors[Math.max(0, right - 1)], b = anchors[right];
+    const fraction = a === b ? 0 : Math.max(0, Math.min(1, (time - a.time) / (b.time - a.time)));
+    return ((yaw + a.offset + fraction * (b.offset - a.offset)) % 360 + 360) % 360;
+  };
 }
 
 export function minimapHeading(trajectory: TrajectoryBuffer, time: number, bounds: TimeBounds, fallback: number) {

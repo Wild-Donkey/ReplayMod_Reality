@@ -17,8 +17,8 @@ function load(file) {
   return mod.exports;
 }
 (async () => {
-  const {findTransparentVideoEncoder, findCompositeVideoEncoder, findHardwareCompositeEncoder} = load('packages/media/src/raw-video.ts');
-  const {OfflineExportManager} = load('apps/desktop/src/main/offlineExport.ts');
+  const {findTransparentVideoEncoder, findCompositeVideoEncoder, findHardwareCompositeEncoder, encodeCompositeAudio, muxCompositeAudio} = load('packages/media/src/raw-video.ts');
+  const {OfflineExportManager, publishCompletedVideo} = load('apps/desktop/src/main/offlineExport.ts');
   const encoder = await findTransparentVideoEncoder();
   assert(encoder, 'A libvpx-vp9 FFmpeg binary is required for this explicit encoder gate');
   if (process.platform === 'win32') {
@@ -86,10 +86,15 @@ function load(file) {
         const compositeEncoder = codec === 'h264' ? h264 : await findCompositeVideoEncoder(codec);
         if (!compositeEncoder) continue;
         const output = path.join(directory, `composite-${codec}.mp4`);
+        const overlayAtlas = {width: 8, height: 8, regions: [
+          {x: 8, y: 8, width: 4, height: 4, atlasX: 0, atlasY: 0},
+          {x: 0, y: 12, width: 4, height: 4, atlasX: 4, atlasY: 0},
+          {x: 12, y: 12, width: 4, height: 4, atlasX: 4, atlasY: 4},
+        ]};
         const composite = manager.begin(1, {...options, end: 1100, bitrate: 0, crf: 18}, output, compositeEncoder, false,
-          {sourcePath: source, offsetSeconds: .25, codec, overlayTop: 8});
+          {sourcePath: source, offsetSeconds: .25, codec, overlayAtlas});
         for (let index = 0; index < frames.length; index++) {
-          await manager.write(1, composite.id, 0, index, frames[index].subarray(16 * 8 * 4));
+          await manager.write(1, composite.id, 0, index, frames[index].subarray(0, 8 * 8 * 4));
         }
         await manager.finishSegment(1, composite.id, 0);
         assert.deepEqual(Array.from(manager.complete(1, composite.id)), [output]);
@@ -106,6 +111,28 @@ function load(file) {
         assert(center(1)[1] > 70 && center(1)[2] > 70, 'Semi-transparent overlay blends with the source');
         assert(center(2)[2] > 200 && center(2)[0] < 20, 'Transparent overlay reveals the source');
         assert(decodedComposite.stdout[2] > 200 && decodedComposite.stdout[0] < 20, 'Source pixels above the cropped overlay remain visible');
+        assert(decodedComposite.stdout[(12 * 16 + 1) * 3] > 200);
+        assert(decodedComposite.stdout[(12 * 16 + 13) * 3] > 200);
+        if (codec === 'h264') {
+          const muxed = path.join(directory, 'gpu-muxed.mp4');
+          const audioSource = {sourcePath: source, offsetSeconds: .25, durationSeconds: .125};
+          const preparedAudio = path.join(directory, 'gpu-prepared.m4a');
+          const signal = new AbortController().signal;
+          await encodeCompositeAudio(compositeEncoder, audioSource, preparedAudio, signal);
+          await muxCompositeAudio(compositeEncoder, output, muxed, audioSource, signal, undefined, preparedAudio);
+          const streamHash = async file => (await exec(compositeEncoder, ['-v', 'error', '-i', file,
+            '-map', '0:v:0', '-c:v', 'copy', '-f', 'hash', '-'])).stdout.trim();
+          assert.equal(await streamHash(muxed), await streamHash(output), 'GPU audio mux must preserve the encoded video packets');
+          const muxedAudio = await exec(probe, ['-v', 'error', '-select_streams', 'a:0', '-show_entries',
+            'stream=codec_name,duration', '-of', 'json', muxed]);
+          const [audio] = JSON.parse(muxedAudio.stdout).streams;
+          assert.equal(audio.codec_name, 'aac');
+          assert(Math.abs(Number(audio.duration) - .125) < .03);
+          const published = await publishCompletedVideo(muxed, output);
+          assert.equal(published, path.join(directory, 'composite-h264 (1).mp4'));
+          assert.equal(await streamHash(published), await streamHash(output));
+          console.log('GPU export audio mux passed: unchanged video packets, trimmed AAC, and collision-safe publishing.');
+        }
         console.log(`Composite export passed: ${codec}, source seek, AAC trimming, and alpha blending.`);
         if (process.env.REPLAY_CHECK_VIDEOTOOLBOX === '1' || process.env.REPLAY_CHECK_HARDWARE === '1') {
           const hardwareOptions = {...options, width: 1920, height: 1080, fps: 25, end: 1320, bitrate: 0, crf: 26};

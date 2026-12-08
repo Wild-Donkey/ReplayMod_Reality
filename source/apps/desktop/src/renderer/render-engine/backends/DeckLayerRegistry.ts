@@ -9,7 +9,7 @@ import { buildTrajectoryPickingLayer } from "../layers/TrajectoryLayer";
 import { buildMetricPickingLayer, buildMetricVisualLayers } from "../layers/MetricLineLayer";
 import { buildAnnotationHandleLayer, buildAnnotationPickingLayer, buildAnnotationVisualLayer, buildAnnotationRouteVisualLayer } from "../layers/AnnotationLayer";
 
-export function createDeckLayerRegistry(options: {annotations?: boolean; annotationPoints?: boolean; annotationHandles?: boolean; photos?: boolean; footprint?: boolean; metrics?: boolean | readonly ReplayMetricViewId[]; picking?: boolean} = {}) {
+export function createDeckLayerRegistry(options: {annotations?: boolean; annotationPoints?: boolean; annotationHandles?: boolean; photos?: boolean; footprint?: boolean; metrics?: boolean | readonly ReplayMetricViewId[]; picking?: boolean; synchronizedPoint?: boolean} = {}) {
   const registry = new ReplayLayerRegistry<Layer>();
   if (options.picking !== false) {
   registry.register({id:"trajectory-picking", views:["map"], order:100, visibilityGroup:"trajectory", build:buildTrajectoryPickingLayer});
@@ -28,6 +28,6 @@ export function createDeckLayerRegistry(options: {annotations?: boolean; annotat
   if (options.metrics === true || Array.isArray(options.metrics) && options.metrics.includes("elevation")) {
     registry.register({id:"elevation-metric-visual", views:["elevation"], order:500, visibilityGroup:"annotations", build:buildMetricVisualLayers("elevation")});
   }
-  registry.register({id:"synchronized-point", views:["map"], order:1000, build:buildSynchronizedPointLayer});
+  if (options.synchronizedPoint !== false) registry.register({id:"synchronized-point", views:["map"], order:1000, build:buildSynchronizedPointLayer});
   return registry;
 }

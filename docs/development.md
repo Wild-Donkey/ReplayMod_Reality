@@ -28,7 +28,31 @@ bash source/scripts/tools/with-local-tools.sh npm --prefix source start
 
 ## Windows
 
-在项目根目录双击 `Start-Windows.cmd`。也可以在 PowerShell 安装依赖、从源码运行并生成便携包：
+在项目根目录双击 `Start-Windows.cmd`。
+
+Windows 启动终端会实时显示构建阶段、stdout 和 stderr，并把 Forge 与 Electron 的输出保存在 `desktop-start.log`。需要强制重编译原生组件时运行 `Start-Windows-Rebuild.cmd`。
+
+运行 `Start-Windows-Debug.cmd` 可用现有配置启动性能调试。终端和日志每两秒记录 Electron 各进程的 CPU 和工作集内存。通过「视图 → 开发者工具」打开 Performance 面板，可以录制拖图、缩放和回放的帧时序。
+
+调试模式的「视图 → 检查导出 GPU 共享纹理」会生成离屏测试图。如果已有视频，测试以 60 fps 在共享纹理中绘制两帧，再由原生进程逐帧合成并编码为 H.264。最后按同一时间区间封装原片音频。控制台的 `[export-gpu]` 日志会记录结果。测试视频在检查后清除。
+
+Windows 可在 H.264 导出设置的「编码器」里选择「D3D11 共享纹理（实验）」。目前使用与原片一致的分辨率及目标码率，原片需支持 Windows 的 D3D11 视频解码。导出使用真实拟合轨迹和标注，日志会记录帧数、总耗时及渲染与编码耗时。
+
+构建 AMD AMF 编码器时，将 `REPLAYMOD_AMF_SDK_INCLUDE` 指向 AMD SDK 的 `amf/public/include`，在仓库根目录运行 `node source/scripts/native/build-export-texture.cjs --amf`。从 `source` 运行 `npm run package` 时，同一个环境变量会让 Windows 包包含 AMF 编码器。应用检测到编码器和 AMD 运行库后，可在导出设置中直接选用 AMD AMF。
+
+使用已保存的轨迹、视频和导出区间复测时，设置 `REPLAYMOD_GPU_EXPORT_PROBE=sequence-auto` 后运行 `Start-Windows-Debug.cmd`。可用 `REPLAYMOD_GPU_ENCODER=amf` 选择 AMF，用 `REPLAYMOD_GPU_PROBE_SECONDS` 指定诊断片段长度，用 `REPLAYMOD_GPU_PROBE_OUTPUT` 保留成片。日志分别记录共享纹理交付次数、等待时间、专用内存峰值和实际码率。
+
+Windows 便携包也携带原生 GPU 导出器。要在便携版显示 GPU 检查菜单，在 PowerShell 中设置 `$env:REPLAYMOD_PERFORMANCE_DEBUG = "1"` 后，从同一个窗口启动 `ReplayModReality.exe`。
+
+导出结束后的 `[export-gpu] memory` 日志同时记录地图重绘数 `mapFrames`、底图复用数 `reusedMapFrames` 和地图就绪累计耗时 `mapReadyMs`。该耗时包含地图初始化和标注就绪等待，适合与同次导出的离屏捕获及原生编码耗时一起查看。
+
+从 `source` 运行 `native/build/export-texture-win.exe --transcode-probe <源视频> <测试输出.mp4>` 可单独检查源视频链路。诊断会转码前 60 个 SDR 视频帧，要求解码器返回 D3D11 纹理，并在 GPU 上将 NV12 或 P010 转为 NV12 后编码为 H.264。
+
+运行 `native/build/export-texture-win.exe --stream-self-test <1080p 源视频> <测试输出.mp4> 600` 可测量连续 600 帧的原生合成。测试从 0.4 秒起按 60 fps 交替提交两张共享纹理，结束时的 `sourceConversions` 记录实际转换过的源视频底帧数。
+
+导出完成后的 `[export-gpu] memory` 记录 Electron 主进程、渲染进程及 GPU 进程的工作集总和，并单独记录原生编码进程的峰值工作集、峰值提交内存及 DXGI 采样到的 GPU 内存峰值。GPU 内存峰值来自采样，和 GPU 利用率是两个指标。
+
+也可以在 PowerShell 安装依赖、从源码运行并生成便携包。
 
 ```powershell
 npm.cmd --prefix source ci

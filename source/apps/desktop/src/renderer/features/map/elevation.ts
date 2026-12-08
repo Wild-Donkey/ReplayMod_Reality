@@ -5,12 +5,14 @@ import { updateWaterOpacity } from "./water";
 import { TerrainWaterShapes } from "./terrainWaterMask";
 import { locateTerrainSamples, prepareTerrainTileInBackground, sampleTerrainTileInBackground } from "./terrainTileClient";
 import type { MapCoordinate } from "../../../../../../packages/data/src";
+import { loadMapBytes } from "../../shared/mapResource";
 
 export type TerrainProfilePoint = [number, number, number];
 
-type Session = { map: maplibregl.Map; signal: AbortSignal; water: TerrainWaterShapes; raw: RawTerrain };
+type Session = { map: maplibregl.Map; signal: AbortSignal; water: TerrainWaterShapes; raw: RawTerrain; scheduleOnly: boolean };
 const sessions = new Map<string, Session>();
 let sequence = 0;
+const tileAcknowledgement = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAC0lEQVR4nGNgQAYAAA4AAamRc7EAAAAASUVORK5CYII=";
 
 async function loadTerrainBytes(url: string, signal: AbortSignal) {
   const response = await fetch(url, {signal});
@@ -42,18 +44,33 @@ async function loadElevationDEM(request: {url: string}, controller: {signal: Abo
     ...tile, ocean, width, height, numeric,
     reload: async () => { await loadElevationDEM(request, {signal: session.signal}); },
   });
-  // MapLibre schedules tiles using the unchanged provider resource.
+  // The export's invisible DEM layer only schedules tiles. The actual
+  // elevations are queued in RawTerrain, so MapLibre can decode a 2×2 PNG.
+  if (session.scheduleOnly) return {data: Uint8Array.from(atob(tileAcknowledgement), byte => byte.charCodeAt(0)).buffer};
   return {data: bytes.byteLength === bytes.buffer.byteLength ? bytes.buffer : bytes.slice().buffer};
 }
 maplibregl.addProtocol("elevation-dem",loadElevationDEM);
 
 export async function loadTerrainMetadata(apiKey: string, signal: AbortSignal): Promise<{tileUrl:string;zoom:number}> {
-  const metadataUrl=`https://api.maptiler.com/tiles/terrain-rgb-v2/tiles.json?key=${encodeURIComponent(apiKey)}`;
-  const metadataBytes = await loadTerrainBytes(metadataUrl, signal);
-  signal.throwIfAborted();
-  const metadata=JSON.parse(new TextDecoder().decode(metadataBytes)) as {tiles:string[];maxzoom?:number};
-  if(!metadata.tiles[0])throw new Error("地形服务未返回图块地址");
+  const metadata = await loadTerrainTileJSON("terrain-rgb-v2", apiKey, signal);
   return {tileUrl:metadata.tiles[0],zoom:Math.min(12,metadata.maxzoom??12)};
+}
+
+async function loadTerrainTileJSON(dataset: "terrain-rgb-v2" | "ocean-rgb", apiKey: string, signal: AbortSignal) {
+  const url = `https://api.maptiler.com/tiles/${dataset}/tiles.json?key=${encodeURIComponent(apiKey)}`;
+  try {
+    const bytes = await (window.replaymod ? loadMapBytes(url, signal) : loadTerrainBytes(url, signal));
+    signal.throwIfAborted();
+    const metadata = JSON.parse(new TextDecoder().decode(bytes)) as {
+      tiles: string[]; minzoom?: number; maxzoom?: number; attribution?: string;
+    };
+    if (!metadata.tiles?.length) throw new Error("地形服务未返回图块地址");
+    return metadata;
+  } catch (cause) {
+    signal.throwIfAborted();
+    const detail = cause instanceof Error ? cause.message.replaceAll(url, `${new URL(url).origin}${new URL(url).pathname}`) : String(cause);
+    throw new Error(`读取地形图块索引 ${dataset}/tiles.json 失败。 ${detail}`, {cause});
+  }
 }
 
 /**
@@ -124,7 +141,7 @@ export class TerrainGPUError extends Error {}
 
 const terrainSources = ["elevation-glass", "ocean-elevation-glass"] as const;
 
-export async function addElevationGlass(map: maplibregl.Map, apiKey: string, signal: AbortSignal, onAppearance?: (appearance: TerrainAppearance | null) => void, onRaw?: (raw:RawTerrain|null)=>void) {
+export async function addElevationGlass(map: maplibregl.Map, apiKey: string, signal: AbortSignal, onAppearance?: (appearance: TerrainAppearance | null) => void, onRaw?: (raw:RawTerrain|null)=>void, sdrOutput = false) {
   if (signal.aborted) return;
   const id = String(++sequence);
   const gpu = new AbortController();
@@ -147,7 +164,7 @@ export async function addElevationGlass(map: maplibregl.Map, apiKey: string, sig
   };
   let raw: RawTerrain;
   try {
-    raw = await RawTerrain.create(map,onFailure,onAppearance);
+    raw = await RawTerrain.create(map,onFailure,onAppearance,sdrOutput);
   } catch (cause) {
     throw new TerrainGPUError("GPU 地形初始化失败", {cause});
   }
@@ -156,16 +173,14 @@ export async function addElevationGlass(map: maplibregl.Map, apiKey: string, sig
     if (!signal.aborted) terrainSignal.throwIfAborted();
     return;
   }
-  sessions.set(id, {map, signal: terrainSignal, water: new TerrainWaterShapes(map, terrainSignal), raw});
+  sessions.set(id, {map, signal: terrainSignal, water: new TerrainWaterShapes(map, terrainSignal), raw, scheduleOnly: sdrOutput});
   terrainSignal.addEventListener("abort", () => {
     sessions.delete(id);
     if (!gpu.signal.aborted) raw.dispose();
   }, {once:true});
   onRaw?.(raw);
   const addSource = async (dataset: "terrain-rgb-v2" | "ocean-rgb") => {
-    const url = `https://api.maptiler.com/tiles/${dataset}/tiles.json?key=${encodeURIComponent(apiKey)}`;
-    const metadata: {tiles: string[]; minzoom?: number; maxzoom?: number; attribution?: string} =
-      JSON.parse(new TextDecoder().decode(await loadTerrainBytes(url, terrainSignal)));
+    const metadata = await loadTerrainTileJSON(dataset, apiKey, terrainSignal);
     terrainSignal.throwIfAborted();
     const source = terrainSources[Number(dataset === "ocean-rgb")];
     map.addSource(source, {

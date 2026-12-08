@@ -33,7 +33,32 @@ function encodeWater(water: readonly WaterShape[]) {
 
 function checkImage(image: Uint8Array) {
   if (!(image instanceof Uint8Array) || !image.length || image.length > maximumImageBytes) {
-    throw new Error("Invalid terrain PNG");
+    throw new Error("地形瓦片图像大小无效");
+  }
+}
+
+async function terrainPng(image: Uint8Array) {
+  checkImage(image);
+  const bytes = new DataView(image.buffer, image.byteOffset, image.byteLength);
+  if (bytes.byteLength >= 8 && bytes.getUint32(0) === 0x89504e47 && bytes.getUint32(4) === 0x0d0a1a0a) return image;
+  if (bytes.byteLength < 16 || bytes.getUint32(0) !== 0x52494646 || bytes.getUint32(8) !== 0x57454250) {
+    throw new Error("地形瓦片格式无效，预期 PNG 或 WebP");
+  }
+  const bitmap = await createImageBitmap(new Blob([new Uint8Array(image)], {type: "image/webp"}), {
+    colorSpaceConversion: "none",
+    premultiplyAlpha: "none",
+  });
+  try {
+    if (!bitmap.width || !bitmap.height || bitmap.width > 1024 || bitmap.height > 1024) {
+      throw new Error("地形 WebP 瓦片尺寸无效");
+    }
+    const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+    const context = canvas.getContext("2d", {alpha: false});
+    if (!context) throw new Error("无法创建地形瓦片解码画布");
+    context.drawImage(bitmap, 0, 0);
+    return new Uint8Array(await (await canvas.convertToBlob({type: "image/png"})).arrayBuffer());
+  } finally {
+    bitmap.close();
   }
 }
 
@@ -149,11 +174,16 @@ self.onmessage = async ({data}: MessageEvent<{query: TerrainTileQuery; profile?:
   try {
     const engine = await getTerrainEngine();
     let stages;
-    const result = queryTerrain(data.query, payload => exchange(engine, payload),
+    const query = data.query.kind === "prepare"
+      ? {...data.query, request: {...data.query.request, image: await terrainPng(data.query.request.image)}}
+      : data.query.kind === "sample" ? {...data.query, image: await terrainPng(data.query.image)} : data.query;
+    const result = queryTerrain(query, payload => exchange(engine, payload),
       data.profile ? profile => { stages = profile; } : undefined);
     const transfer = result instanceof Float64Array ? result.buffer : result.numeric.buffer;
     self.postMessage({result, stages}, {transfer: [transfer]});
   } catch (error) {
-    self.postMessage({error: error instanceof Error ? error.message : String(error)});
+    const message = error instanceof Error ? error.message : String(error);
+    const tile = data.query.kind === "prepare" ? data.query.request.tile : undefined;
+    self.postMessage({error: tile ? `地形瓦片 ${tile.z}/${tile.x}/${tile.y}：${message}` : message});
   }
 };

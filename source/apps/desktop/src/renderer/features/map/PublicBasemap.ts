@@ -15,6 +15,13 @@ export const publicBasemapStyle = (key: string) => `https://api.maptiler.com/map
 /** Both map views use these same surfaces, road composition, buildings and terrain. */
 export function createPublicBasemap(map: GLMap, key: string, signal: AbortSignal, options: {
   language: MapLanguage; buildingCacheLimitMB?: number; boundaries?: boolean;
+  elevation?: boolean;
+  terrainSdrOutput?: boolean;
+  roads?: boolean;
+  buildings?: boolean;
+  transit?: boolean;
+  maxTileCacheZoomLevels?: number;
+  persistBuildingMemory?: boolean;
   onAppearance?: (appearance: TerrainAppearance | null) => void;
   onRaw?: (raw: RawTerrain | null) => void;
   onUnavailable?: () => void;
@@ -31,14 +38,15 @@ export function createPublicBasemap(map: GLMap, key: string, signal: AbortSignal
       }
     }
   }
-  const roads = new RoadOverlay(map,style);
-  const buildings = new BuildingHeightOverlay(map,style,options.buildingCacheLimitMB);
-  addUrbanTransitLayers(map, key);
+  const roads = options.roads === false ? null : new RoadOverlay(map,style,options.maxTileCacheZoomLevels);
+  const buildings = options.buildings === false ? null : new BuildingHeightOverlay(map, style, options.buildingCacheLimitMB,
+    options.maxTileCacheZoomLevels, options.persistBuildingMemory);
+  if (options.transit !== false) addUrbanTransitLayers(map, key);
   applyMapLanguage(map,options.language);
   let terrain: RawTerrain | null = null;
-  const ready = addElevationGlass(map,key,signal,options.onAppearance,raw=>{
+  const ready = options.elevation === false ? Promise.resolve() : addElevationGlass(map,key,signal,options.onAppearance,raw=>{
     terrain=raw;options.onRaw?.(raw);
-  }).catch(error=>{
+  },options.terrainSdrOutput).catch(error=>{
     if(signal.aborted)return;
     options.onUnavailable?.();
     if (error instanceof TerrainGPUError) throw error;

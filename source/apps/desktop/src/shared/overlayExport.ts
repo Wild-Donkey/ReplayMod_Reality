@@ -1,4 +1,4 @@
-import type { CompositeCodec, CompositeHardwareBackend } from "../../../../packages/media/src/raw-video";
+import type { CompositeCodec, CompositeHardwareBackend, OverlayAtlas } from "../../../../packages/media/src/raw-video";
 import type { MediaSource } from "../../../../packages/media/src/types";
 
 export interface CompositeExportRequest {
@@ -7,6 +7,7 @@ export interface CompositeExportRequest {
   readonly codec: CompositeCodec;
   readonly preferHardware?: boolean;
   readonly hardwareQuality?: number;
+  readonly gpuEncoder?: "amf";
 }
 
 export interface OfflineExportOptions {
@@ -27,8 +28,25 @@ export interface OfflineExportSession {
 }
 export interface OfflineExportSegment {readonly path: string; readonly frames: number; readonly sampleBytes?: number}
 
-/** All overlay elements are drawn below this line in the 1080 reference layout. */
-export const compositeOverlayTop = (height: number) => 2 * Math.floor(height * 600 / 2160);
+/** Pack the minimap and the two halves of the instrument row for compositing. */
+export function compositeOverlayAtlas(width: number, height: number): OverlayAtlas | undefined {
+  if (width < 16 || height < 16) return undefined;
+  const evenX = (x: number) => 2 * Math.floor(x * width / 3840);
+  const evenY = (y: number) => 2 * Math.floor(y * height / 2160);
+  const mapWidth = evenX(464), mapTop = evenY(640);
+  const bottom = Math.min(height, 2 * Math.ceil(height * 1048 / 2160));
+  const statsTop = evenY(880), split = evenX(1192);
+  const statsHeight = bottom - statsTop;
+  return {
+    width: mapWidth + Math.max(split - mapWidth, width - split),
+    height: Math.max(bottom - mapTop, statsHeight * 2),
+    regions: [
+      {x: 0, y: mapTop, width: mapWidth, height: bottom - mapTop, atlasX: 0, atlasY: 0},
+      {x: mapWidth, y: statsTop, width: split - mapWidth, height: statsHeight, atlasX: mapWidth, atlasY: 0},
+      {x: split, y: statsTop, width: width - split, height: statsHeight, atlasX: mapWidth, atlasY: statsHeight},
+    ],
+  };
+}
 
 export function compositeSourceDuration(source: MediaSource) {
   const video = source.tracks.find(track => track.kind === "video");

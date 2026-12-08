@@ -5,6 +5,7 @@ import {unpackMotionGpsResult,type MotionGpsWireUpdate} from "../shared/motionGp
 import type {LocalSpeechStatus,LocalSpeechUpdate} from "../shared/localSpeech";
 import type { AudioDocument, AudioBlock } from "../../../../packages/media/src/audio-document";
 import type { CompositeExportRequest, OfflineExportOptions, OfflineExportSession, OfflineExportSegment } from "../shared/overlayExport";
+import type {GpuExportResult, GpuOverlayRequest, GpuOverlayStart} from "../shared/gpuOverlay";
 import type { DisplayHDRInfo } from "../shared/display";
 import { contextBridge, ipcRenderer } from "electron";
 import { ALIGN_MEDIA_CHANNEL, type MediaAlignmentRequest, type MediaAlignmentResult } from "../shared/mediaAlignment";
@@ -43,6 +44,13 @@ export interface DesktopBridge {
   beginOfflineExport(options: OfflineExportOptions, composite?: CompositeExportRequest): Promise<OfflineExportSession | null>;
   beginExportEstimate(options: OfflineExportOptions, composite?: CompositeExportRequest): Promise<OfflineExportSession | null>;
   writeOfflineExportFrame(id: string, segment: number, frame: number, rgba: Uint8Array): Promise<void>;
+  gpuExportAvailable: boolean;
+  amfGpuExportAvailable: boolean;
+  timelineFrameGrid: boolean;
+  runGpuExport(id: string, options: OfflineExportOptions, request: CompositeExportRequest, snapshot: GpuOverlayRequest | null): Promise<GpuExportResult | null>;
+  cancelGpuExport(id: string): Promise<void>;
+  onGpuExportProgress(listener: (id: string, progress: number) => void): () => void;
+  onGpuOverlayStart(listener: (start: GpuOverlayStart) => void): () => void;
   finishOfflineExportSegment(id: string, segment: number): Promise<OfflineExportSegment>;
   completeOfflineExport(id: string): Promise<string[]>;
   cancelOfflineExport(id: string): Promise<void>;
@@ -126,6 +134,22 @@ const bridge: DesktopBridge = Object.freeze({
   beginOfflineExport: (options: OfflineExportOptions, composite?: CompositeExportRequest) => ipcRenderer.invoke("export:offline-begin", options, composite),
   beginExportEstimate: (options: OfflineExportOptions, composite?: CompositeExportRequest) => ipcRenderer.invoke("export:estimate-begin", options, composite),
   writeOfflineExportFrame: (id: string, segment: number, frame: number, rgba: Uint8Array) => ipcRenderer.invoke("export:offline-frame", id, segment, frame, rgba),
+  gpuExportAvailable: bootstrap.gpuExportAvailable === true,
+  amfGpuExportAvailable: bootstrap.amfGpuExportAvailable === true,
+  timelineFrameGrid: bootstrap.timelineFrameGrid === true,
+  runGpuExport: (id: string, options: OfflineExportOptions, request: CompositeExportRequest, snapshot: GpuOverlayRequest | null) =>
+    ipcRenderer.invoke("export:gpu-run", id, options, request, snapshot),
+  cancelGpuExport: (id: string) => ipcRenderer.invoke("export:gpu-cancel", id),
+  onGpuExportProgress: (listener: (id: string, progress: number) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, id: string, progress: number) => listener(id, progress);
+    ipcRenderer.on("export:gpu-progress", handler);
+    return () => ipcRenderer.removeListener("export:gpu-progress", handler);
+  },
+  onGpuOverlayStart: (listener: (start: GpuOverlayStart) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, start: GpuOverlayStart) => listener(start);
+    ipcRenderer.on("export:gpu-overlay-start", handler);
+    return () => ipcRenderer.removeListener("export:gpu-overlay-start", handler);
+  },
   finishOfflineExportSegment: (id: string, segment: number) => ipcRenderer.invoke("export:offline-segment", id, segment),
   completeOfflineExport: (id: string) => ipcRenderer.invoke("export:offline-complete", id),
   cancelOfflineExport: (id: string) => ipcRenderer.invoke("export:offline-cancel", id),

@@ -1,5 +1,5 @@
 import { NativeBinarySession } from "./nativeBinarySession";
-import { timelineMetricOperations, type TimelineMetricDataset, type TimelineMetricQuery, type TimelineMetricSamples } from "../shared/timelineMetrics";
+import { timelineMetricOperations, timelineQueryTimes, type TimelineMetricDataset, type TimelineMetricQuery, type TimelineMetricSamples } from "../shared/timelineMetrics";
 
 const maximumPoints = 20_000_000;
 const validColumn = (values: Float64Array) => values instanceof Float64Array && values.length <= maximumPoints;
@@ -30,7 +30,8 @@ export class NativeTimelineMetrics {
   }
 
   async query(query: TimelineMetricQuery): Promise<Float64Array> {
-    const { operation, start, end, count, bandwidth, times } = query;
+    const { operation, start, end, count, bandwidth } = query;
+    const times = timelineQueryTimes(query);
     const opcode = timelineMetricOperations.indexOf(operation);
     const pixels = operation === "footprintPixels" || operation === "photoPixels";
     const explicitTimes = operation === "coverage" || operation === "frameMetrics";

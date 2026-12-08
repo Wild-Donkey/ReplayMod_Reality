@@ -21,6 +21,29 @@ interface Session {
   encoder: RawVideoEncoder | null;
   temporary: string | null;
 }
+
+export async function publishCompletedVideo(temporary: string, destination: string, signal?: AbortSignal) {
+  const extension = path.extname(destination);
+  const base = destination.slice(0, destination.length - extension.length);
+  for (let collision = 0; ; collision++) {
+    signal?.throwIfAborted();
+    const selected = collision ? `${base} (${collision})${extension}` : destination;
+    try {
+      try { await link(temporary, selected); }
+      catch (error) {
+        if (!["ENOTSUP", "EOPNOTSUPP", "EPERM", "EXDEV"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+        await copyFile(temporary, selected, constants.COPYFILE_EXCL);
+      }
+      if (signal?.aborted) {
+        await unlink(selected).catch(() => {});
+        signal.throwIfAborted();
+      }
+      return selected;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST" || collision >= 9999) throw error;
+    }
+  }
+}
 export class OfflineExportManager {
   private readonly sessions = new Map<string, Session>();
   private readonly cancellations = new Map<string, Promise<void>>();
@@ -44,8 +67,9 @@ export class OfflineExportManager {
     const session = this.get(owner, id);
     if (session.busy || segment !== session.segment || index !== session.frames) throw new Error("Export frames must be submitted sequentially");
     session.plan.frame(segment, index);
-    const inputHeight = session.plan.options.height - (session.composite?.overlayTop ?? 0);
-    if (!ArrayBuffer.isView(rgba) || rgba.BYTES_PER_ELEMENT !== 1 || rgba.byteLength !== session.plan.options.width * inputHeight * 4) throw new Error("Invalid RGBA frame size");
+    const inputWidth = session.composite?.overlayAtlas?.width ?? session.plan.options.width;
+    const inputHeight = session.composite?.overlayAtlas?.height ?? session.composite?.overlayHeight ?? session.plan.options.height - (session.composite?.overlayTop ?? 0);
+    if (!ArrayBuffer.isView(rgba) || rgba.BYTES_PER_ELEMENT !== 1 || rgba.byteLength !== inputWidth * inputHeight * 4) throw new Error("Invalid RGBA frame size");
     session.busy = true;
     try {
       if (!session.encoder) {
@@ -81,21 +105,7 @@ export class OfflineExportManager {
       const extension = path.extname(session.destination), base = session.destination.slice(0, session.destination.length - extension.length);
       const outputExtension = session.composite ? "mp4" : "webm";
       const suffix = session.plan.segmentCount > 1 ? `-${String(segment + 1).padStart(3, "0")}-of-${session.plan.segmentCount}` : "";
-      let destination = `${base}${suffix}.${outputExtension}`;
-      for (let collision = 0; ; collision++) {
-        try {
-          try { await link(session.temporary, destination); }
-          catch (error) {
-            if (!["ENOTSUP", "EOPNOTSUPP", "EPERM", "EXDEV"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
-            await copyFile(session.temporary, destination, constants.COPYFILE_EXCL);
-          }
-          break;
-        }
-        catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "EEXIST" || collision >= 9999) throw error;
-          destination = `${base}${suffix} (${collision + 1}).${outputExtension}`;
-        }
-      }
+      const destination = await publishCompletedVideo(session.temporary, `${base}${suffix}.${outputExtension}`);
       if (session.cancelled) { await unlink(destination).catch(() => {}); throw new Error("Export was cancelled"); }
       await unlink(session.temporary).catch(error => { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; });
       if (session.cancelled) { await unlink(destination).catch(() => {}); throw new Error("Export was cancelled"); }

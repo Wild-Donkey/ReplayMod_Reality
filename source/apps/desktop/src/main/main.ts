@@ -24,18 +24,28 @@ import { renderAudioEdit, saveRecordedAudio } from "../../../../packages/media/s
 import { audioOutputCues, validateAudioBlocks, refineAudioBlock, coarseAudioBlocks, type AudioDocument, type AudioBlock } from "../../../../packages/media/src/audio-document";
 import {registerMediaPreviewScheme,installMediaPreviewProtocol} from "./mediaPreviewProtocol";
 import { OfflineExportManager } from "./offlineExport";
+import { probeExportGpu } from "./exportGpuProbe";
+import { GpuExportJob } from "./gpuExportJob";
+import { createGpuOverlaySurface, gpuOverlayTop, windowsTextureHandle } from "./gpuOverlayWindow";
+import type { GpuExportResult, GpuOverlayRequest, GpuOverlaySnapshot } from "../shared/gpuOverlay";
+import { clipOverlayDataset, sample } from "../renderer/features/export/OverlayTrajectory";
+import { sortedBound } from "../renderer/shared/sortedBounds";
+import { defaultLayerVisibility } from "../renderer/render-engine/LayerVisibility";
+import { compileAnnotationGeometry } from "../renderer/render-engine/AnnotationGeometry";
+import { parseAnnotationProject } from "../renderer/features/annotations/annotations";
 import { ALIGN_MEDIA_CHANNEL, alignedMediaStart, splitAlignmentOffset, validAlignmentOffset, type MediaAlignmentRequest, type MediaAlignmentResult } from "../shared/mediaAlignment";
 import { shiftVideoTimestamps } from "../../../../packages/media/src/video-timestamps";
-import { compositeOverlayTop, compositeSourceDuration, OfflineFramePlan, type CompositeExportRequest, type OfflineExportOptions } from "../shared/overlayExport";
-import { findCompositeVideoEncoder, findHardwareCompositeEncoder, findTransparentVideoEncoder, type VideoCompositeInput } from "../../../../packages/media/src/raw-video";
+import { compositeOverlayAtlas, compositeSourceDuration, OfflineFramePlan, type CompositeExportRequest, type OfflineExportOptions } from "../shared/overlayExport";
+import { findCompositeAudioMuxer, findCompositeVideoEncoder, findHardwareCompositeEncoder, findTransparentVideoEncoder, type VideoCompositeInput } from "../../../../packages/media/src/raw-video";
 import { installDisplayHDR } from "./displayHDR";
 import { AppStorage } from "./storage";
 import { storagePaths } from "./storage/paths";
 import { windowBackgroundOptions } from "./windowBackground";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync } from "node:fs";
-import { access, mkdir, readdir, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
-import { app, BrowserWindow, dialog, ipcMain, shell, net, Menu, type OpenDialogOptions, type WebContents } from "electron";
+import { existsSync, mkdirSync } from "node:fs";
+import { access, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { app, BrowserWindow, dialog, ipcMain, shell, net, Menu, screen, type OpenDialogOptions, type WebContents } from "electron";
 import { installScrollInput } from "./scrollInput";
 import { MENU_ACTION_CHANNEL, MENU_STATE_CHANNEL, type MenuAction, type MenuState } from "../shared/menu";
 import { buildAirportNameZhQueryUrl, pickChineseNameFromCsv } from "../shared/airportNameZh";
@@ -70,6 +80,237 @@ const TRANSCRIBE_MEDIA_CHANNEL = "media:transcribe";
 const SAVE_SUBTITLES_CHANNEL = "media:save-subtitles";
 
 const offlineExports = new OfflineExportManager();
+const gpuExports = new Map<number, {id: string; controller: AbortController; done: Promise<GpuExportResult | null>}>();
+const gpuExecutable = () => app.isPackaged
+  ? path.join(process.resourcesPath, "export-texture-win.exe")
+  : path.resolve("native/build/export-texture-win.exe");
+const gpuExportAvailable = () => process.platform === "win32" && existsSync(gpuExecutable());
+const amfGpuExecutable = () => app.isPackaged
+  ? path.join(process.resourcesPath, "export-texture-amf-win.exe")
+  : path.resolve("native/build/export-texture-amf-win.exe");
+const amfGpuExportAvailable = () => gpuExportAvailable() && existsSync(amfGpuExecutable()) &&
+  existsSync(path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "amfrt64.dll"));
+
+function loadGpuOverlay(window: BrowserWindow) {
+  const query = {surface: "gpu-export"};
+  if (MAIN_WINDOW_VITE_DEV_SERVER_URL) {
+    const url = new URL(MAIN_WINDOW_VITE_DEV_SERVER_URL);
+    url.searchParams.set("surface", query.surface);
+    return window.loadURL(url.href);
+  }
+  return window.loadFile(path.join(__dirname, `../renderer/${MAIN_WINDOW_VITE_NAME}/index.html`), {query});
+}
+
+async function runGpuExport(sender: WebContents | undefined, id: string, options: OfflineExportOptions,
+  request: CompositeExportRequest, snapshot: GpuOverlayRequest | null, signal: AbortSignal,
+  diagnostic?: {destination: string; textureRows?: 1 | 2 | 4}) {
+  if (!gpuExportAvailable() || request.codec !== "h264" || options.crf !== undefined ||
+      options.bitrate < 100000 || options.bitrate > 200000000 || (snapshot && snapshot.trajectory.nativeDatasetId === undefined) ||
+      !openedMediaPaths.has(request.sourcePath)) throw new Error("GPU 共享纹理导出需要已载入的视频、H.264 和固定码率。");
+  const plan = new OfflineFramePlan(options);
+  const {source, revision} = await probeAlignedMedia(request.sourcePath);
+  const video = source.tracks.find(track => track.kind === "video");
+  const duration = compositeSourceDuration(source);
+  if (video?.width !== options.width || video.height !== options.height || duration === null ||
+      !Number.isFinite(request.offsetSeconds) || request.offsetSeconds < 0 || plan.segmentCount !== 1 ||
+      request.offsetSeconds + (options.end - options.start) / 1000 > duration + .001) {
+    throw new Error("GPU 共享纹理导出需要与原片相同的画面尺寸，且导出区间必须在视频范围内。");
+  }
+  const ffmpeg = await findCompositeAudioMuxer();
+  if (!ffmpeg) throw new Error("未找到支持 AAC 的 FFmpeg。");
+  const useAmf = request.gpuEncoder === "amf" || process.env.REPLAYMOD_GPU_ENCODER === "amf";
+  const executable = useAmf ? amfGpuExecutable() : gpuExecutable();
+  if (!existsSync(executable)) throw new Error(useAmf ? "Windows 构建未包含 AMD AMF 编码器。" : "Windows 原生 GPU 编码器不存在。");
+  signal.throwIfAborted();
+  const selection = diagnostic ? {canceled: false, filePath: diagnostic.destination} :
+    await dialog.showSaveDialog({title: "导出 GPU 合成 MP4",
+    defaultPath: `${path.parse(request.sourcePath).name}-成片.mp4`, filters: [{name: "MP4", extensions: ["mp4"]}]});
+  signal.throwIfAborted();
+  if (selection.canceled || !selection.filePath || sender?.isDestroyed()) return null;
+  const headingStart = snapshot?.headingStart;
+  let heading: GpuOverlaySnapshot["heading"];
+  if (snapshot?.showMap && snapshot.movement && headingStart !== undefined) {
+    const columns = await mediaHeadingColumns(source, revision).catch(error => {
+      console.warn("[export-gpu] DJI heading unavailable", error);
+      return null;
+    });
+    if (columns?.times.length) {
+      const gps = snapshot.movement.footprintTimestamps;
+      const first = Math.min(options.start, gps[0] ?? options.start) - headingStart;
+      const last = Math.max(options.end, gps[gps.length - 1] ?? options.end) - headingStart;
+      const left = sortedBound(columns.times, first - 250);
+      const right = Math.min(columns.times.length, sortedBound(columns.times, last + 250) + 1);
+      heading = {times: columns.times.slice(left, right), headings: columns.headings.slice(left, right), start: headingStart};
+    }
+  }
+  signal.throwIfAborted();
+  const destination = /\.mp4$/i.test(selection.filePath) ? selection.filePath : `${selection.filePath}.mp4`;
+  const started = performance.now();
+  let sampledPeakKiB = 0;
+  let overlayProcessId: number | undefined;
+  let overlaySampledPeakKiB = 0;
+  let privatePeakKiB: number | undefined;
+  let overlayPrivatePeakKiB: number | undefined;
+  const sampleWorkingSet = () => {
+    let total = 0;
+    let privateTotal = 0;
+    let completePrivateSample = true;
+    for (const process of app.getAppMetrics()) {
+      const {workingSetSize, privateBytes} = process.memory;
+      if (["Browser", "Tab", "GPU"].includes(process.type)) {
+        total += workingSetSize;
+        if (privateBytes === undefined) completePrivateSample = false;
+        else privateTotal += privateBytes;
+      }
+      if (process.pid === overlayProcessId) {
+        overlaySampledPeakKiB = Math.max(overlaySampledPeakKiB, workingSetSize);
+        if (privateBytes !== undefined) overlayPrivatePeakKiB = Math.max(overlayPrivatePeakKiB ?? 0, privateBytes);
+      }
+    }
+    sampledPeakKiB = Math.max(sampledPeakKiB, total);
+    if (completePrivateSample) privatePeakKiB = Math.max(privatePeakKiB ?? 0, privateTotal);
+  };
+  sampleWorkingSet();
+  const baselineKiB = sampledPeakKiB;
+  const privateBaselineKiB = privatePeakKiB;
+  const overlayTop = gpuOverlayTop(options.height, snapshot?.showMap === true);
+  const overlayHeight = options.height - overlayTop;
+  const displayHeight = screen.getPrimaryDisplay().size.height;
+  const batchMap = snapshot?.showMap && snapshot.visibility.trajectory && plan.totalFrames > 1;
+  const preferFour = useAmf && batchMap && plan.totalFrames >= 4 && options.width <= 1920 && options.height <= 1080;
+  const requestedRows = diagnostic?.textureRows ?? (
+    preferFour ? 4 : batchMap && overlayHeight * 2 <= displayHeight ? 2 : 1
+  );
+  const {surface, textureRows} = snapshot
+    ? createGpuOverlaySurface(options.width, overlayHeight, requestedRows, diagnostic?.textureRows === undefined)
+    : {surface: null, textureRows: 1};
+  const memorySampler = setInterval(sampleWorkingSet, 250);
+  memorySampler.unref();
+  let job: GpuExportJob | undefined;
+  let encoding: Promise<void> | undefined;
+  let lastTexture: Electron.OffscreenSharedTexture | null = null;
+  const abort = () => {
+    if (job) void job.cancel().catch(console.warn);
+  };
+  signal.addEventListener("abort", abort, {once: true});
+  try {
+    const contents = surface?.window.webContents;
+    if (surface && contents) {
+      await loadGpuOverlay(surface.window);
+      signal.throwIfAborted();
+      overlayProcessId = contents.getOSProcessId();
+      contents.send("export:gpu-overlay-start", {snapshot: {...snapshot, heading}, width: options.width, height: options.height, top: overlayTop,
+        start: options.start, fps: options.fps, frames: plan.totalFrames, reuseFrames: textureRows === 1, textureRows});
+      snapshot = null;
+    }
+    job = new GpuExportJob(executable, ffmpeg, request.sourcePath, destination, options.fps, plan.totalFrames,
+      request.offsetSeconds, options.bitrate, !surface, useAmf ? options.fps : undefined,
+      source.tracks.some(track => track.kind === "audio"));
+    const encoder = job;
+    const captureFailure = new AbortController();
+    const captureSignal = AbortSignal.any([signal, captureFailure.signal]);
+    const setupMs = performance.now() - started;
+    let renderMs = 0, encodeMs = 0, encoderWaitMs = 0;
+    let lastProgress = 0;
+    for (let frame = 0; frame < plan.totalFrames; frame += textureRows) {
+      const frameStarted = performance.now();
+      const draw = textureRows > 1 ? "drawBatch" : "drawIndex";
+      const captured = surface ? await surface.frame(`window.replayGpuOverlay.${draw}(${frame})`, captureSignal)
+        .catch((cause: unknown) => {
+          captureSignal.throwIfAborted();
+          const detail = cause instanceof Error ? cause.message : String(cause);
+          const seconds = (frame / options.fps).toFixed(3);
+          throw new Error(`GPU 叠层第 ${frame + 1} 帧渲染失败（${seconds} 秒）。${detail}`, {cause});
+        }) : null;
+      if (surface) renderMs += performance.now() - frameStarted;
+      try {
+        if (encoding) {
+          const waitStarted = performance.now();
+          await encoding;
+          encoderWaitMs += performance.now() - waitStarted;
+        }
+        signal.throwIfAborted();
+      } catch (error) {
+        if (captured !== "reuse") captured?.release();
+        throw error;
+      }
+      if (captured !== "reuse") {
+        lastTexture?.release();
+        lastTexture = captured;
+      } else if (!lastTexture) {
+        throw new Error("无法复用 GPU 叠层：前一帧没有共享纹理");
+      }
+      const texture = lastTexture;
+      encoding = (async () => {
+        const encodeStarted = performance.now();
+        const handle = captured === "reuse" ? "reuse" : texture ? windowsTextureHandle(texture) : 0n;
+        const end = Math.min(frame + textureRows, plan.totalFrames);
+        await encoder.writeBatch(handle, overlayTop, textureRows, end - frame);
+        // A batch's last acknowledgement follows the GPU read of its final band.
+        // Give the capturer its buffer back even if the next batch is still painting.
+        if (textureRows > 1 && texture) {
+          texture.release();
+          lastTexture = null;
+        }
+        encodeMs += performance.now() - encodeStarted;
+        const now = performance.now();
+        if (sender && !sender.isDestroyed() && (now - lastProgress >= 250 || end === plan.totalFrames)) {
+          sender.send("export:gpu-progress", id, end / plan.totalFrames);
+          lastProgress = now;
+        }
+      })();
+      // A failed encoder must also wake a capture waiting on the renderer.
+      void encoding.catch(error => captureFailure.abort(error));
+    }
+    const drainStarted = performance.now();
+    await encoding;
+    encoderWaitMs += performance.now() - drainStarted;
+    signal.throwIfAborted();
+    sampleWorkingSet();
+    lastTexture?.release();
+    lastTexture = null;
+    const rendererStatsPromise = surface?.readStats().finally(() => surface.close());
+    const finalizeStarted = performance.now();
+    const filename = await job.finish();
+    const finalizeMs = performance.now() - finalizeStarted;
+    const rendererStats = await rendererStatsPromise;
+    sampleWorkingSet();
+    const elapsedMs = performance.now() - started;
+    console.info(`[export-gpu] complete frames=${plan.totalFrames} elapsed_ms=${Math.round(elapsedMs)} setup_ms=${Math.round(setupMs)} render_ms=${Math.round(renderMs)} encode_ms=${Math.round(encodeMs)} encoder_wait_ms=${Math.round(encoderWaitMs)} finalize_ms=${Math.round(finalizeMs)}`);
+    console.info("[export-gpu] memory", JSON.stringify({electronWorkingSetBaselineKiB: baselineKiB,
+      electronSampledPeakWorkingSetKiB: sampledPeakKiB,
+      electronPrivateBaselineKiB: privateBaselineKiB,
+      electronSampledPeakPrivateKiB: privatePeakKiB,
+      overlayRendererSampledPeakWorkingSetKiB: overlayProcessId ? overlaySampledPeakKiB : undefined,
+      overlayRendererSampledPeakPrivateKiB: overlayPrivatePeakKiB,
+      headingSamples: heading?.times.length ?? 0, renderer: rendererStats, capture: surface?.timings, encoder: job.stats}));
+    return {path: filename, videoBitsPerSecond: job.stats?.videoFileBitsPerSecond,
+      encoder: useAmf ? "amf" as const : "media-foundation" as const};
+  } finally {
+    clearInterval(memorySampler);
+    signal.removeEventListener("abort", abort);
+    try { await job?.cancel(); }
+    finally {
+      await encoding?.catch(() => {});
+      lastTexture?.release();
+      surface?.close();
+    }
+  }
+}
+
+ipcMain.handle("export:gpu-run", (event, id: string, options: OfflineExportOptions,
+  request: CompositeExportRequest, snapshot: GpuOverlayRequest | null) => {
+  const owner = event.sender.id;
+  if (gpuExports.has(owner) || offlineExports.active) throw new Error("已有导出正在运行。");
+  const controller = new AbortController();
+  const done = runGpuExport(event.sender, id, options, request, snapshot, controller.signal);
+  gpuExports.set(owner, {id, controller, done});
+  return done.finally(() => { gpuExports.delete(owner); });
+});
+ipcMain.handle("export:gpu-cancel", (event, id: string) => {
+  const job = gpuExports.get(event.sender.id);
+  if (job?.id === id) job.controller.abort();
+});
 const exportScheduling = new Map<number, {id: string; restore: () => void}>();
 
 function keepExportRendererActive<T extends {id: string}>(contents: WebContents, session: T): T {
@@ -116,13 +357,14 @@ async function prepareOfflineEncoder(options: OfflineExportOptions, composite?: 
   if (composite.preferHardware === true && canUseQuality) {
     const quality = options.crf === undefined ? undefined : hardwareQuality;
     const encoder = await findHardwareCompositeEncoder(codec, options, quality, plan.totalFrames);
-    if (encoder) return {encoder: encoder.executable, composite: {sourcePath, offsetSeconds, codec, overlayTop: compositeOverlayTop(options.height), hardware: encoder.backend, hardwareQuality: quality}};
+    if (encoder) return {encoder: encoder.executable, composite: {sourcePath, offsetSeconds, codec, overlayAtlas: compositeOverlayAtlas(options.width, options.height), hardware: encoder.backend, hardwareQuality: quality}};
   }
   const encoder = await findCompositeVideoEncoder(codec);
   if (!encoder) throw new Error(`未找到支持 ${codec === "h264" ? "H.264" : "H.265"} 与 AAC 的 FFmpeg。`);
-  return {encoder, composite: {sourcePath, offsetSeconds, codec, overlayTop: compositeOverlayTop(options.height)}};
+  return {encoder, composite: {sourcePath, offsetSeconds, codec, overlayAtlas: compositeOverlayAtlas(options.width, options.height)}};
 }
 ipcMain.handle("export:offline-begin", async (event, options: OfflineExportOptions, composite?: CompositeExportRequest) => {
+  if (gpuExports.has(event.sender.id)) throw new Error("已有 GPU 导出正在运行。");
   const prepared = await prepareOfflineEncoder(options, composite);
   if (event.sender.isDestroyed()) return null;
   const result = await dialog.showSaveDialog(composite
@@ -134,6 +376,7 @@ ipcMain.handle("export:offline-begin", async (event, options: OfflineExportOptio
 });
 ipcMain.handle("export:offline-frame", (event, id: string, segment: number, frame: number, rgba: Uint8Array) => offlineExports.write(event.sender.id, id, segment, frame, rgba));
 ipcMain.handle("export:estimate-begin", async (event, options: OfflineExportOptions, composite?: CompositeExportRequest) => {
+  if (gpuExports.has(event.sender.id)) throw new Error("已有 GPU 导出正在运行。");
   const prepared = await prepareOfflineEncoder(options, composite);
   if (event.sender.isDestroyed()) return null;
   const session = offlineExports.beginEstimate(event.sender.id, options, prepared.encoder, prepared.composite);
@@ -153,6 +396,7 @@ ipcMain.handle("export:offline-cancel", async (event, id: string) => {
 app.on("web-contents-created", (_event, contents) => {
   const owner = contents.id;
   const cancel = () => {
+    gpuExports.get(owner)?.controller.abort();
     void offlineExports.cancelOwner(owner);
     restoreExportScheduling(owner);
   };
@@ -248,7 +492,10 @@ app.on("second-instance", () => {
   window.focus();
 });
 ipcMain.on("storage:bootstrap", event => {
-  event.returnValue = { state: userArchive.workspace, directory: storage.paths.cache, settings: userArchive.settings };
+  const offscreen = event.sender.isOffscreen();
+  event.returnValue = { state: offscreen ? {} : userArchive.workspace, directory: storage.paths.cache,
+    settings: userArchive.settings, gpuExportAvailable: !offscreen && gpuExportAvailable(),
+    amfGpuExportAvailable: !offscreen && amfGpuExportAvailable(), timelineFrameGrid: true };
 });
 ipcMain.on("settings:save", (event, value: unknown) => {
   try {
@@ -1302,6 +1549,14 @@ const installDesktopMenu = () => {
       { type: "separator" }, { role: "resetZoom", label: "实际大小" },
       { role: "zoomIn", label: "放大界面" }, { role: "zoomOut", label: "缩小界面" },
       { type: "separator" }, { role: "togglefullscreen", label: "切换全屏" },
+      ...(process.env.REPLAYMOD_PERFORMANCE_DEBUG === "1" ? [{ role: "toggleDevTools", label: "开发者工具" } as const] : []),
+      ...(gpuExportAvailable() && process.env.REPLAYMOD_PERFORMANCE_DEBUG === "1" ? [{
+        label: "检查导出 GPU 共享纹理",
+        click: () => void runGpuExportProbe().then(
+          value => console.info("[export-gpu] Shared texture opened:", value),
+          error => console.error("[export-gpu] Shared texture probe failed:", error),
+        ),
+      }] : []),
     ] },
     { label: "输出", submenu: [
       command("set-in", "将播放头设为入点", "CommandOrControl+Alt+I"),
@@ -1378,11 +1633,19 @@ const nativeCoreExecutable = path.join(
 );
 const nativeDatasets = new NativeDatasets(nativeCoreExecutable);
 
+const probeMode = process.env.REPLAYMOD_GPU_EXPORT_PROBE;
+const sequenceProbe = probeMode === "sequence" || probeMode === "sequence-single" || probeMode === "sequence-four" ||
+  probeMode === "sequence-annotations" || probeMode === "sequence-auto";
+const launchGpuProbe = process.env.REPLAYMOD_PERFORMANCE_DEBUG === "1" &&
+  (probeMode === "1" || probeMode === "texture" || probeMode === "single" || sequenceProbe);
 const shutdown = installShutdown(async () => {
   gpsJobs.cancel(() => true);
   nativeDatasets.close();
+  const gpu = [...gpuExports.values()];
+  for (const {controller} of gpu) controller.abort();
   const results = await Promise.allSettled([
     offlineExports.cancelAll(),
+    Promise.allSettled(gpu.map(({done}) => done)),
     localSpeech.close(),
     closeTrajectoryWorker(),
     stopChildren(),
@@ -1394,9 +1657,87 @@ const shutdown = installShutdown(async () => {
 }, () => {
   nativeDatasets.close();
   killChildren();
-});
+}, !launchGpuProbe);
 
 if (MAIN_WINDOW_VITE_DEV_SERVER_URL) shutdown.watchLauncher(process.ppid);
+
+async function runGpuExportProbe(includeMap = true, textureRows: 1 | 2 = 2) {
+  if (!gpuExportAvailable()) throw new Error("当前环境未提供 Windows 原生 GPU 导出");
+  const lastMedia = userArchive.lastMedia as MediaSource | undefined;
+  const source = lastMedia ? (await probeAlignedMedia(lastMedia.sourcePath)).source : undefined;
+  return probeExportGpu(gpuExecutable(), source, {
+    load: loadGpuOverlay,
+    center: (userArchive.workspace["map-camera"] as {center?: [number, number]} | undefined)?.center ?? [116.39, 39.9],
+    showMap: includeMap && Boolean(userArchive.settings.maptilerApiKey),
+    textureRows,
+  });
+}
+
+async function runGpuSequenceProbe(textureRows: 1 | 2 | 4 | undefined, includeAnnotations: boolean) {
+  const lastMedia = userArchive.lastMedia as MediaSource | undefined;
+  const location = userArchive.lastDatasetSource;
+  const range = userArchive.workspace.exportRange;
+  if (!lastMedia || !location || !Array.isArray(range) || range.length !== 2 || !range.every(Number.isFinite)) {
+    throw new Error("GPU 序列诊断需要已保存的视频、轨迹和导出区间。");
+  }
+  const [{source}, {dataset}] = await Promise.all([
+    probeAlignedMedia(lastMedia.sourcePath),
+    readLocationCsvSnapshot(location.mainFilePath, location.photoFilePath),
+  ]);
+  const video = source.tracks.find(track => track.kind === "video");
+  const duration = compositeSourceDuration(source);
+  if (!video?.width || !video.height || source.creationTimeSeconds === undefined || duration === null) {
+    throw new Error("GPU 序列诊断需要带拍摄时间的视频。");
+  }
+  const mediaStart = Math.round(source.creationTimeSeconds * 1000);
+  const start = Math.max(mediaStart, range[0]);
+  const probeSeconds = process.env.REPLAYMOD_GPU_PROBE_SECONDS;
+  const seconds = probeSeconds === undefined ? undefined : Number(probeSeconds);
+  if (seconds !== undefined && (!Number.isFinite(seconds) || seconds <= 0)) {
+    throw new Error("GPU 序列诊断时长必须大于零。");
+  }
+  const end = Math.min(mediaStart + duration * 1000, seconds === undefined ? range[1] : start + seconds * 1000);
+  const settings = userArchive.workspace["export-settings"] as {fps?: number; bitrate?: number} | undefined;
+  const annotations: GpuOverlaySnapshot["annotations"] = includeAnnotations
+    ? compileAnnotationGeometry(parseAnnotationProject(await readFile(storage.paths.annotations, "utf8"), "annotations"), null)
+    : {type: "FeatureCollection" as const, features: []};
+  if (includeAnnotations && process.env.REPLAYMOD_GPU_PROBE_MARKER === "1") {
+    const {longitude, latitude} = sample(dataset, start);
+    annotations.features.push({
+      type: "Feature", id: "probe-route", properties: {id: "probe-route", color: "#ff00ff"},
+      geometry: {type: "LineString", coordinates: [
+        [longitude - 0.00015, latitude + 0.00008], [longitude + 0.00015, latitude + 0.00008],
+      ]},
+    });
+  }
+  const id = randomUUID();
+  const requestedOutput = process.env.REPLAYMOD_GPU_PROBE_OUTPUT;
+  const destination = requestedOutput ? path.resolve(requestedOutput) : path.join(tmpdir(), `replay-gpu-sequence-${id}.mp4`);
+  if (!/\.mp4$/i.test(destination)) throw new Error("GPU 序列诊断输出文件必须使用 .mp4 扩展名。");
+  // Full-interval diagnostics can take several minutes on the native encoder.
+  const signal = AbortSignal.timeout(Math.min(2_147_483_647, Math.max(180_000, Math.ceil(end - start) * 2)));
+  openedMediaPaths.add(source.sourcePath);
+  try {
+    console.info(`[export-gpu] Sequence probe layers=${textureRows ?? "auto"}, seconds=${(end - start) / 1000}, annotationFeatures=${annotations.features.length}`);
+    const result = await runGpuExport(undefined, id, {
+      width: video.width, height: video.height, start, end,
+      fps: settings?.fps ?? 60, bitrate: (settings?.bitrate ?? 24) * 1_000_000,
+    }, {sourcePath: source.sourcePath, offsetSeconds: (start - mediaStart) / 1000, codec: "h264"}, {
+      trajectory: clipOverlayDataset(dataset, start - 61_000, end + 2_000),
+      movement: clipOverlayDataset(dataset, start - 61_000, end + 61_000, true),
+      visibility: {...defaultLayerVisibility, ...userArchive.workspace["render-layer-visibility"] as object, annotations: includeAnnotations},
+      annotations,
+      showStats: true, showMap: true, headingStart: mediaStart,
+    }, signal, {destination, textureRows});
+    if (!result) throw new Error("GPU 序列诊断未生成视频。");
+    const bytes = (await stat(result.path)).size;
+    if (requestedOutput) console.info(`[export-gpu] Probe output: ${result.path}`);
+    else await rm(result.path, {force: true});
+    return `Sequence probe verified ${bytes} bytes`;
+  } finally {
+    if (!requestedOutput) await rm(destination, {force: true});
+  }
+}
 
 void app.whenReady().then(() => {
   if (shutdown.isQuitting()) return;
@@ -1409,7 +1750,28 @@ void app.whenReady().then(() => {
   installMediaPreviewProtocol(openedMediaPaths);
   installDisplayHDR();
   installDesktopMenu();
+  if (launchGpuProbe) {
+    const probe = sequenceProbe ? runGpuSequenceProbe(probeMode === "sequence-auto" || probeMode === "sequence-annotations" ? undefined :
+      probeMode === "sequence-single" ? 1 : probeMode === "sequence-four" ? 4 : 2, probeMode === "sequence-annotations")
+      : runGpuExportProbe(probeMode !== "texture", probeMode === "single" ? 1 : 2);
+    void probe.then(
+      value => { console.info("[export-gpu] Shared texture opened:", value); app.quit(); },
+      error => { console.error("[export-gpu] Shared texture probe failed:", error); app.exit(1); },
+    );
+    return;
+  }
   createWindow();
+  if (process.env.REPLAYMOD_PERFORMANCE_DEBUG === "1") {
+    console.log("Performance debug enabled. Open View → Developer Tools to record rendering.");
+    const sample = setInterval(() => {
+      const metrics = app.getAppMetrics().map(({pid, type, cpu, memory}) => ({
+        pid, type, cpuPercent: Number(cpu.percentCPUUsage.toFixed(2)),
+        workingSetMiB: Number((memory.workingSetSize / 1024).toFixed(1)),
+      }));
+      console.log(`[performance] ${new Date().toISOString()} ${JSON.stringify(metrics)}`);
+    }, 2000);
+    app.once("before-quit", () => clearInterval(sample));
+  }
   void nativeDatasets.ping().catch(error => {
     if (!shutdown.isQuitting()) console.warn("Native core probe failed", error);
   });

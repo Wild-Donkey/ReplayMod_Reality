@@ -26,6 +26,10 @@ export function findTransparentVideoEncoder(searchPath = process.env.PATH ?? "")
   return findFFmpeg(["libvpx-vp9"], searchPath);
 }
 
+export function findCompositeAudioMuxer(searchPath = process.env.PATH ?? "") {
+  return findFFmpeg(["aac"], searchPath);
+}
+
 export type CompositeCodec = "h264" | "hevc";
 const compositeEncoders = {h264: "libx264", hevc: "libx265"} as const;
 export type CompositeHardwareBackend = "videotoolbox" | "nvenc" | "qsv" | "amf";
@@ -75,6 +79,12 @@ function hardwareArguments(codec: CompositeCodec, backend: CompositeHardwareBack
   return [...args, "-rc", "cqp", "-qp_i", quantizer, "-qp_p", quantizer];
 }
 
+export interface OverlayAtlas {
+  readonly width: number;
+  readonly height: number;
+  readonly regions: readonly {x: number; y: number; width: number; height: number; atlasX: number; atlasY: number}[];
+}
+
 export interface VideoCompositeInput {
   readonly sourcePath: string;
   readonly offsetSeconds: number;
@@ -83,6 +93,41 @@ export interface VideoCompositeInput {
   readonly hardware?: CompositeHardwareBackend;
   readonly hardwareQuality?: number;
   readonly overlayTop?: number;
+  readonly overlayHeight?: number;
+  readonly overlayAtlas?: OverlayAtlas;
+}
+
+type CompositeAudioSource = Pick<VideoCompositeInput, "sourcePath" | "offsetSeconds" | "durationSeconds">;
+
+export async function encodeCompositeAudio(encoder: string, source: CompositeAudioSource, output: string, signal: AbortSignal) {
+  signal.throwIfAborted();
+  const encoding = runChild(encoder, ["-hide_banner", "-loglevel", "error", "-nostdin", "-n",
+    "-ss", String(source.offsetSeconds), "-i", source.sourcePath, "-map", "0:a",
+    "-t", String(source.durationSeconds), "-c:a", "aac", "-b:a", "192k", "-f", "mp4", output,
+  ], {signal, maxBuffer: 1024 * 1024});
+  try {
+    await encoding;
+  } finally {
+    if (signal.aborted) await stopChild(encoding.child);
+  }
+}
+
+export async function muxCompositeAudio(encoder: string, encodedVideo: string, output: string,
+  source: CompositeAudioSource, signal?: AbortSignal, annexBFps?: number, preparedAudio?: string) {
+  signal?.throwIfAborted();
+  await runChild(encoder, [
+    "-hide_banner", "-loglevel", "error", "-nostdin", "-n",
+    ...(annexBFps === undefined ? [] : ["-framerate", String(annexBFps)]),
+    "-i", encodedVideo,
+    ...(preparedAudio ? ["-i", preparedAudio] : ["-ss", String(source.offsetSeconds), "-i", source.sourcePath]),
+    "-map", "0:v:0", "-map", "1:a?", "-t", String(source.durationSeconds),
+    "-c:v", "copy",
+    ...(annexBFps === undefined ? [] : ["-bsf:v",
+      `h264_metadata=tick_rate=${2 * annexBFps}/1:fixed_frame_rate_flag=1,setts=pts=N:dts=N:duration=1:time_base=1/${annexBFps}`]),
+    ...(preparedAudio ? ["-c:a", "copy"] : ["-c:a", "aac", "-b:a", "192k"]),
+    "-movflags", "+faststart", "-f", "mp4", output,
+  ], {signal, maxBuffer: 1024 * 1024});
+  signal?.throwIfAborted();
 }
 
 export interface RawVideoOptions {
@@ -101,6 +146,14 @@ function compositeArguments(options: RawVideoOptions, input: VideoCompositeInput
   const {width, height, fps, bitrate, crf, cpuUsed} = options;
   const preset = cpuUsed === 5 ? "veryfast" : cpuUsed === 2 ? "slow" : "medium";
   const base = `[1:V:0]fps=${fps},scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1[base]`;
+  const atlas = input.overlayAtlas;
+  const overlays = atlas ? [
+    `[0:v:0]split=${atlas.regions.length}${atlas.regions.map((_, i) => `[part${i}]`).join("")}`,
+    ...atlas.regions.flatMap(({x, y, width, height, atlasX, atlasY}, i) => [
+      `[part${i}]crop=${width}:${height}:${atlasX}:${atlasY}[region${i}]`,
+      `[${i ? `blend${i - 1}` : "base"}][region${i}]overlay=x=${x}:y=${y}:shortest=1:format=yuv420[${i === atlas.regions.length - 1 ? "video" : `blend${i}`}]`,
+    ]),
+  ] : [`[base][0:v:0]overlay=y=${input.overlayTop ?? 0}:shortest=1:format=yuv420[video]`];
   const encoding = input.hardware
     ? hardwareArguments(input.codec, input.hardware, bitrate, input.hardwareQuality)
     : ["-c:v", compositeEncoders[input.codec], "-preset", preset, "-threads", String(encoderThreads), "-pix_fmt", "yuv420p",
@@ -109,7 +162,7 @@ function compositeArguments(options: RawVideoOptions, input: VideoCompositeInput
   return [
     "-ss", String(input.offsetSeconds), "-i", input.sourcePath,
     "-filter_complex_threads", String(filterThreads),
-    "-filter_complex", `${base};[base][0:v:0]overlay=y=${input.overlayTop ?? 0}:shortest=1:format=yuv420[video]`,
+    "-filter_complex", [base, ...overlays].join(";"),
     "-map", "[video]", "-map", "1:a?", "-t", String(input.durationSeconds),
     ...encoding, ...(input.codec === "hevc" ? ["-tag:v", "hvc1"] : []),
     "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-f", "mp4",
@@ -128,13 +181,15 @@ export class RawVideoEncoder {
   private cancelled = false;
   private failure: Error | null = null;
   private readonly inputHeight: number;
+  private readonly inputWidth: number;
   frames = 0;
-  constructor(private readonly options: RawVideoOptions) {
+  constructor(options: RawVideoOptions) {
     assertCanStartChild();
-    this.inputHeight = options.height - (options.composite?.overlayTop ?? 0);
+    this.inputWidth = options.composite?.overlayAtlas?.width ?? options.width;
+    this.inputHeight = options.composite?.overlayAtlas?.height ?? options.composite?.overlayHeight ?? options.height - (options.composite?.overlayTop ?? 0);
     const args = [
       "-hide_banner", "-loglevel", "error", "-nostdin", "-n",
-      "-f", "rawvideo", "-pixel_format", "rgba", "-video_size", `${options.width}x${this.inputHeight}`,
+      "-f", "rawvideo", "-pixel_format", "rgba", "-video_size", `${this.inputWidth}x${this.inputHeight}`,
       "-framerate", String(options.fps), "-i", "pipe:0",
     ];
     if (options.composite) args.push(...compositeArguments(options, options.composite));
@@ -167,7 +222,7 @@ export class RawVideoEncoder {
   async write(rgba: Uint8Array) {
     if (this.ending || this.cancelled || this.failure) throw this.failure ?? new Error("Video encoder is closed");
     if (this.busy) throw new Error("Concurrent video frame writes are not allowed");
-    if (!ArrayBuffer.isView(rgba) || rgba.BYTES_PER_ELEMENT !== 1 || rgba.byteLength !== this.options.width * this.inputHeight * 4) throw new Error("Invalid RGBA frame size");
+    if (!ArrayBuffer.isView(rgba) || rgba.BYTES_PER_ELEMENT !== 1 || rgba.byteLength !== this.inputWidth * this.inputHeight * 4) throw new Error("Invalid RGBA frame size");
     this.busy = true;
     try {
       await this.ready;

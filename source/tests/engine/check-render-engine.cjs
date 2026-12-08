@@ -955,7 +955,7 @@ checkMinimapHeading();
 
 async function checkFrameBarrier() {
   const {waitForMapFrame}=load('MapFrameBarrier');
-  const listeners=new Map([['idle',new Set()],['error',new Set()]]);
+  const listeners=new Map([['idle',new Set()],['error',new Set()],['sourcedata',new Set()]]);
   let loaded=false;
   const emit=event=>{for(const listener of [...listeners.get(event)])listener();};
   const count=()=>[...listeners.values()].reduce((sum,set)=>sum+set.size,0);
@@ -980,7 +980,9 @@ async function checkFrameBarrier() {
   loaded=false;
   const waiting=waitForMapFrame(immediateMap,readySignal,1000,true);
   assert.equal(repaints,1,'A synchronous render with pending tiles still waits for a loaded frame');
-  loaded=true;emit('idle');assert.equal(await waiting,true);assert.equal(count(),0);
+  loaded=true;emit('sourcedata');assert.equal(await waiting,true);
+  assert.equal(redraws,3,'Loaded source data triggers the waiting redraw');
+  assert.equal(count(),0);
 }
 async function checkOfflinePump() {
   const {OfflineFramePlan, compositeSourceDuration}=loadModule(path.join('apps','desktop','src','shared','overlayExport.ts'));

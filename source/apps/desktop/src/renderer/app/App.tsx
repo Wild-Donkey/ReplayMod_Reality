@@ -790,7 +790,7 @@ export function App() {
             {exportRange && <code>{new Date(exportRange[0]).toLocaleString("zh-CN")}<br />— {new Date(exportRange[1]).toLocaleString("zh-CN")}</code>}
           </div>
           {pointDataset && exportRange ? (
-            <OverlayExport dataset={pointDataset} range={exportRange} apiKey={maptilerKey} scene={replayScene} source={mediaSource} mediaOffsetMs={mediaOffsetMs} active={mediaActive} previewContainer={previewHost} previewTime={overlayPreviewTime} prepareExportDataset={prepareExportDataset} />
+            <OverlayExport dataset={pointDataset} movementDataset={rawPointDataset ?? pointDataset} range={exportRange} apiKey={maptilerKey} scene={replayScene} source={mediaSource} mediaOffsetMs={mediaOffsetMs} active={mediaActive} previewContainer={previewHost} previewTime={overlayPreviewTime} prepareExportDataset={prepareExportDataset} />
           ) : (
             <div className="inspector-empty"><div className="inspector-icon">i</div><p>载入轨迹后可导出视频。</p></div>
           )}

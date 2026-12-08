@@ -311,8 +311,8 @@ export function MapViewport({
       roadOverlay=publicMap.roads;buildingOverlay=publicMap.buildings;
       buildingOverlayRef.current=buildingOverlay;
       const roads=roadOverlay,buildings=buildingOverlay;
-      channels.register({id:"map/roads",group:"roads",setVisible:visible=>roads.setVisible(visible),dispose:()=>roads.dispose()});
-      channels.register({id:"map/building-height",group:"buildings",setVisible:visible=>buildings.setVisible(visible),dispose:()=>buildings.dispose()});
+      if (roads) channels.register({id:"map/roads",group:"roads",setVisible:visible=>roads.setVisible(visible),dispose:()=>roads.dispose()});
+      if (buildings) channels.register({id:"map/building-height",group:"buildings",setVisible:visible=>buildings.setVisible(visible),dispose:()=>buildings.dispose()});
       setStatus("ready");
       void publicMap.ready.catch(()=>{});
     });

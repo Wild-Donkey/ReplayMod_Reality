@@ -3,7 +3,7 @@ import type { OrientationSample } from "../../../../packages/media/src/types";
 import type { NativeMotionDisplay } from "../shared/trajectoryColumns";
 import type { PointDataset } from "../../../../packages/data/src";
 import { footprintLodModes, type FootprintLodResult, type FootprintLodView } from "../shared/footprintLod";
-import { timelineMetricOperations, type TimelineMetricQuery } from "../shared/timelineMetrics";
+import { timelineMetricOperations, timelineQueryTimes, type TimelineMetricQuery } from "../shared/timelineMetrics";
 import { NativeBinarySession } from "./nativeBinarySession";
 
 const MAX_FRAME_BYTES = 256 * 1024 * 1024;
@@ -78,7 +78,9 @@ export class NativeDatasets {
     return [values[0], values[1]];
   }
 
-  async timeline(id: number, {operation, start, end, count, bandwidth, times}: TimelineMetricQuery) {
+  async timeline(id: number, query: TimelineMetricQuery) {
+    const {operation, start, end, count, bandwidth} = query;
+    const times = timelineQueryTimes(query);
     const opcode = timelineMetricOperations.indexOf(operation);
     const pixels = operation === "footprintPixels" || operation === "photoPixels";
     const explicit = operation === "coverage" || operation === "frameMetrics";
