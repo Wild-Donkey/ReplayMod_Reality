@@ -1,6 +1,7 @@
 import {useEffect, useRef, useState} from "react";
 import type {TimeBounds} from "../../../../../../packages/data/src";
 import type {MediaSource} from "../../../../../../packages/media/src";
+import {isEditableTarget} from "../../shared/keyboard";
 
 export function videoTimeBounds(source: MediaSource | null): TimeBounds | null {
   if (!source || source.creationTimeSeconds === undefined || source.durationSeconds === null) return null;
@@ -9,9 +10,11 @@ export function videoTimeBounds(source: MediaSource | null): TimeBounds | null {
   return Number.isFinite(start) && Number.isFinite(end) && end > start ? [start, end] : null;
 }
 
-export function VideoPreview({source, range, time, playing, showOverlay, onOverlayHost}: {
+export function VideoPreview({source, range, time, playing, showOverlay, onOverlayHost, playbackShortcut, onTogglePlayback}: {
   source: MediaSource | null; range: TimeBounds | null; time: number | null; playing: boolean; showOverlay: boolean;
   onOverlayHost:(host:HTMLDivElement|null)=>void;
+  playbackShortcut: boolean;
+  onTogglePlayback: () => void;
 }) {
   const video=useRef<HTMLVideoElement>(null);
   const [retry, setRetry] = useState(0);
@@ -28,6 +31,23 @@ export function VideoPreview({source, range, time, playing, showOverlay, onOverl
       ? "视频缺少拍摄时间，可独立播放。"
       : "当前无法同步时间轴，可独立播放。"
     : "");
+  useEffect(() => {
+    if (!playbackShortcut) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || (event.code !== "Space" && event.key !== " ") || event.altKey
+        || event.ctrlKey || event.metaKey || event.shiftKey || isEditableTarget(event.target)
+        || (event.target instanceof Element && event.target.closest("button, a[href], [role='button']"))) return;
+      event.preventDefault();
+      if (event.repeat) return;
+      const element = video.current;
+      if (independent && element) {
+        if (element.paused) void element.play().catch(() => {});
+        else element.pause();
+      } else onTogglePlayback();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [independent, onTogglePlayback, playbackShortcut]);
   useEffect(()=>{
     const element=video.current;
     if (!element) return;

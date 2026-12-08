@@ -295,6 +295,10 @@ export function App() {
   const playbackBounds = mediaRange ?? pointDataset?.timeBounds;
   const [playing, setPlaying] = useState(false);
   const playbackRef = useRef<ReplayPlayback | null>(null);
+  const togglePlayback = useCallback(() => {
+    if (replayScene.clock.current.mode === "playback") playbackRef.current?.pause();
+    else playbackRef.current?.play();
+  }, [replayScene]);
   useEffect(() => {
     if (astronomyActive) {
       playbackRef.current?.pause();
@@ -724,29 +728,6 @@ export function App() {
           <div className="workspace-page media-page" hidden={!mediaActive}>
           <section className="library-section">
             <h2 className="section-label">
-              足迹 CSV
-            </h2>
-            <div className={pointDataset ? "data-source-item" : "empty-list"}>
-              {pointDataset ? (
-                <>
-                  <strong>{pointDataset.sourceName}</strong>
-                  <span>
-                    足迹{" "}
-                    {pointDataset.footprintPointCount.toLocaleString("zh-CN")}
-                    {" · "}照片{" "}
-                    {pointDataset.photoPointCount.toLocaleString("zh-CN")}
-                  </span>
-                </>
-              ) : (
-                "尚未载入足迹 CSV"
-              )}
-            </div>
-            <button className="primary-action" type="button" disabled={isLoadingData} onClick={() => void openLocationCsv()}>
-              {isLoadingData ? "正在读取 CSV..." : pointDataset ? "更换足迹 CSV" : "载入足迹 CSV"}
-            </button>
-          </section>
-          <section className="library-section">
-            <h2 className="section-label">
               时间压缩
             </h2>
             <div className="time-compression-list">
@@ -888,6 +869,8 @@ export function App() {
 
 
           {mediaActive ? <VideoPreview source={showVideo ? mediaSource : null} range={mediaRange} time={currentTime} playing={playing}
+            playbackShortcut={!isSubtitleEditorOpen && Boolean(playbackBounds || mediaSource)}
+            onTogglePlayback={togglePlayback}
             showOverlay={mediaRange ? hasTrajectoryAtPreviewTime && !hasGpsGap : !showVideo || mediaSource === null} onOverlayHost={setPreviewHost}/> : <div className="map-interaction-area" aria-label="地图视图" />}
 
           <div className="bottom-panel">
@@ -912,7 +895,7 @@ export function App() {
                 currentTime={overlayPreviewTime}
                 onCurrentTimeChange={timestamp => setCurrentTime(timestamp - mediaOffsetMs)}
                 playing={playing}
-                onTogglePlayback={() => playing ? playbackRef.current?.pause() : playbackRef.current?.play()}
+                onTogglePlayback={togglePlayback}
                 onStepFrame={direction => playbackRef.current?.step(direction)}
                 onHoverTimeChange={syncReplayTimelineHover}
                 focusRequest={timelineFocusRequest}
