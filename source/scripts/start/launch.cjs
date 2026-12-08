@@ -32,13 +32,22 @@ function signalGroup(pid, signal) {
   }
 }
 
-async function run(command, args, {stopFile, ...options} = {}) {
+async function run(command, args, {stopFile, log, ...options} = {}) {
   if (stopping) return;
   // Keep Ctrl+C in the launcher. Forge's own SIGINT handler exits immediately.
   const child = spawn(command, args, {
-    cwd: root, env: process.env, stdio: [windows ? 'ignore' : 'inherit', 'inherit', 'inherit'],
-    detached: true, windowsHide: true, ...options,
+    cwd: root, env: process.env, stdio: windows ? ['ignore', 'pipe', 'pipe'] : 'inherit',
+    detached: !windows, windowsHide: true, ...options,
   });
+  if (windows) {
+    for (const [stream, output] of [[child.stdout, process.stdout], [child.stderr, process.stderr]]) {
+      stream.pipe(output, {end: false});
+      if (log !== undefined) stream.on('data', chunk => {
+        try { fs.writeSync(log, chunk); }
+        catch (error) { console.error('Unable to write startup log:', error.message); }
+      });
+    }
+  }
   let deadline;
   let forceSent = false;
   function forceStop() {
@@ -63,7 +72,7 @@ async function run(command, args, {stopFile, ...options} = {}) {
   try {
     const {code, signal} = await new Promise((resolve, reject) => {
       child.once('error', reject);
-      child.once('exit', (code, signal) => resolve({code, signal}));
+      child.once('close', (code, signal) => resolve({code, signal}));
     });
     if (!stopping && code !== 0) throw new Error(`${path.basename(command)} stopped (${signal || code}).`);
   } finally {
@@ -173,9 +182,9 @@ async function main() {
   try {
     log = fs.openSync(logPath, 'a', 0o600);
     fs.writeSync(log, `\n[${new Date().toISOString()}] Starting ReplayMod Reality\n`);
-    // Give Forge and Electron a file descriptor that survives terminal closure.
     await run(process.execPath, [forgeCli, 'start', ...process.argv.slice(2)], {
-      stopFile, stdio: [windows ? 'ignore' : 'inherit', log, log], env: {...process.env, REPLAYMOD_STOP_FILE: stopFile},
+      stopFile, log, ...(!windows && {stdio: ['inherit', log, log]}),
+      env: {...process.env, REPLAYMOD_STOP_FILE: stopFile},
     });
   } catch (error) {
     throw new Error(`${error.message} See ${logPath}`, {cause: error});
