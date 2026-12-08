@@ -31,6 +31,7 @@ struct Basis { std::size_t index; std::array<double, 4> weights; std::array<doub
 double wrap(double angle) { return std::atan2(std::sin(angle), std::cos(angle)); }
 
 std::optional<double> nearest_yaw(const std::vector<Attitude>& attitude, double time) {
+    if (attitude.empty()) return {};
     auto right = std::lower_bound(attitude.begin(), attitude.end(), time,
                                   [](const Attitude& sample, double t) { return sample.time < t; });
     if (right == attitude.end()) --right;
@@ -41,38 +42,6 @@ std::optional<double> nearest_yaw(const std::vector<Attitude>& attitude, double 
 }
 
 using FittedPoint = std::array<double, 5>;
-
-// Calibrate the camera mounting against the fitted course once, then use
-// only the nearest measured attitude for each output heading.
-std::optional<Calibration> calibrate_output_heading(const std::vector<FittedPoint>& points,
-    std::size_t first, std::size_t end, const std::vector<Attitude>& attitude, double start) {
-    if (attitude.size() < 2 || end - first < 2) return {};
-    std::array<double, 2> x{}, y{}, weights{};
-    for (auto index = first + 1; index + 1 < end; ++index) {
-        const auto& previous = points[index - 1];
-        const auto& point = points[index];
-        const auto& next = points[index + 1];
-        const auto yaw = nearest_yaw(attitude, point[0] - start);
-        if (!yaw) continue;
-        const auto dt = next[0] - previous[0];
-        const auto east = wrap((next[1] - previous[1]) * radians) * 6371000 * std::cos(point[2] * radians);
-        const auto north = (next[2] - previous[2]) * radians * 6371000;
-        const auto speed = std::hypot(east, north) / std::max(dt, .001);
-        if (speed < .75) continue;
-        const auto course = std::atan2(east, north);
-        const auto weight = std::min(speed, 20.) * dt;
-        for (int i = 0; i < 2; ++i) {
-            const auto offset = course - (i ? 1 : -1) * *yaw;
-            x[i] += std::cos(offset) * weight;
-            y[i] += std::sin(offset) * weight;
-            weights[i] += weight;
-        }
-    }
-    const auto agreement = [&](int i) { return std::hypot(x[i], y[i]) / std::max(weights[i], 1e-9); };
-    const int index = agreement(1) > agreement(0) + .03 ? 1 : 0;
-    if (agreement(index) < .65) return {};
-    return Calibration{index ? 1. : -1., std::atan2(y[index], x[index]), weights[index]};
-}
 
 template<class T>
 auto upper(const std::vector<T>& points, double time) {
@@ -163,8 +132,7 @@ std::optional<Calibration> calibrate(const std::vector<Attitude>& attitude,
     return Calibration{best ? 1. : -1., std::atan2(y[best],x[best]), std::min(1.,count/3.)*agreement};
 }
 
-struct Window {
-    double start, end;
+struct Fit {
     int first_knot, constraints;
     std::vector<double> coefficients;
 
@@ -174,7 +142,7 @@ struct Window {
     }
 };
 
-Window fit_window(double start, double end, const std::vector<Fix>& anchors,
+Fit fit_interval(double start, double end, const std::vector<Fix>& anchors,
                   const std::vector<Fix>& seeds, const std::vector<Attitude>& attitude) {
     const int first_knot = static_cast<int>(std::floor(start))-1, last_knot = static_cast<int>(std::ceil(end))+2;
     std::vector<double> seed((last_knot-first_knot+1)*2);
@@ -197,24 +165,39 @@ Window fit_window(double start, double end, const std::vector<Fix>& anchors,
         rows.push_back({b.index,8,axis(b.weights,0,1),fix->position[1],15,4});
     }
     int constraints = 0;
-    if (const auto calibration = calibrate(attitude,first,last)) {
-        for (double time = std::ceil(start); time <= end; ++time) {
-            const auto yaw = yaw_at(attitude,time), before = yaw_at(attitude,time-.5), after = yaw_at(attitude,time+.5);
-            if (!yaw || !before || !after || std::abs(wrap(*after-*before)) > 1.2) continue;
-            const auto b = basis(time,first_knot);
-            const auto east = evaluate(seed,b.index,axis(b.derivative,1,0));
-            const auto north = evaluate(seed,b.index,axis(b.derivative,0,1));
-            const auto heading = *yaw*calibration->sign + calibration->offset;
-            const auto sin = std::sin(heading), cos = std::cos(heading);
-            const auto forward = east*sin+north*cos;
-            if (std::hypot(east,north) < .75 || forward < -2) continue;
-            rows.push_back({b.index,8,axis(b.derivative,cos,-sin),0,7*calibration->weight,3});
-            rows.push_back({b.index,8,axis(b.derivative,sin,cos),std::max(0.,forward),.12,0});
-            ++constraints;
+    if (!attitude.empty()) {
+        const auto global_calibration = calibrate(attitude, first, last);
+        // Calibrate against nearby GPS fixes, but add every constraint to the
+        // same system. Each timestamp belongs to exactly one calibration span.
+        constexpr double calibration_step = 240;
+        constexpr double calibration_context = 30;
+        for (double left = start; left <= end; left += calibration_step) {
+            const double right = left + calibration_step;
+            const auto local_first = std::lower_bound(first, last, left - calibration_context,
+                [](const Fix& fix, double time) { return fix.time < time; });
+            const auto local_last = std::upper_bound(local_first, last, right + calibration_context,
+                [](double time, const Fix& fix) { return time < fix.time; });
+            auto calibration = calibrate(attitude, local_first, local_last);
+            if (!calibration) calibration = global_calibration;
+            if (!calibration) continue;
+            for (double time = std::ceil(left); time < right && time <= end; ++time) {
+                const auto yaw = yaw_at(attitude,time), before = yaw_at(attitude,time-.5), after = yaw_at(attitude,time+.5);
+                if (!yaw || !before || !after || std::abs(wrap(*after-*before)) > 1.2) continue;
+                const auto b = basis(time,first_knot);
+                const auto east = evaluate(seed,b.index,axis(b.derivative,1,0));
+                const auto north = evaluate(seed,b.index,axis(b.derivative,0,1));
+                const auto heading = *yaw*calibration->sign + calibration->offset;
+                const auto sin = std::sin(heading), cos = std::cos(heading);
+                const auto forward = east*sin+north*cos;
+                if (std::hypot(east,north) < .75 || forward < -2) continue;
+                rows.push_back({b.index,8,axis(b.derivative,cos,-sin),0,7*calibration->weight,3});
+                rows.push_back({b.index,8,axis(b.derivative,sin,cos),std::max(0.,forward),.12,0});
+                ++constraints;
+            }
         }
     }
     auto fit = solve_trajectory_band(rows,seed);
-    return {start,end,first_knot,fit.fitted ? constraints : 0,std::move(fit.coefficients)};
+    return {first_knot,fit.fitted ? constraints : 0,std::move(fit.coefficients)};
 }
 
 template<std::size_t N>
@@ -294,57 +277,29 @@ int fit_trajectory(std::istream& input, std::ostream& output, const LocationColu
     std::transform(baseline.points.begin(),baseline.points.end(),std::back_inserter(projected),project);
     std::merge(anchors.begin(),anchors.end(),projected.begin(),projected.end(),std::back_inserter(seeds),
                [](const Fix& a, const Fix& b) { return a.time < b.time; });
-    std::vector<Window> windows;
-    int constraints = 0;
-    const auto tail = duration+context_seconds;
-    const auto total_windows = 1 + static_cast<int>(std::ceil(std::max(0.,tail - (300-context_seconds))/240));
-    for (double left = -context_seconds; left < tail; left += 240) {
-        const double right = std::min(left+300,tail);
-        windows.push_back(fit_window(left,right,anchors,seeds,attitude));
-        constraints += windows.back().constraints;
-        if (progress && !progress(windows.size(), total_windows)) return 4;
-        if (right == tail) break;
-    }
+    const auto fit = fit_interval(-context_seconds, duration + context_seconds, anchors, seeds, attitude);
+    if (progress && !progress(1, 1)) return 4;
     const auto steps = static_cast<int>(std::ceil(duration*rate));
     const auto context_steps = static_cast<int>(context_seconds*rate);
     write_numbers(output, std::array<double,8>{3,static_cast<double>(steps+1),static_cast<double>(2*context_steps),
-                  static_cast<double>(windows.size()),static_cast<double>(constraints),
+                  1.,static_cast<double>(fit.constraints),
                   static_cast<double>(baseline.corrected),static_cast<double>(baseline.smoothed),static_cast<double>(baseline.bridged)});
-    std::size_t window = 0;
     const auto sample_point = [&](double time) -> FittedPoint {
-        while (window+1 < windows.size() && time >= windows[window].end) ++window;
-        const auto& current = windows[window];
-        auto [east,north] = current.at(time);
-        if (window+1 < windows.size() && time >= windows[window+1].start) {
-            const auto& next = windows[window+1];
-            const double u = (time-next.start)/(current.end-next.start), weight = u*u*(3-2*u);
-            const auto position = next.at(time);
-            east += weight*(position[0]-east); north += weight*(position[1]-north);
-        }
+        const auto [east,north] = fit.at(time);
         const auto seed = seed_at(seeds,time);
         return {start+time,wrap((longitude+east/longitude_scale)*radians)/radians,
                 std::clamp(latitude+north/metres,-90.,90.),seed.altitude,seed.has_altitude};
     };
-    const auto write_point = [&](const FittedPoint& point, const std::optional<Calibration>& heading) {
-        const auto yaw = heading ? nearest_yaw(attitude, point[0] - start) : std::nullopt;
-        const auto degrees = yaw ? std::fmod(wrap(heading->sign * *yaw + heading->offset) / radians + 360, 360.)
-                                 : std::numeric_limits<double>::quiet_NaN();
-        write_numbers(output, std::array<double,6>{point[0],point[1],point[2],point[3],point[4],degrees});
-    };
-    std::vector<FittedPoint> points;
-    if (attitude.size() >= 2) points.reserve(steps + 1 + 2 * context_steps);
     const auto emit = [&](double time) {
         const auto point = sample_point(time);
-        if (attitude.size() >= 2) points.push_back(point);
-        else write_point(point, {});
+        const auto yaw = nearest_yaw(attitude, time);
+        const auto heading = yaw ? std::fmod(wrap(*yaw) / radians + 360, 360.)
+                                 : std::numeric_limits<double>::quiet_NaN();
+        write_numbers(output, std::array<double,6>{point[0],point[1],point[2],point[3],point[4],heading});
     };
     for (int step = 0; step < context_steps; ++step) emit(-context_seconds+step/rate);
     for (int step = 0; step <= steps; ++step) emit(duration*step/steps);
     for (int step = 1; step <= context_steps; ++step) emit(duration+step/rate);
-    if (!points.empty()) {
-        const auto heading = calibrate_output_heading(points, context_steps, context_steps + steps + 1, attitude, start);
-        for (const auto& point : points) write_point(point, heading);
-    }
     return output ? 0 : 1;
 }
 

@@ -180,6 +180,9 @@ async function checkTimelineMetrics(executable) {
       [1, 1, 1, 1, 0, 0, 1, 1, 1]);
     equal(await session.query({operation: 'frameMetrics', start: 0, end: 0, count: times.length, times}),
       [1650.539625077, 1, 0, 1, 0, 1, 876.390852019, 1, null, 0, null, 0, 4002.407675191, 1, 4002.407675191, 1, 109.156573087, 1]);
+    const grid = {operation: 'frameMetrics', start: 1000, end: 1000, count: 64, frameGrid: {firstIndex: 25, fps: 60}};
+    const gridTimes = Float64Array.from({length: grid.count}, (_, i) => 1000 + (25 + i) * 1000 / 60);
+    assert.deepEqual(await session.query(grid), await session.query({...grid, frameGrid: undefined, times: gridTimes}));
   } finally {
     session.close();
   }
@@ -372,8 +375,7 @@ async function checkTrajectoryWorker(executable) {
         timeSeconds: start + index, longitude: 120 + index * 0.0001, latitude: 30,
       }));
       worker.postMessage({
-        exiftool: executable + '.missing', sourcePath: 'fixture.mp4', revision: 'test',
-        start, end: start + duration, points, sampleRateHz,
+        start, end: start + duration, points, samples: [], sampleRateHz,
       });
       const progress = [];
       for await (const [message] of messages) {
@@ -413,7 +415,7 @@ async function checkTrajectory(executable) {
     longitude: ((179.99 + i * .01 + 540) % 360) - 180,
     latitude: 40 + i * .0001,
     altitude: i % 3 === 0 ? undefined : i * 2,
-  })), seconds: 800, rate: 10, windows: 4 });
+  })), seconds: 800, rate: 10, crossesDateline: true });
   fixtures.push({ samples: [], points: [
     { timeSeconds: start - 30, longitude: 100, latitude: 30 },
     { timeSeconds: start - 1, longitude: 100, latitude: 30, altitude: 48 },
@@ -425,13 +427,13 @@ async function checkTrajectory(executable) {
   ], seconds: 27.03, rate: 10, corrected: 1 });
   for (const rate of [5, 24, 120]) fixtures.push({ ...fixtures[0], samples: [], seconds: 60, rate, attitude: false });
 
-  for (const { samples, points, seconds, rate, attitude, corrected, windows = 1 } of fixtures) {
+  for (const { samples, points, seconds, rate, attitude, corrected, crossesDateline } of fixtures) {
     const progress = [];
     const end = start + seconds;
     const native = unpackMotionGpsResult(await fitNativeTrajectory(executable, samples, points, start, end, rate,
       undefined, update => progress.push(update)));
-    assert.equal(native.fittedWindows, windows);
-    assert.deepEqual(progress, Array.from({length: windows}, (_, index) => ({completed: index + 1, total: windows})));
+    assert.equal(native.fittedWindows, 1);
+    assert.deepEqual(progress, [{completed: 1, total: 1}]);
     const sampleRate = Math.min(rate, 60);
     assert.equal(native.points.length, Math.ceil((end - start) * sampleRate) + 1);
     assert.equal(native.points[0].timeSeconds, start);
@@ -443,7 +445,7 @@ async function checkTrajectory(executable) {
       assert(Math.abs(point.latitude) <= 90 && Math.abs(point.longitude) <= 180);
     }
     if (corrected) assert.equal(native.correctedPoints, corrected);
-    if (windows > 1) {
+    if (crossesDateline) {
       assert(native.bridgedIntervals === 0 && native.points.some(point => point.longitude < -179));
       assert(native.points.some(point => point.altitude === undefined));
       for (const time of [236, 296, 476, 536, 716, 776]) {
@@ -466,6 +468,22 @@ async function checkTrajectory(executable) {
   }
   const parked = unpackMotionGpsResult(await fitNativeTrajectory(executable, [], [curved[0]], start, start + 15, 5));
   assert(parked.points.every(point => Math.abs(point.latitude) < 1e-10 && Math.abs(point.longitude) < 1e-10));
+  const parkedTurn = unpackMotionGpsResult(await fitNativeTrajectory(executable, [
+    {timeSeconds: 0, quaternion: [1, 0, 0, 0]},
+    {timeSeconds: 1, quaternion: [Math.SQRT1_2, 0, 0, Math.SQRT1_2]},
+  ], [curved[0]], start, start + 15, 5));
+  assert.equal(parkedTurn.points[0].heading, 0);
+  assert(Math.abs(parkedTurn.points[5].heading - 90) < 1e-8, 'The arrow must follow measured yaw while GPS is stationary');
+  assert.equal(parkedTurn.points[10].heading, undefined, 'Missing attitude must still fall back to trajectory direction');
+  const changingMount = unpackMotionGpsResult(await fitNativeTrajectory(executable,
+    Array.from({length: 4801}, (_, i) => ({
+      timeSeconds: i / 10, quaternion: i < 2400 ? [1, 0, 0, 0] : [0, 0, 0, 1],
+    })),
+    Array.from({length: 97}, (_, i) => ({
+      timeSeconds: start + i * 5, longitude: 0, latitude: i * 0.0002,
+    })), start, start + 480, 5));
+  assert.equal(changingMount.fittedWindows, 1);
+  assert(changingMount.attitudeConstraints > 350, 'Local camera calibration must survive a heading offset change without splitting the fit');
   await assert.rejects(fitNativeTrajectory(executable, [], [], start, start + 60, 5), /GPS/);
   await assert.rejects(fitNativeTrajectory(executable + '.missing', [], curved, start, start + 60, 5), {code: 'ENOENT'});
   const controller = new AbortController();
@@ -475,7 +493,7 @@ async function checkTrajectory(executable) {
   controller.abort();
   await assert.rejects(active, { name: 'AbortError' });
   assert.deepEqual(cancelledProgress, []);
-  console.log('Native trajectory fit passed sampling, attitude, overlapping windows, dateline and missing altitude checks.');
+  console.log('Native trajectory fit passed sampling, attitude, whole-interval continuity, dateline and missing altitude checks.');
 }
 
 check().catch(error => { console.error(error); process.exitCode = 1; });

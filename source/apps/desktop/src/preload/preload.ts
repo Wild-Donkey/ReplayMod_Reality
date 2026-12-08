@@ -97,6 +97,7 @@ export interface DesktopBridge {
   loadFlightScreeningCache(): Promise<FlightScreeningCache | null>;
   saveFlightScreeningCache(cache: FlightScreeningCache): Promise<void>;
   openMedia(): Promise<MediaSource | null>;
+  loadMediaHeading(sourcePath: string): Promise<{times: Float64Array; headings: Float64Array}>;
   postMediaGps(id: string, request: MotionGpsRequest | null): void;
   onMediaGpsResult(listener: (update: MotionGpsUpdate) => void): () => void;
   onMediaGpsProgress(listener: (update: MotionGpsProgress) => void): () => void;
@@ -218,6 +219,7 @@ const bridge: DesktopBridge = Object.freeze({
     return () => ipcRenderer.removeListener(GPS_RESULT_CHANNEL, handler);
   },
   openMedia: () => ipcRenderer.invoke(OPEN_MEDIA_CHANNEL) as Promise<MediaSource | null>,
+  loadMediaHeading: (sourcePath: string) => ipcRenderer.invoke("media:orientation-heading", sourcePath),
   transcribeMedia: (sourcePath: string) =>
     ipcRenderer.invoke(TRANSCRIBE_MEDIA_CHANNEL, sourcePath) as Promise<SubtitleTrack>,
   saveSubtitles: (sourcePath: string, track: SubtitleTrack) =>

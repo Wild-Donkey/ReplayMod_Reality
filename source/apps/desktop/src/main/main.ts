@@ -7,6 +7,7 @@ import { LatestJobQueue } from "./latestJobQueue";
 import type { TrajectoryWorkerInput, TrajectoryWorkerOutput } from "./trajectoryWorker";
 import { Worker } from "node:worker_threads";
 import { killChildren, stopChildren } from "../../../../packages/media/src/childProcesses";
+import { extractDjiOrientation } from "../../../../packages/media/src/dji";
 import { installShutdown } from "./shutdown";
 import { processNativeTrajectoryColumns } from "./nativeTrajectoryColumns";
 import type { TrajectoryColumnQuery } from "../shared/trajectoryColumns";
@@ -49,6 +50,7 @@ import {
 } from "../../../../packages/media/src";
 import type {
   MediaSource,
+  OrientationSample,
   SavedSubtitleTrack,
   SubtitleTrack,
 } from "../../../../packages/media/src";
@@ -813,6 +815,43 @@ ipcMain.handle("flights:save-screening-cache", async (_event, cache: FlightScree
 });
 
 let alignmentProbe: {revision: string; source: Promise<MediaSource>} | undefined;
+const mediaOrientation = new Map<string, Promise<OrientationSample[]>>();
+
+function getMediaOrientation(source: MediaSource, revision: string): Promise<OrientationSample[]> {
+  if (!source.isLikelyDji && !source.djiMetadataTrackIndexes.length) return Promise.resolve([]);
+  const existing = mediaOrientation.get(revision);
+  if (existing) return existing;
+  const key = createHash("sha256").update(`dji-orientation-v1:${revision}`).digest("hex");
+  const pending = (async () => {
+    const cached = await resources.read<OrientationSample[]>("snapshots", key).catch(() => null);
+    if (cached) return cached;
+    if (shutdown.isQuitting()) return [];
+    const roots = [path.resolve(process.cwd(), ".."), process.cwd(), app.getAppPath(), path.dirname(app.getPath("exe"))];
+    const name = platform === "win32" ? "exiftool.exe" : "exiftool";
+    const executable = await firstExistingPath([
+      ...(app.isPackaged && platform === "win32" ? [path.join(process.resourcesPath, name)] : []),
+      ...roots.map(root => path.join(root, ".tools", "exiftool", name)),
+    ]);
+    if (shutdown.isQuitting()) return [];
+    const samples = await extractDjiOrientation(source.sourcePath, executable ?? name);
+    if (!shutdown.isQuitting()) await resources.write("snapshots", key, samples).catch(console.warn);
+    return samples;
+  })();
+  mediaOrientation.set(revision, pending);
+  void pending.finally(() => {
+    if (mediaOrientation.get(revision) === pending) mediaOrientation.delete(revision);
+  }).catch(() => {});
+  return pending;
+}
+
+async function waitMediaOrientation(source: MediaSource, revision: string, signal: AbortSignal) {
+  signal.throwIfAborted();
+  let cancel: () => void = () => {};
+  const aborted = new Promise<OrientationSample[]>(resolve => { cancel = () => resolve([]); });
+  signal.addEventListener("abort", cancel, {once: true});
+  try { return await Promise.race([getMediaOrientation(source, revision).catch(() => []), aborted]); }
+  finally { signal.removeEventListener("abort", cancel); }
+}
 
 async function probeAlignedMedia(sourcePath: string) {
   const info = await stat(sourcePath);
@@ -830,13 +869,35 @@ async function probeAlignedMedia(sourcePath: string) {
   return {source: aligned, info, revision, containerTime, residualMs};
 }
 
+async function mediaHeadingColumns(source: MediaSource, revision: string) {
+  const samples = await getMediaOrientation(source, revision);
+  const rows = samples.flatMap(({timeSeconds, quaternion: [w, x, y, z]}) => {
+    const length = Math.hypot(w, x, y, z);
+    if (!Number.isFinite(timeSeconds) || !Number.isFinite(length) || length <= 1e-8) return [];
+    const yaw = Math.atan2(2 * (w * z + x * y), length * length - 2 * (y * y + z * z));
+    return [{time: timeSeconds * 1000, heading: (yaw * 180 / Math.PI + 360) % 360}];
+  }).sort((a, b) => a.time - b.time);
+  return {
+    times: Float64Array.from(rows, row => row.time),
+    headings: Float64Array.from(rows, row => row.heading),
+  };
+}
+
+ipcMain.handle("media:orientation-heading", async (_event, sourcePath: string) => {
+  if (!openedMediaPaths.has(sourcePath)) throw new Error("请先载入该视频。");
+  const {source, revision} = await probeAlignedMedia(sourcePath);
+  return mediaHeadingColumns(source, revision);
+});
+
 ipcMain.handle("cache:media", async () => {
   let source = userArchive.lastMedia as MediaSource | undefined;
   if (!source) return null;
   try { await access(source.sourcePath); } catch { return null; }
   // Refresh timestamps: the file may have been aligned since the archive was saved.
-  ({source} = await probeAlignedMedia(source.sourcePath));
+  const restored = await probeAlignedMedia(source.sourcePath);
+  source = restored.source;
   openedMediaPaths.add(source.sourcePath);
+  void getMediaOrientation(source, restored.revision).catch(console.warn);
   return source;
 });
 
@@ -850,7 +911,8 @@ ipcMain.handle(OPEN_MEDIA_CHANNEL, async (): Promise<MediaSource | null> => {
 
   if (result.canceled || !selectedFilePath) return null;
   openedMediaPaths.add(selectedFilePath);
-  const {source} = await probeAlignedMedia(selectedFilePath);
+  const {source, revision} = await probeAlignedMedia(selectedFilePath);
+  void getMediaOrientation(source, revision).catch(console.warn);
   updateUserArchive(current=>({...current,lastMedia:source}));
   return source;
 });
@@ -869,7 +931,7 @@ async function closeTrajectoryWorker() {
 }
 
 function runTrajectoryWorker(input: TrajectoryWorkerInput, signal: AbortSignal,
-    onProgress: (progress: Omit<MotionGpsProgress, "id">) => void): Promise<Extract<TrajectoryWorkerOutput, {result: unknown} | {samples: unknown}>> {
+    onProgress: (progress: Omit<MotionGpsProgress, "id">) => void): Promise<Extract<TrajectoryWorkerOutput, {result: unknown}>> {
   signal.throwIfAborted();
   if (!trajectoryWorker) {
     const worker = new Worker(path.join(__dirname, "trajectoryWorker.js"), {
@@ -944,30 +1006,19 @@ const gpsJobs = new LatestJobQueue<GpsJob>(async (
           Number.isFinite(point.timeSeconds) ? Math.max(latest, point.timeSeconds) : latest, start)
       : start + source.durationSeconds;
     const key = "points" in request && request.offsetSeconds === 0
-      ? createHash("sha256").update(JSON.stringify(["motion-gps-native-v5", rate, revision, start, end, request.points])).digest("hex")
+      ? createHash("sha256").update(JSON.stringify(["motion-gps-native-v8", rate, revision, start, end, request.points])).digest("hex")
       : null;
     if (key) {
       const cached = await resources.read<PackedMotionGpsResult>("snapshots", key);
       if (cached) { publish({id,result:cached}); return; }
     }
-    const roots = [path.resolve(process.cwd(),".."),process.cwd(),app.getAppPath(),path.dirname(app.getPath("exe"))];
-    const exiftoolName = platform === "win32" ? "exiftool.exe" : "exiftool";
-    const exiftool = await firstExistingPath([
-      ...(app.isPackaged && platform === "win32" ? [path.join(process.resourcesPath, exiftoolName)] : []),
-      ...roots.map(root => path.join(root, ".tools", "exiftool", exiftoolName)),
-    ]);
-    if (!isCurrent() || sender.isDestroyed()) return;
-    const workerSource = {sourcePath: request.sourcePath, revision, exiftool: exiftool ?? exiftoolName};
     const progress = (update: Omit<MotionGpsProgress, "id">) => {
       if (isCurrent() && !sender.isDestroyed()) sender.send(GPS_PROGRESS_CHANNEL, {id, ...update});
     };
     if ("datasetId" in request) {
-      let samples;
-      if (!nativeDatasets.hasOrientation(revision)) {
-        const output = await runTrajectoryWorker({...workerSource, orientationOnly: true}, signal, progress);
-        if (!("samples" in output)) throw new Error("无法读取相机姿态。");
-        samples = output.samples;
-      }
+      const samples = nativeDatasets.hasOrientation(revision) ? undefined
+        : await waitMediaOrientation(source, revision, signal);
+      if (!isCurrent() || sender.isDestroyed()) return;
       const result = await nativeDatasets.fit(request.datasetId, start, end, rate, samples, signal, progress, revision);
       if (!isCurrent() || sender.isDestroyed()) {
         void nativeDatasets.release(result.nativeDatasetId).catch(console.warn);
@@ -976,9 +1027,10 @@ const gpsJobs = new LatestJobQueue<GpsJob>(async (
       publish({id, result});
       return;
     }
-    const output = await runTrajectoryWorker({...workerSource, points: request.points, start, end, sampleRateHz: rate},
+    const samples = await waitMediaOrientation(source, revision, signal);
+    if (!isCurrent() || sender.isDestroyed()) return;
+    const output = await runTrajectoryWorker({samples, points: request.points, start, end, sampleRateHz: rate},
       signal, progress);
-    if (!("result" in output)) throw new Error("拟合结果无效。");
     const result = output.result;
     if (!isCurrent() || sender.isDestroyed()) return;
     if(result.pointCount<2)throw new Error("GPS 与视频时间不重叠，请先完成时间对齐。");
