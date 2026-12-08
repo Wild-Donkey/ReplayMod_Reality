@@ -259,12 +259,12 @@ ipcMain.on("settings:save", (event, value: unknown) => {
     event.returnValue = null;
   } catch { event.returnValue = "配置保存失败，请检查配置格式及应用数据目录权限。"; }
 });
-ipcMain.on("workspace:save", (event, state: Record<string, unknown>) => {
+ipcMain.handle("workspace:save", (_event, state: Record<string, unknown>) => {
   try {
     if (!state || typeof state !== "object" || Array.isArray(state)) throw new Error("缓存状态无效");
     updateUserArchive(current=>({...current,workspace:state}));
-    event.returnValue = null;
-  } catch (error) { event.returnValue = String(error); }
+    return null;
+  } catch (error) { return String(error); }
 });
 ipcMain.handle("cache:open", () => shell.openPath(storage.paths.cache));
 ipcMain.handle("cache:usage", () => resources.usage());

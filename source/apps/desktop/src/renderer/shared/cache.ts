@@ -6,10 +6,19 @@ import { loadMapBytes } from "./mapResource";
 const state: Record<string, unknown> = { ...window.replaymod?.workspaceState };
 let timer: ReturnType<typeof setTimeout> | undefined;
 let failure = "";
+let saveRevision = 0;
 export const cacheError = () => failure;
-const flush = () => {
+const flush = async () => {
+  if (timer === undefined) return;
   clearTimeout(timer);
-  failure = window.replaymod?.saveWorkspaceState(state) ?? "";
+  timer = undefined;
+  const revision = ++saveRevision;
+  try {
+    const error = await window.replaymod?.saveWorkspaceState(state);
+    if (revision === saveRevision) failure = error ?? "";
+  } catch (error) {
+    if (revision === saveRevision) failure = String(error);
+  }
 };
 window.addEventListener("beforeunload", flush);
 export function readCached<T>(key: string, fallback: T): T {

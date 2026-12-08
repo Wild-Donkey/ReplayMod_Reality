@@ -70,7 +70,7 @@ async function checkWindowsWindow() {
     fs.writeFileSync(fixture, 'dataTime,longitude,latitude,stepType\n1577836801,120,30,0\n1577836802,121,31,0\n1577836803,122,32,0\n', {flag: 'wx'});
     writingFixture = true;
     original = fs.existsSync(archive) ? fs.readFileSync(archive) : undefined;
-    const state = original ? JSON.parse(original) : {format: 'replaymod.user-archive', version: 1, settings: {}, workspace: {}, services: {}};
+    const state = original ? JSON.parse(original) : {format: 'replaymod.user-archive', version: 1, settings: {maptilerApiKey: ''}, workspace: {}, services: {}};
     state.lastDatasetSource = {mainFilePath: fixture, photoFilePath: null};
     delete state.lastDatasetCacheKey;
     fs.writeFileSync(archive, JSON.stringify(state));
@@ -111,11 +111,20 @@ async function checkWindowsWindow() {
     assert(owned.some(row => row.pid === imported.pid), 'Electron must belong to this test launch');
     assert(owned.some(row => row.name === 'replaymod-core.exe'), 'Expected the C++ core in the process tree');
     assert(owned.some(row => row.command.endsWith(' --footprint-lod')), 'Expected the active footprint LOD session');
-    await evaluate(url, `setTimeout(() => ${electron}.BrowserWindow.getAllWindows()[0].close(), 50); true`);
+    await evaluate(url, `(async () => {
+      const [window] = ${electron}.BrowserWindow.getAllWindows();
+      await window.webContents.executeJavaScript(${JSON.stringify(`window.addEventListener("beforeunload", () => {
+        void window.replaymod.saveWorkspaceState({...window.replaymod.workspaceState, shutdownCheck: true});
+      });`)});
+      setTimeout(() => window.close(), 50);
+      return true;
+    })()`);
     const pids = new Set(owned.map(row => row.pid));
     await until('the Windows launcher and helpers to exit', () => exited && !processes().some(row => pids.has(row.pid)), 15000);
     assert.ifError(exited.error);
     assert.equal(exited.code, 0, output + readLog());
+    assert.equal(JSON.parse(fs.readFileSync(archive, 'utf8')).workspace.shutdownCheck, true,
+      'The final asynchronous workspace save must survive closing the window');
     assert.doesNotMatch(readLog(), /Timed out waiting for the desktop app to shut down/);
     console.log('Windows: Vite rendered, the C++ core imported three CSV points, and the launcher and all tracked helpers exited.');
   } finally {

@@ -57,7 +57,7 @@ export interface DesktopBridge {
   onMapScrollGesture(listener: (gesture: MapScrollGesture) => void): () => void;
   readonly workspaceState: Record<string, unknown>;
   readonly cacheDirectory: string;
-  saveWorkspaceState(state: Record<string, unknown>): string | null;
+  saveWorkspaceState(state: Record<string, unknown>): Promise<string | null>;
   openCacheDirectory(): Promise<string>;
   getCacheUsage(): Promise<{ bytes: number; entries: number }>;
   listBuildingCache(source: string): Promise<string[]>;
@@ -151,7 +151,7 @@ const bridge: DesktopBridge = Object.freeze({
   },
   workspaceState: bootstrap.state,
   cacheDirectory: bootstrap.directory,
-  saveWorkspaceState: (state: Record<string, unknown>) => ipcRenderer.sendSync("workspace:save", state),
+  saveWorkspaceState: (state: Record<string, unknown>) => ipcRenderer.invoke("workspace:save", state),
   openCacheDirectory: () => ipcRenderer.invoke("cache:open"),
   getCacheUsage: () => ipcRenderer.invoke("cache:usage"),
   listBuildingCache: (source: string) => ipcRenderer.invoke("cache:buildings-list", source),
