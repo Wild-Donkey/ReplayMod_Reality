@@ -119,6 +119,8 @@ export class FootprintDensityPass {
   private visible = true;
   private meterTexture!: WebGLTexture;
   private meterFramebuffer!: WebGLFramebuffer;
+  private meterBuffer!: WebGLBuffer;
+  private meterFence: WebGLSync | null = null;
   private meterPixels = new Float32Array(128 * 128 * 4);
   private lastMeter = -Infinity;
   private lastFrame = 0;
@@ -327,6 +329,11 @@ export class FootprintDensityPass {
     const meterStatus = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
     gl.bindFramebuffer(gl.FRAMEBUFFER, previous);
     if (meterStatus !== gl.FRAMEBUFFER_COMPLETE) throw new Error("Footprint exposure framebuffer is incomplete");
+    this.meterBuffer = gl.createBuffer()!;
+    const previousPackBuffer = gl.getParameter(gl.PIXEL_PACK_BUFFER_BINDING);
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, this.meterBuffer);
+    gl.bufferData(gl.PIXEL_PACK_BUFFER, this.meterPixels.byteLength, gl.STREAM_READ);
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, previousPackBuffer);
     this.uploadPoints();
     this.uploadLines();
   }
@@ -384,20 +391,41 @@ export class FootprintDensityPass {
     const viewChanged = view.some((value, index) => value !== this.meteredView[index]);
     // A final zoom/pan frame may arrive within the metering cooldown. Keep
     // drawing until that final view has actually been metered.
-    if (viewChanged && now - this.lastMeter < 150) this.requestRedraw();
-    if (now - this.lastMeter >= 150) {
+    if (this.meterFence) {
+      const status = gl.clientWaitSync(this.meterFence, 0, 0);
+      if (status !== gl.TIMEOUT_EXPIRED) {
+        gl.deleteSync(this.meterFence);
+        this.meterFence = null;
+        // A data or mode change invalidates the pending sample.
+        if (status !== gl.WAIT_FAILED && Number.isFinite(this.lastMeter)) {
+          const previousPackBuffer = gl.getParameter(gl.PIXEL_PACK_BUFFER_BINDING);
+          gl.bindBuffer(gl.PIXEL_PACK_BUFFER, this.meterBuffer);
+          gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, this.meterPixels);
+          gl.bindBuffer(gl.PIXEL_PACK_BUFFER, previousPackBuffer);
+          this.targetExposure = footprintExposure(this.meterPixels);
+        }
+      }
+    }
+    const meterIntervalMs = 200;
+    if (!this.meterFence && now - this.lastMeter >= meterIntervalMs) {
       gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.framebuffer);
       gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.meterFramebuffer);
       gl.blitFramebuffer(0, 0, this.width, this.height, 0, 0, 128, 128, gl.COLOR_BUFFER_BIT, gl.NEAREST);
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.meterFramebuffer);
-      gl.readPixels(0, 0, 128, 128, gl.RGBA, gl.FLOAT, this.meterPixels);
-      this.targetExposure = footprintExposure(this.meterPixels);
+      const previousPackBuffer = gl.getParameter(gl.PIXEL_PACK_BUFFER_BINDING);
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, this.meterBuffer);
+      gl.readPixels(0, 0, 128, 128, gl.RGBA, gl.FLOAT, 0);
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, previousPackBuffer);
+      this.meterFence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+      gl.flush();
       this.lastMeter = now;
       this.meteredView = view;
     }
+    if (this.meterFence || (viewChanged && now - this.lastMeter < meterIntervalMs)) this.requestRedraw();
     const elapsed = this.lastFrame ? Math.min(100, now - this.lastFrame) : 0;
     this.lastFrame = now;
-    this.exposure += (this.targetExposure - this.exposure) * (1 - Math.exp(-elapsed / 450));
+    const exposureTimeConstantMs = 200;
+    this.exposure += (this.targetExposure - this.exposure) * (1 - Math.exp(-elapsed / exposureTimeConstantMs));
     if (Math.abs(this.targetExposure - this.exposure) > 0.005) this.requestRedraw();
     gl.bindFramebuffer(gl.FRAMEBUFFER, previous);
     gl.viewport(viewport[0], viewport[1], viewport[2], viewport[3]);
@@ -425,5 +453,8 @@ export class FootprintDensityPass {
     gl.deleteBuffer(this.lineBuffer); gl.deleteVertexArray(this.lineVao);
     gl.deleteTexture(this.texture); gl.deleteFramebuffer(this.framebuffer);
     gl.deleteTexture(this.meterTexture); gl.deleteFramebuffer(this.meterFramebuffer);
+    if (this.meterFence) gl.deleteSync(this.meterFence);
+    this.meterFence = null;
+    gl.deleteBuffer(this.meterBuffer);
   }
 }

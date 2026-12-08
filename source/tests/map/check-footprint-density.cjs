@@ -9,7 +9,7 @@ app.whenReady().then(async () => {
  const window = new BrowserWindow({show:false, webPreferences:{contextIsolation:true}});
  try {
   await window.loadURL('data:text/html,<html></html>');
-  const result = await window.webContents.executeJavaScript(`(() => {
+  const result = await window.webContents.executeJavaScript(`(async () => {
    const mod = {exports:{}};
    const color = {exports:{}};
    new Function('exports',${JSON.stringify(colorCode)})(color.exports);
@@ -96,9 +96,15 @@ app.whenReady().then(async () => {
    adapt=true;
    layer.setCoordinates([...Array.from({length:128},()=>0),0.5,0]);
    layer.exposure=0;
+   layer.targetExposure=0;
    renderOnce();
    const exposureBefore=readPixel(16,16);
    const sparseBefore=readPixel(24,16);
+   const targetBeforeReadback=layer.targetExposure;
+   for(let i=0;i<120 && layer.targetExposure===0;i++){
+     await new Promise(resolve=>setTimeout(resolve,8));
+     renderOnce();
+   }
    for(let i=0;i<45;i++)renderOnce();
    const exposureAfter=readPixel(16,16);
    const sparseAfter=readPixel(24,16);
@@ -149,7 +155,7 @@ app.whenReady().then(async () => {
    }
    return {
      binaryFirstFrame: {pointCount, upload, pixels},
-     sparseBefore,sparseAfter,exposureBefore,exposureAfter,settledExposure,finalViewRepaint,
+     sparseBefore,sparseAfter,exposureBefore,exposureAfter,targetBeforeReadback,settledExposure,finalViewRepaint,
      measured,expected,radii:[1,8,14].map(footprintRadius),
      lineMeasured,lineExpected,scaledLine,dprWidths,hiddenLine,revealedLine,outsideStroke,noPaths,restoredPoints,bent,bentOutside,
      restoredExpected:(()=>{const t=footprintTone(64);return [t.r,t.g,t.b,t.a];})(),singleBaseline:footprintIntensity(1),
@@ -204,6 +210,7 @@ app.whenReady().then(async () => {
   comparePixel(result.restoredPoints,result.restoredExpected,0.015,'points mode restore');
   assert.deepEqual(result.routeWidths,[0.7,1.4,2.4,2.4]);
   assert(result.exposureBefore[3]>0.9, 'dense reference must start bright');
+  assert.equal(result.targetBeforeReadback, 0, 'metering must not update the frame that submits readback');
   assert(result.exposureAfter[3]<0.7, 'GPU composite must actually darken after adaptation '+JSON.stringify(result));
   comparePixel(result.sparseAfter,result.sparseBefore,0.005,'sparse route visibility during adaptation');
   assert(result.sparseAfter[3]>=0.19,'isolated route must stay visible');
