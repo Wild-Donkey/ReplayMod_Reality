@@ -114,6 +114,29 @@ export class ResourceCache {
     });
   }
 
+  async readMapTile<T>(key: string): Promise<T | null> {
+    const file = this.file("maps", key);
+    const target = path.join(this.directory, file);
+    let value: T;
+    try {
+      // Map writes publish by atomic rename. A reader can use the last complete
+      // tile while cache indexing, writes and eviction run on the LRU queue.
+      value = deserialize(await readFile(target)) as T;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") console.warn(error);
+      return null;
+    }
+    void this.enqueue(async () => {
+      const entry = this.entries.get(file);
+      if (entry === undefined) return;
+      this.entries.delete(file);
+      this.entries.set(file, entry);
+      const now = this.nextUse() / 1000;
+      await utimes(target, now, now);
+    }).catch(console.warn);
+    return value;
+  }
+
   private async store(file: string, bytes: Uint8Array) {
     const target = path.join(this.directory, file);
     const temporary = `${target}.tmp`;

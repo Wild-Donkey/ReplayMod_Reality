@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { performance } from "node:perf_hooks";
 import { isTransitTileUrl } from "../shared/transitTiles";
 import type { ResourceCache } from "./storage/resourceCache";
 
@@ -6,6 +7,8 @@ type CachedResource = { at: number; data: Uint8Array };
 type FetchResource = (url: string, options: RequestInit) => Promise<Response>;
 type PendingResource = { controller: AbortController; promise: Promise<Uint8Array>; consumers: number; finished: boolean };
 type Download = { signal: AbortSignal; start: () => void; cancel: () => void };
+type SlowDownload = {resource: string; queue: string; queueMs: number; headersMs?: number; bodyMs?: number;
+  totalMs: number; status?: number; outcome: "completed" | "failed"};
 const CACHE_TTL = 7 * 86400_000;
 const MEMORY_BYTES = 64 * 1024 * 1024;
 
@@ -54,8 +57,10 @@ export class MapResources {
   private readonly basemapDownloads = new DownloadQueue(8);
   private readonly transitDownloads = new DownloadQueue(4);
   private readonly batchDownloads = new DownloadQueue(4);
+  private readonly refreshDownloads = new DownloadQueue(2);
 
-  constructor(private readonly cache: Pick<ResourceCache, "read" | "write" | "useRawFile">, private readonly fetchResource: FetchResource) {}
+  constructor(private readonly cache: Pick<ResourceCache, "readMapTile" | "write" | "useRawFile">,
+    private readonly fetchResource: FetchResource, private readonly onSlowDownload?: (timing: SlowDownload) => void) {}
 
   async load(rawUrl: string, direct = false, signal?: AbortSignal): Promise<Uint8Array> {
     const url = new URL(rawUrl);
@@ -134,7 +139,7 @@ export class MapResources {
   }
 
   private async readOrDownload(key: string, url: URL, transit: boolean, direct: boolean, signal: AbortSignal) {
-    const saved = await this.cache.read<CachedResource>("maps", key);
+    const saved = await this.cache.readMapTile<CachedResource>(key);
     signal.throwIfAborted();
     if (saved) {
       this.remember(key, saved);
@@ -147,7 +152,7 @@ export class MapResources {
 
   private refresh(key: string, url: URL, transit: boolean) {
     if (this.refreshes.has(key) || Date.now() < (this.retryAfter.get(key) ?? 0)) return;
-    const promise = this.downloadAndSave(key, url, transit, false, new AbortController().signal)
+    const promise = this.downloadAndSave(key, url, transit, false, new AbortController().signal, this.refreshDownloads)
       .then(() => { this.retryAfter.delete(key); })
       .catch(() => {
         if (this.memory.has(key)) this.retryAfter.set(key, Date.now() + 60_000);
@@ -156,13 +161,18 @@ export class MapResources {
     this.refreshes.set(key, promise);
   }
 
-  private async downloadAndSave(key: string, url: URL, transit: boolean, direct: boolean, signal: AbortSignal) {
-    const queue = direct ? this.batchDownloads : transit ? this.transitDownloads : this.basemapDownloads;
-    const data = await queue.run(signal, url.pathname.endsWith(".json"), async () => {
+  private async downloadAndSave(key: string, url: URL, transit: boolean, direct: boolean, signal: AbortSignal,
+    queue = direct ? this.batchDownloads : transit ? this.transitDownloads : this.basemapDownloads) {
+    const queuedAt = performance.now();
+    let startedAt: number | undefined, headersAt: number | undefined, status: number | undefined;
+    const download = queue.run(signal, url.pathname.endsWith(".json"), async () => {
+      startedAt = performance.now();
       const response = await this.fetchResource(url.href, {
         signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
         redirect: transit ? "error" : "follow",
       });
+      headersAt = performance.now();
+      status = response.status;
       // LOOM omits tiles with no transit service; cache those empty tiles too.
       if (transit && response.status === 404) {
         await response.body?.cancel();
@@ -173,6 +183,17 @@ export class MapResources {
         throw new Error(`地图请求失败 (${response.status})`);
       }
       return new Uint8Array(await response.arrayBuffer());
+    });
+    let completed = false;
+    const data = await download.then(bytes => { completed = true; return bytes; }).finally(() => {
+      const now = performance.now();
+      if (!this.onSlowDownload || signal.aborted || now - queuedAt < 1000) return;
+      this.onSlowDownload({resource: url.hostname + url.pathname,
+        queue: queue === this.refreshDownloads ? "refresh" : direct ? "terrain-batch" : transit ? "transit" : "basemap",
+        queueMs: Math.round((startedAt ?? now) - queuedAt),
+        headersMs: startedAt === undefined ? undefined : Math.round((headersAt ?? now) - startedAt),
+        bodyMs: headersAt === undefined ? undefined : Math.round(now - headersAt),
+        totalMs: Math.round(now - queuedAt), status, outcome: completed ? "completed" : "failed"});
     });
     signal.throwIfAborted();
     const value = { at: Date.now(), data };

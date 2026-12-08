@@ -286,7 +286,8 @@ ipcMain.handle("cache:buildings-write", (_event, source: string, batch: string) 
   const key = buildingCachePrefix(source) + createHash("sha256").update(batch).digest("hex");
   return resources.write("buildings", key, batch);
 });
-const mapResources = new MapResources(resources, (url, options) => net.fetch(url, options));
+const mapResources = new MapResources(resources, (url, options) => net.fetch(url, options),
+  process.env.REPLAYMOD_PERFORMANCE_DEBUG === "1" ? timing => console.info("[map-download]", JSON.stringify(timing)) : undefined);
 const mapConsumers = new Map<string, AbortController>();
 const timelineSessions = new Map<string, NativeTimelineMetrics>();
 const footprintSessions = new Map<number, { id: number; native: NativeFootprintLod }>();

@@ -33,7 +33,7 @@ function memoryDisk() {
   const values = new Map();
   return {
     values, reads: 0, writes: 0,
-    async read(_namespace, key) {this.reads++; return values.get(key) ?? null;},
+    async readMapTile(key) {this.reads++; return values.get(key) ?? null;},
     async write(_namespace, key, value) {this.writes++; values.set(key, value); return true;},
   };
 }
@@ -156,6 +156,66 @@ async function checkRefreshAndPersistence() {
   assert.equal(evictionCache.reads, reads + 1, 'Memory entry count is bounded and evicted tiles remain on disk');
 }
 
+async function checkRefreshIsolation() {
+  const cache = memoryDisk(), network = controlledNetwork();
+  const resources = new MapResources(cache, network.fetch);
+  const stale = Array.from({length: 8}, (_, index) => url('stale-' + index));
+  for (const address of stale) {
+    cache.values.set(key(address), {at: Date.now() - 8 * 86400_000, data: new Uint8Array([8])});
+  }
+  await Promise.all(stale.map(address => resources.load(address)));
+  assert.equal(network.started.length, 2, 'Background refresh uses two slots');
+  const fresh = url('visible-tile');
+  const visible = resources.load(fresh);
+  await tick();
+  assert(network.started.includes(fresh), 'A missing visible tile starts while stale refreshes are stalled');
+  network.complete(fresh);
+  assert.deepEqual([...await visible], [1, 2, 3]);
+  for (const address of stale) {
+    network.complete(address);
+    await tick();
+  }
+}
+
+async function checkSlowDownloadTiming() {
+  const timings = [];
+  const resources = new MapResources(memoryDisk(), async () => {
+    await new Promise(resolve => setTimeout(resolve, 1050));
+    return new Response(new Uint8Array([7]));
+  }, timing => timings.push(timing));
+  await resources.load(url('visible.mvt?key=private'));
+  assert.equal(timings.length, 1);
+  const [timing] = timings;
+  assert.equal(timing.resource, 'api.maptiler.com/tiles/v3/visible.mvt');
+  assert.equal(timing.queue, 'basemap');
+  assert.equal(timing.outcome, 'completed');
+  assert.equal(timing.status, 200);
+  assert(timing.headersMs >= 1000 && timing.totalMs >= 1000);
+}
+
+async function checkDiskIndexIsolation() {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'replay-map-index-'));
+  const migration = deferred();
+  let disk;
+  try {
+    const address = url('already-cached');
+    const writer = new ResourceCache(directory, 1024 * 1024, async () => {});
+    await writer.write('maps', key(address), {at: Date.now(), data: new Uint8Array([5])});
+    await writer.drain();
+    disk = new ResourceCache(directory, 1024 * 1024, () => migration.promise);
+    const resources = new MapResources(disk, async () => {throw Error('Cached tile must be read from disk');});
+    const tile = await Promise.race([
+      resources.load(address),
+      new Promise((_, reject) => {const timeout = setTimeout(() => reject(Error('Tile waited for indexing')), 1000); timeout.unref();}),
+    ]);
+    assert.deepEqual([...tile], [5]);
+  } finally {
+    migration.resolve();
+    await disk?.drain();
+    fs.rmSync(directory, {recursive: true, force: true});
+  }
+}
+
 async function checkFlightTerrainFile() {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'replay-flight-terrain-'));
   try {
@@ -195,13 +255,13 @@ async function benchmarkReuse() {
     for (const address of urls) await disk.write('maps', key(address), {at: Date.now(), data: new Uint8Array(64 * 1024)});
     let reads = 0;
     const resources = new MapResources({
-      read: (...args) => {reads++; return disk.read(...args);},
+      readMapTile: tile => {reads++; return disk.readMapTile(tile);},
       write: (...args) => disk.write(...args),
     }, async () => {throw Error('Warm cache must not download');});
     await Promise.all(urls.map(address => resources.load(address)));
     const repeated = [...urls, ...urls, ...urls];
     const before = performance.now();
-    await Promise.all(repeated.map(address => disk.read('maps', key(address))));
+    await Promise.all(repeated.map(address => disk.readMapTile(key(address))));
     const diskMs = performance.now() - before;
     const warm = performance.now();
     await Promise.all(repeated.map(address => resources.load(address)));
@@ -216,6 +276,9 @@ async function benchmarkReuse() {
   await checkSharing();
   await checkQueues();
   await checkRefreshAndPersistence();
+  await checkRefreshIsolation();
+  await checkSlowDownloadTiming();
+  await checkDiskIndexIsolation();
   await checkFlightTerrainFile();
   await benchmarkReuse();
   console.log('Map resources passed: memory reuse, shared consumers, active/queued cancellation, provider isolation, stale refresh, nonblocking writes and bounded LRU.');
