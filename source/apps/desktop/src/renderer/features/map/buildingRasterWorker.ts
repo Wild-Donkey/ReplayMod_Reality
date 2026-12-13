@@ -1,7 +1,7 @@
 import type { Position } from "geojson";
 import { worldPoint } from "./elevationRange";
 import { BUILDING_RASTER_SIZE, type BuildingFootprint, type BuildingTile, type BuildingRasterJob, type BuildingRasterReply } from "./buildingRasterData";
-import { BUILDING_MIN_ZOOM } from "./basemapStyle";
+import { BUILDING_MIN_ZOOM } from "../../../shared/basemapStyle";
 
 interface Shape {
   rings: Array<Array<{x: number; y: number}>>;

@@ -66,7 +66,7 @@ export async function findHardwareCompositeEncoder(
   return null;
 }
 
-function hardwareArguments(codec: CompositeCodec, backend: CompositeHardwareBackend, bitrate: number, quality?: number) {
+export function hardwareArguments(codec: CompositeCodec, backend: CompositeHardwareBackend, bitrate: number, quality?: number) {
   const args = ["-c:v", `${codec}_${backend}`, "-pix_fmt", "nv12"];
   if (backend === "videotoolbox") {
     args.push("-allow_sw", "0");

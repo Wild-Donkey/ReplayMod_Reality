@@ -1,6 +1,6 @@
 const fs=require('node:fs'),vm=require('node:vm'),ts=require('typescript'),assert=require('node:assert/strict');
 const mod={exports:{}};
-vm.runInNewContext(ts.transpileModule(fs.readFileSync('apps/desktop/src/renderer/features/map/basemapStyle.ts','utf8'),{
+vm.runInNewContext(ts.transpileModule(fs.readFileSync('apps/desktop/src/shared/basemapStyle.ts','utf8'),{
   compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}
 }).outputText,{exports:mod.exports});
 const {BUILDING_HEIGHT_SCALE,ROAD_OPACITY_SCALE,isRoadLayer,buildingOpacity,styleRoadLayers,hideRoadLayers,addElevationBuildings,addCompositeRoadLayers}=mod.exports;
@@ -17,6 +17,57 @@ const layers=[
   {id:'City label',type:'symbol',source:'planet','source-layer':'place'},
 ];
 const map={getStyle:()=>({layers}),setPaintProperty:(id,key,value)=>paints.set(`${id}:${key}`,value),setLayoutProperty:(id,key,value)=>layouts.set(`${id}:${key}`,value),getLayer:()=>undefined,addLayer:(layer,before)=>added.push({layer,before})};
+const native={exports:{}};
+const elevation={exports:{}};
+vm.runInNewContext(ts.transpileModule(fs.readFileSync('apps/desktop/src/shared/elevationSource.ts','utf8'),{
+  compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}
+}).outputText,{exports:elevation.exports});
+const photoStyle={exports:{}};
+vm.runInNewContext(ts.transpileModule(fs.readFileSync('apps/desktop/src/shared/mapPhotoStyle.ts','utf8'),{
+  compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}
+}).outputText,{exports:photoStyle.exports});
+vm.runInNewContext(ts.transpileModule(fs.readFileSync('apps/desktop/src/shared/nativeMapStyle.ts','utf8'),{
+  compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}
+}).outputText,{exports:native.exports,require:id=>({'./basemapStyle':mod.exports,'./elevationSource':elevation.exports,'./mapPhotoStyle':photoStyle.exports})[id]});
+const {nativeBasemapStyle}=native.exports;
+const offline = native.exports.styleWithNativeFootprints(native.exports.styleWithAnnotations(
+  native.exports.offlineNativeBasemapStyle, {type:'FeatureCollection',features:[]}));
+assert.equal(offline.layers[0].type, 'background');
+assert.equal(offline.sources['replaymod-footprints'].type, 'geojson');
+assert.equal(offline.sources['replaymod-annotations'].type, 'geojson');
+assert.equal(Object.keys(offline.sources).length, 2);
+const provider={version:8,sources:{planet:{type:'vector',tiles:[]}},layers};
+const localization={exports:{}};
+vm.runInNewContext(ts.transpileModule(fs.readFileSync('apps/desktop/src/shared/mapLanguage.ts','utf8'),{
+  compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}
+}).outputText,{exports:localization.exports});
+const label={...layers[3],layout:{'text-field':['get','name']}};
+const labelStyle={...provider,layers:[label]};
+const translate=(language, locale)=> JSON.stringify(localization.exports.mapStyleWithLanguage(labelStyle,language,locale).layers[0].layout['text-field']);
+assert.equal(translate('auto','zh-CN'),translate('zh','en-US'));
+assert.equal(translate('auto','en-US'),translate('en','zh-CN'));
+assert(translate('en','zh-CN').includes('name:en'));
+assert.equal(translate('local','en-US'),JSON.stringify(['get','name']));
+assert.equal(label.layout['text-field'][1],'name');
+const enabled=nativeBasemapStyle(provider,{roads:true,buildings:true,elevation:true},'fixture');
+assert.equal(enabled.layers.find(layer=>layer.id==='Road motorway').layout.visibility,'none');
+assert.equal(enabled.layers.find(layer=>layer.id==='road-composite-1').paint['line-opacity'],ROAD_OPACITY_SCALE);
+assert.equal(enabled.layers.find(layer=>layer.id==='elevation-buildings').paint['fill-opacity'],buildingOpacity);
+const relief=enabled.layers.find(layer=>layer.id==='replaymod-land-elevation');
+assert.equal(relief.type,'color-relief');
+assert.equal(relief.paint['color-relief-color'][2][0],'elevation');
+assert.equal(enabled.sources[relief.source].encoding,'mapbox');
+const ocean=enabled.layers.find(layer=>layer.id==='replaymod-ocean-depth');
+assert.equal(ocean['source-layer'],'contour');
+assert.equal(enabled.sources[ocean.source].type,'vector');
+const water={id:'Water',type:'fill',source:'planet','source-layer':'water'};
+const coastal=nativeBasemapStyle({...provider,layers:[water,...layers]},{roads:true,buildings:true,elevation:true},'fixture');
+assert.equal(coastal.layers[coastal.layers.findIndex(layer=>layer.id===water.id)+1].id,ocean.id);
+const disabled=nativeBasemapStyle(provider,{roads:false,buildings:false,elevation:false},'fixture');
+assert.equal(disabled.layers.length,layers.length);
+assert.equal(disabled.layers.find(layer=>layer.id==='Building').layout.visibility,'none');
+assert.equal(disabled.layers.find(layer=>layer.id==='Road motorway').layout.visibility,'none');
+assert.equal(layers[0].layout,undefined);
 styleRoadLayers(map);
 assert.equal(paints.get('Road motorway:line-color'),'#ffffff');
 assert(paints.get('Road motorway:line-opacity')<0.5);

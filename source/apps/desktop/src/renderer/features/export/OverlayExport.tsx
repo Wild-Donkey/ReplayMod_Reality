@@ -1,3 +1,4 @@
+import type {MapLanguage} from "../../../shared/settings";
 import { normalizeLongitudeDelta } from "../../shared/geography";
 import {createPublicBasemap, publicBasemapStyle} from "../map/PublicBasemap";
 import {composeNavigationFrame, FrameRenderError, waitNavigationFrame as waitForNavigationFrame} from "./NavigationFrame";
@@ -11,6 +12,7 @@ import { videoTimeBounds } from "./VideoPreview";
 import { renderOfflineFrames } from "../../render-engine/export/OfflineFramePump";
 import { useCachedState, cachedMapRequest } from "../../shared/cache";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {getHDRState, watchDisplayHDR} from "../../shared/displayHDR";
 import { createPortal } from "react-dom";
 import maplibregl from "maplibre-gl";
 import type { PointDataset, TimeBounds } from "../../../../../../packages/data/src";
@@ -35,7 +37,7 @@ interface ExportSettings {
   showMap: boolean;
   followSource: boolean;
   encodingPreset?: keyof typeof encodingPresets;
-  format?: "h264" | "hevc" | "transparent";
+  format?: "h264" | "hevc" | "hdr10" | "transparent";
   encoder?: "auto" | "software" | "gpu" | "gpu-amf";
 }
 
@@ -49,6 +51,7 @@ const formatBytes = (bytes: number) => {
   if (bytes >= 1_000_000) return `${(bytes / 1_000_000).toFixed(1)} MB`;
   return `${(bytes / 1_000).toFixed(1)} KB`;
 };
+const hardwareNames = {videotoolbox: "VideoToolbox", nvenc: "NVENC", qsv: "Quick Sync", amf: "AMF"};
 const encodingPresets = {
   quality: {label: "高质量（较慢）", cpuUsed: 2},
   balanced: {label: "平衡", cpuUsed: 4},
@@ -60,13 +63,18 @@ const crfPresets = [
   {value: 36, label: "较小体积", h264: 28, hevc: 31, hardware: 55},
 ];
 const crfForFormat = (preset: typeof crfPresets[number], format: NonNullable<ExportSettings["format"]>) =>
-  format === "transparent" ? preset.value : preset[format];
+  format === "transparent" ? preset.value : preset[format === "hdr10" ? "hevc" : format];
 
-export function OverlayExport({ dataset, movementDataset, range, apiKey, scene, source = null, mediaOffsetMs = 0, active = true, previewContainer = null, previewTime = null, prepareExportDataset }: { dataset: PointDataset; movementDataset: PointDataset; range: TimeBounds; apiKey: string; scene: ReplayScene; source?: MediaSource|null; mediaOffsetMs?: number; active?: boolean; previewContainer?: HTMLDivElement|null; previewTime?: number|null; prepareExportDataset?: (sampleRateHz: number, signal: AbortSignal) => Promise<PointDataset|undefined> }) {
+export function OverlayExport({ dataset, movementDataset, range, apiKey, mapLanguage, scene, source = null, mediaOffsetMs = 0, active = true, previewContainer = null, previewTime = null, prepareExportDataset }: { dataset: PointDataset; movementDataset: PointDataset; range: TimeBounds; apiKey: string; mapLanguage: MapLanguage; scene: ReplayScene; source?: MediaSource|null; mediaOffsetMs?: number; active?: boolean; previewContainer?: HTMLDivElement|null; previewTime?: number|null; prepareExportDataset?: (sampleRateHz: number, signal: AbortSignal) => Promise<PointDataset|undefined> }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const timelineMetrics = useTimelineMetricClient(dataset);
   const previewMetricKey = useRef(Symbol());
   const navigationContainerRef = useRef<HTMLDivElement>(null);
+  const nativeCanvasRef = useRef<HTMLCanvasElement>(null);
+  const hudCanvasRef = useRef<HTMLCanvasElement>(null);
+  const nativeHudRef = useRef<{id: string; ready: boolean} | null>(null);
+  const nativePreviewRef = useRef<{id: string; ready: boolean; headroom: number; waitForFirstFrame: () => void} | null>(null);
+  const nativeMinimapFrameRef = useRef<HTMLDivElement>(null);
   const publicMapRef = useRef<ReturnType<typeof createPublicBasemap> | null>(null);
   const mapFailureRef = useRef<string | null>(null);
   const trailRef = useRef<TrailPoint[]>([]);
@@ -88,6 +96,7 @@ export function OverlayExport({ dataset, movementDataset, range, apiKey, scene, 
     if (gpuSessionRef.current) void window.replaymod?.cancelGpuExport(gpuSessionRef.current).catch(() => {});
   }, []);
   const [settings, setSettings] = useCachedState<ExportSettings>("export-settings", { width: 1920, height: 1080, fps: 30, bitrate: 12, showStats: true, showMap: true, followSource: false });
+  const wantsPreviewHud = settings.showStats || settings.showMap;
   const [mediaHeading, setMediaHeading] = useState<{source: MediaSource; times: Float64Array; headings: Float64Array} | null>(null);
   useEffect(() => {
     if (!source || !window.replaymod?.loadMediaHeading) return;
@@ -100,6 +109,7 @@ export function OverlayExport({ dataset, movementDataset, range, apiKey, scene, 
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isMapReady, setIsMapReady] = useState(false);
   const [mapFailure, setMapFailure] = useState<string | null>(null);
+  const [nativePreviewFailed, setNativePreviewFailed] = useState(false);
   const [progress, setProgress] = useState<number | null>(null);
   const [activeEncoder, setActiveEncoder] = useState<string | null>(null);
   const [estimating, setEstimating] = useState(false);
@@ -108,6 +118,7 @@ export function OverlayExport({ dataset, movementDataset, range, apiKey, scene, 
   const previewRef = useRef({dataset, range, settings, progress, active, previewTime});
   previewRef.current = {dataset, range, settings, progress, active, previewTime};
   const format = settings.format ?? "h264";
+  const hdr10 = format === "hdr10";
   const composite = format !== "transparent";
   const platform = window.replaymod?.platform;
   const hardwareAvailable = composite && (platform === "darwin" || platform === "win32");
@@ -115,8 +126,10 @@ export function OverlayExport({ dataset, movementDataset, range, apiKey, scene, 
   const gpuAvailable = format === "h264" && window.replaymod?.gpuExportAvailable === true;
   const amfAvailable = gpuAvailable && window.replaymod?.amfGpuExportAvailable === true;
   const amfSelected = amfAvailable && settings.encoder === "gpu-amf";
-  const gpuSelected = amfSelected || gpuAvailable && settings.encoder === "gpu";
+  const gpuSelected = hdr10 || amfSelected || gpuAvailable && settings.encoder === "gpu";
   const sourceBounds = videoTimeBounds(source);
+  const previewTrailStart = Math.min(range[0], sourceBounds ? sourceBounds[0] + mediaOffsetMs : dataset.timeBounds[0]);
+  const previewTrailEnd = Math.max(range[1], sourceBounds ? sourceBounds[1] + mediaOffsetMs : dataset.timeBounds[1]);
   const headingStart = sourceBounds ? sourceBounds[0] + mediaOffsetMs : undefined;
   const calibratedHeading = useMemo(() => mediaHeading && mediaHeading.source === source && headingStart !== undefined
     ? calibrateMediaHeading(movementDataset, mediaHeading.times, mediaHeading.headings, headingStart) : null,
@@ -129,6 +142,9 @@ export function OverlayExport({ dataset, movementDataset, range, apiKey, scene, 
     ? Math.min(range[1], sourceStart + sourceDuration * 1000) : range[1];
   const duration = composite && sourceStart === null ? 0 : Math.max(0, (exportEnd - exportStart) / 1000);
   const sourceVideo = source?.tracks.find(track => track.kind === "video");
+  const hdr10Available = window.replaymod?.gpuExportAvailable === true;
+  const hdr10MapAvailable = window.replaymod?.softwareNativeMapExportAvailable === true;
+  const hdr10Ready = hdr10Available && sourceVideo?.hdr10 === true && (!settings.showMap || hdr10MapAvailable);
   const sourceSettings = sourceVideo?.width && sourceVideo.height ? {
     width: sourceVideo.width,
     height: sourceVideo.height,
@@ -136,19 +152,37 @@ export function OverlayExport({ dataset, movementDataset, range, apiKey, scene, 
     bitrate: nearestBitrate(sourceVideo.bitrate),
   } : null;
   const exportSize = gpuSelected && sourceSettings ? sourceSettings : settings;
-  const canStart = duration > 0 && (gpuSelected
-    ? sourceSettings !== null && (!settings.showMap || Boolean(window.replaymod?.settings.maptilerApiKey))
-    : !settings.showMap || isMapReady);
   const useConstantQuality = !gpuSelected && (settings.rateControl === "quality" || (settings.rateControl === undefined && !settings.followSource));
   const encodingPreset = settings.encodingPreset ?? (!composite && useConstantQuality ? "quality" : "balanced");
   const quality = crfPresets.find(preset => preset.value === settings.crf) ?? crfPresets[1];
   const crf = crfForFormat(quality, format);
   const targetBitrate = Math.round(settings.bitrate * 1_000_000);
-  const autoAmf = amfAvailable && (settings.encoder === "auto" || settings.encoder === undefined) &&
+  const autoNativeEligible = gpuAvailable && (settings.encoder === "auto" || settings.encoder === undefined) &&
     !useConstantQuality && targetBitrate >= 100_000 && targetBitrate <= 200_000_000 &&
     (sourceVideo?.codec === "h264" || sourceVideo?.codec === "hevc") && sourceSettings !== null &&
-    exportSize.width === sourceSettings.width && exportSize.height === sourceSettings.height &&
-    (!settings.showMap || Boolean(window.replaymod?.settings.maptilerApiKey));
+    exportSize.width === sourceSettings.width && exportSize.height === sourceSettings.height;
+  const autoAmf = autoNativeEligible && amfAvailable &&
+    (!settings.showMap || window.replaymod?.amfNativeMapExportAvailable === true);
+  const autoNative = autoNativeEligible && (autoAmf || !settings.showMap || window.replaymod?.nativeMapExportAvailable === true);
+  const ffmpegNative = composite && !gpuSelected && window.replaymod?.gpuExportAvailable === true &&
+    sourceSettings !== null && (sourceVideo?.codec === "h264" || sourceVideo?.codec === "hevc") &&
+    exportSize.width % 2 === 0 && exportSize.height % 2 === 0 && (useConstantQuality || targetBitrate >= 100_000 && targetBitrate <= 200_000_000) &&
+    (!settings.showMap || window.replaymod.softwareNativeMapExportAvailable);
+  const transparentNative = !composite && window.replaymod?.gpuExportAvailable === true &&
+    exportSize.width % 2 === 0 && exportSize.height % 2 === 0 &&
+    (useConstantQuality || targetBitrate >= 100_000 && targetBitrate <= 200_000_000) &&
+    (!settings.showMap || window.replaymod.softwareNativeMapExportAvailable);
+  const nativeMinimap = hdr10 && hdr10Ready || ffmpegNative || transparentNative || autoNative || (gpuSelected && (amfSelected
+    ? window.replaymod?.amfNativeMapExportAvailable : window.replaymod?.nativeMapExportAvailable));
+  const nativePreviewAvailable = window.replaymod?.softwareNativeMapExportAvailable === true && Boolean(window.replayMapTexture?.receive);
+  const browserExportMap = !gpuSelected && (!nativeMinimap || dataset.nativeDatasetId === undefined);
+  const needsBrowserExportMap = browserExportMap &&
+    (isSettingsOpen || progress !== null || startingExportRef.current);
+  const needsBrowserMap = settings.showMap && (!nativePreviewAvailable || nativePreviewFailed || needsBrowserExportMap);
+  const canStart = duration > 0 && (hdr10 ? hdr10Ready && sourceSettings !== null : settings.showMap && browserExportMap ? isMapReady :
+    transparentNative || (gpuSelected || autoNative || ffmpegNative
+    ? sourceSettings !== null && (!settings.showMap || nativeMinimap || Boolean(window.replaymod?.settings.maptilerApiKey))
+    : !settings.showMap || isMapReady));
   const currentSample = sampleEstimate?.dataset === dataset && sampleEstimate.range === range && sampleEstimate.settings === settings
     && sampleEstimate.source === source && sampleEstimate.mediaOffsetMs === mediaOffsetMs
     ? sampleEstimate.bytes : null;
@@ -162,13 +196,17 @@ export function OverlayExport({ dataset, movementDataset, range, apiKey, scene, 
   });
   useEffect(() => cancelActiveExport, [dataset, range, settings, source, mediaOffsetMs, cancelActiveExport]);
 
-  const updateNavigationMap = (dataset: PointDataset, timestamp: number, value: ReturnType<typeof sample>, useBasemap = true, moveCamera = true) => {
+  const updateNavigationMap = (dataset: PointDataset, timestamp: number, value: ReturnType<typeof sample>, useBasemap = true, moveCamera = true, renderTrail = true) => {
     const map = useBasemap ? navigationMapRef.current : null;
-    const trail = sampleTrail(dataset, timestamp, value);
     const zoom = 16.8 - Math.min(value.speed, 140) / 42;
+    if (moveCamera) {
+      map?.jumpTo({center: [value.longitude, value.latitude], bearing: value.course, zoom});
+      map?.triggerRepaint();
+    }
+    if (!renderTrail) return;
+    const trail = sampleTrail(dataset, timestamp, value);
     const center = maplibregl.MercatorCoordinate.fromLngLat([value.longitude, value.latitude]);
     const worldSize = 512 * 2 ** zoom;
-    if (moveCamera) map?.jumpTo({ center: [value.longitude, value.latitude], bearing: value.course, zoom });
     const angle = value.course * Math.PI / 180;
     const cos = Math.cos(angle), sin = Math.sin(angle);
     trailRef.current = trail.map(({time, longitude, latitude}) => {
@@ -182,7 +220,6 @@ export function OverlayExport({ dataset, movementDataset, range, apiKey, scene, 
       return {x: MINIMAP_SIZE / 2 + x * cos + y * sin,
         y: MINIMAP_SIZE / 2 - x * sin + y * cos, time};
     });
-    if (moveCamera) map?.triggerRepaint();
   };
 
   const navigationCanvas = (showTrajectory: boolean, useBasemap = true) => {
@@ -193,6 +230,16 @@ export function OverlayExport({ dataset, movementDataset, range, apiKey, scene, 
 
   const waitNavigationFrame = (map: maplibregl.Map, signal: AbortSignal, immediate = false) =>
     waitForNavigationFrame(map, publicMapRef.current, () => mapFailureRef.current, signal, immediate);
+
+  const syncNativeMinimapHDR = (visible: boolean) => {
+    const native = nativePreviewRef.current;
+    const {active, headroom} = getHDRState();
+    const next = visible && active ? Math.max(1, Math.min(16, headroom)) : 1;
+    if (native && native.headroom !== next) {
+      native.headroom = next;
+      window.replaymod?.setNativeMapHDRHeadroom(native.id, next);
+    }
+  };
 
   const requestPreview = async () => {
     const frame = previewRef.current;
@@ -223,21 +270,65 @@ export function OverlayExport({ dataset, movementDataset, range, apiKey, scene, 
         value.course = sampleCourse(movementDataset, timestamp);
         value.bearing = headingAt(timestamp) ?? value.course;
       }
+      const hud = nativeHudRef.current;
+      const showTrail = scene.current.visibility.trajectory;
+      const zoom = 16.8 - Math.min(value.speed, 140) / 42;
+      if (hud && hudCanvasRef.current) {
+        const {speed, altitude, grade, bearing, course} = value;
+        hudCanvasRef.current.style.visibility = covered && hud.ready ? "visible" : "hidden";
+        window.replaymod?.updateNativeHud(hud.id, covered ? {
+          timestamp, stats: frame.settings.showStats ? {speed, altitude, grade} : undefined,
+          compass: frame.settings.showMap ? {bearing, course} : undefined,
+          trail: frame.settings.showMap && showTrail ? {longitude: value.longitude, latitude: value.latitude, zoom} : undefined,
+        } : null);
+      }
+      const appearance = hud?.ready ? {...frame.settings, showStats: false, nativeCompass: true} : frame.settings;
       const map = navigationMapRef.current;
+      const nativeCanvas = nativeCanvasRef.current;
+      const showNativeLayers = (visible: boolean) => {
+        if (nativeMinimapFrameRef.current) nativeMinimapFrameRef.current.style.opacity = visible ? "1" : "0";
+        if (nativeCanvas) nativeCanvas.style.visibility = visible ? "visible" : "hidden";
+        if (canvas) canvas.style.visibility = visible ? "hidden" : "visible";
+        syncNativeMinimapHDR(visible);
+      };
       previewMapCleanup.current?.();
       previewMapCleanup.current = null;
       if (!frame.settings.showMap || !covered) {
-        drawOverlay(context, covered, timestamp, frame.settings, null, value);
+        showNativeLayers(false);
+        drawOverlay(context, covered, timestamp, appearance, null, value);
         return;
       }
-      updateNavigationMap(frame.dataset, timestamp, value, false);
-      drawOverlay(context, true, timestamp, frame.settings, navigationCanvas(scene.current.visibility.trajectory, false), value);
+      const drawLegacyTrail = showTrail && !hud?.ready;
+      if (drawLegacyTrail) updateNavigationMap(frame.dataset, timestamp, value, false);
+      const native = nativePreviewRef.current;
+      if (native && nativeCanvas) {
+        const paintNative = () => {
+          if (!canDraw() || nativePreviewRef.current !== native) return;
+          const direct = Boolean(previewContainer && native.ready && hud?.ready);
+          showNativeLayers(direct);
+          if (direct) return;
+          const surface = navigationSurfaceRef.current ?? (navigationSurfaceRef.current = document.createElement("canvas"));
+          const trail = drawLegacyTrail ? trailRef.current : undefined;
+          drawOverlay(context, true, timestamp, appearance,
+            composeNavigationFrame(surface, null, null, trail, native.ready ? nativeCanvas : undefined), value);
+        };
+        if (!native.ready || !hud?.ready) {
+          nativeCanvas.addEventListener("native-map-frame", paintNative);
+          previewMapCleanup.current = () => nativeCanvas.removeEventListener("native-map-frame", paintNative);
+        }
+        paintNative();
+        native.waitForFirstFrame();
+        window.replaymod?.moveNativeMap(native.id, [value.longitude, value.latitude, zoom, value.course, 0]);
+        return;
+      }
+      showNativeLayers(false);
+      drawOverlay(context, true, timestamp, appearance, navigationCanvas(drawLegacyTrail, false), value);
       if (!map || !publicMapRef.current) return;
       const pixelRatio = frame.settings.width / 1920;
       if (map.getPixelRatio() !== pixelRatio) map.setPixelRatio(pixelRatio);
-      updateNavigationMap(frame.dataset, timestamp, value);
+      updateNavigationMap(frame.dataset, timestamp, value, true, true, drawLegacyTrail);
       const paintMap = () => {
-        if (canDraw()) drawOverlay(context, true, timestamp, frame.settings, navigationCanvas(scene.current.visibility.trajectory), value);
+        if (canDraw()) drawOverlay(context, true, timestamp, appearance, navigationCanvas(drawLegacyTrail), value);
       };
       map.on("render", paintMap);
       previewMapCleanup.current = () => { map.off("render", paintMap); };
@@ -252,8 +343,141 @@ export function OverlayExport({ dataset, movementDataset, range, apiKey, scene, 
   requestPreviewRef.current = requestPreview;
 
   useEffect(() => {
+    const bridge = window.replaymod;
+    const canvas = hudCanvasRef.current;
+    if (!active || !wantsPreviewHud || progress !== null || !canvas || !bridge?.openNativeHud || !window.replayMapTexture?.receive()) return;
+    const id = `replay-hud-${crypto.randomUUID()}`;
+    const hud = {id, ready: false};
+    let current = true;
+    canvas.id = id;
+    canvas.style.visibility = "hidden";
+    const received = () => {
+      if (nativeHudRef.current !== hud || hud.ready) return;
+      hud.ready = true;
+      void requestPreviewRef.current();
+    };
+    const failed = () => {
+      if (nativeHudRef.current !== hud) return;
+      nativeHudRef.current = null;
+      canvas.style.visibility = "hidden";
+      void requestPreviewRef.current();
+    };
+    canvas.addEventListener("native-map-frame", received);
+    canvas.addEventListener("native-map-failed", failed);
+    let trajectoryVisible = scene.current.visibility.trajectory;
+    const unsubscribe = scene.subscribe(({visibility}) => {
+      if (trajectoryVisible === visibility.trajectory) return;
+      trajectoryVisible = visibility.trajectory;
+      void requestPreviewRef.current();
+    });
+    const clipped = clipOverlayDataset(dataset, previewTrailStart - 61_000, previewTrailEnd + 2_000);
+    const trajectory = {timelineTimestamps: clipped.timelineTimestamps, timelineCoordinates: clipped.timelineCoordinates,
+      processedMotion: clipped.processedMotion};
+    void bridge.openNativeHud(id, trajectory).then(available => {
+      if (!current || !available) return;
+      nativeHudRef.current = hud;
+      void requestPreviewRef.current();
+    }).catch(error => { if (current) console.warn("Native instrument preview unavailable", error); });
+    return () => {
+      current = false;
+      unsubscribe();
+      if (nativeHudRef.current === hud) nativeHudRef.current = null;
+      canvas.style.visibility = "hidden";
+      canvas.removeEventListener("native-map-frame", received);
+      canvas.removeEventListener("native-map-failed", failed);
+      bridge.closeNativeHud(id);
+    };
+  }, [active, dataset, scene, previewTrailStart, previewTrailEnd, previewContainer, progress !== null, wantsPreviewHud, settings.width, settings.height]);
+
+  useEffect(() => {
+    const bridge = window.replaymod;
+    const canvas = nativeCanvasRef.current;
+    if (!nativePreviewAvailable || !active || !settings.showMap || progress !== null || !canvas ||
+        !bridge?.openNativeMap || !window.replayMapTexture?.receive()) return;
+    let id: string | undefined;
+    let firstFrameTimeout: ReturnType<typeof setTimeout> | undefined;
+    let previous = scene.current;
+    const annotationsFor = ({visibility, annotationGeometry}: ReplayScene["current"]) => visibility.annotations
+      ? committedAnnotationGeometry(annotationGeometry) : {type: "FeatureCollection" as const, features: []};
+    const failed = () => {
+      if (!id) return;
+      clearTimeout(firstFrameTimeout);
+      bridge.closeNativeMap(id);
+      id = undefined;
+      nativePreviewRef.current = null;
+      setNativePreviewFailed(true);
+      delete canvas.dataset.nativeMinimap;
+      canvas.style.visibility = "hidden";
+      void requestPreviewRef.current();
+    };
+    const received = () => {
+      const preview = nativePreviewRef.current;
+      if (preview && preview.id === id) {
+        clearTimeout(firstFrameTimeout);
+        preview.ready = true;
+        canvas.dataset.nativeMinimap = "ready";
+      }
+    };
+    const open = () => {
+      if (id) bridge.closeNativeMap(id);
+      nativePreviewRef.current = null;
+      const nextId = `replay-map-${crypto.randomUUID()}`;
+      id = nextId;
+      setNativePreviewFailed(false);
+      canvas.id = nextId;
+      delete canvas.dataset.nativeMinimap;
+      const snapshot = scene.current;
+      void bridge.openNativeMap(nextId, MINIMAP_SIZE, MINIMAP_SIZE, snapshot.visibility, annotationsFor(snapshot), true).then(available => {
+        if (nextId !== id) return;
+        if (!available) { failed(); return; }
+        const preview = {id: nextId, ready: false, headroom: 1, waitForFirstFrame() {
+          if (!preview.ready && firstFrameTimeout === undefined) firstFrameTimeout = setTimeout(failed, 20_000);
+        }};
+        nativePreviewRef.current = preview;
+        const {visibility} = scene.current;
+        if (visibility.roads !== snapshot.visibility.roads || visibility.buildings !== snapshot.visibility.buildings ||
+            visibility.elevation !== snapshot.visibility.elevation) bridge.setNativeMapBasemapVisibility(nextId, visibility);
+        if (snapshot.annotationGeometry !== scene.current.annotationGeometry || snapshot.visibility.annotations !== scene.current.visibility.annotations) {
+          bridge.updateNativeMapAnnotations(nextId, annotationsFor(scene.current));
+        }
+        void requestPreviewRef.current();
+      }).catch(error => {
+        if (nextId !== id) return;
+        console.warn("Native preview map unavailable", error);
+        failed();
+      });
+    };
+    canvas.addEventListener("native-map-frame", received);
+    canvas.addEventListener("native-map-failed", failed);
+    const unsubscribe = scene.subscribe(snapshot => {
+      const old = previous;
+      previous = snapshot;
+      if (!id || nativePreviewRef.current?.id !== id) return;
+      if (snapshot.visibility.roads !== old.visibility.roads || snapshot.visibility.buildings !== old.visibility.buildings ||
+          snapshot.visibility.elevation !== old.visibility.elevation) bridge.setNativeMapBasemapVisibility(id, snapshot.visibility);
+      if (snapshot.annotationGeometry !== old.annotationGeometry ||
+          snapshot.visibility.annotations !== old.visibility.annotations) bridge.updateNativeMapAnnotations(id, annotationsFor(snapshot));
+    });
+    const stopWatchingHDR = watchDisplayHDR(() => syncNativeMinimapHDR(nativeMinimapFrameRef.current?.style.opacity === "1"));
+    open();
+    return () => {
+      unsubscribe();
+      stopWatchingHDR();
+      clearTimeout(firstFrameTimeout);
+      if (id) bridge.closeNativeMap(id);
+      id = undefined;
+      nativePreviewRef.current = null;
+      delete canvas.dataset.nativeMinimap;
+      canvas.style.visibility = "hidden";
+      if (nativeMinimapFrameRef.current) nativeMinimapFrameRef.current.style.opacity = "0";
+      canvas.removeEventListener("native-map-frame", received);
+      canvas.removeEventListener("native-map-failed", failed);
+    };
+  }, [active, apiKey, mapLanguage, nativePreviewAvailable, previewContainer, progress !== null, scene, settings.showMap]);
+
+  useEffect(() => {
     const container = navigationContainerRef.current;
-    if (!container || !apiKey) return;
+    if (!container || !apiKey || !active || !needsBrowserMap) return;
     const controller = new AbortController();
     let redrawTimer: ReturnType<typeof setInterval> | undefined;
     const reportFailure = (message: string | null) => {
@@ -280,7 +504,7 @@ export function OverlayExport({ dataset, movementDataset, range, apiKey, scene, 
     map.on("error",event=>reportFailure(event.error?.message ?? "地图资源加载失败"));
     map.once("style.load", () => {
       const publicMap=createPublicBasemap(map,apiKey,controller.signal,{
-        language:window.replaymod?.settings.mapLanguage ?? "auto",
+        language: mapLanguage,
         buildingCacheLimitMB:window.replaymod?.settings.buildingCacheLimitMB,
         boundaries:false,
         onRaw:raw=>raw?.setVisible(scene.current.visibility.elevation),
@@ -312,7 +536,7 @@ export function OverlayExport({ dataset, movementDataset, range, apiKey, scene, 
       }, 100);
     });
     return () => { controller.abort(); clearInterval(redrawTimer); previewFrameRef.current?.abort(); previewMapCleanup.current?.(); previewMapCleanup.current = null; publicMapRef.current?.roads?.dispose(); publicMapRef.current?.buildings?.dispose(); publicMapRef.current=null; setIsMapReady(false); navigationMapRef.current = null; map.remove(); };
-  }, [apiKey]);
+  }, [apiKey, active, mapLanguage, needsBrowserMap]);
 
   const bindNavigationScene = useCallback((renderScene: ReplayScene, engineAnnotations = false) => {
     navigationBindingRef.current?.();
@@ -345,7 +569,7 @@ export function OverlayExport({ dataset, movementDataset, range, apiKey, scene, 
   useEffect(() => {
     bindNavigationScene(scene);
     return () => { navigationBindingRef.current?.(); navigationBindingRef.current = null; };
-  }, [scene, apiKey, bindNavigationScene]);
+  }, [scene, apiKey, active, mapLanguage, needsBrowserMap, bindNavigationScene]);
 
   useEffect(() => {
     if (!active || progress !== null) return;
@@ -372,13 +596,18 @@ export function OverlayExport({ dataset, movementDataset, range, apiKey, scene, 
       let request: CompositeExportRequest | undefined;
       if (format !== "transparent" && source && sourceStart !== null) {
         request = {
-          sourcePath: source.sourcePath, offsetSeconds: (plan.options.start - sourceStart) / 1000, codec: format,
+          sourcePath: source.sourcePath, offsetSeconds: (plan.options.start - sourceStart) / 1000,
+          codec: hdr10 ? "hevc" : format, hdr10,
           preferHardware, hardwareQuality: useConstantQuality ? quality.hardware : undefined,
         };
       }
+      const nativeRequest: CompositeExportRequest | undefined = transparentNative
+        ? {sourcePath: source?.sourcePath ?? "", offsetSeconds: 0, codec: "h264", transparentOverlay: true}
+        : request;
       const hasOverlay = settings.showMap || settings.showStats;
-      const autoSharedTexture = autoAmf && (!hasOverlay || exportDataset.nativeDatasetId !== undefined);
-      if ((gpuSelected || autoSharedTexture) && request && !estimate) {
+      const useAutoNative = autoNative && (!hasOverlay || exportDataset.nativeDatasetId !== undefined);
+      const useNativeFfmpeg = !useAutoNative && (ffmpegNative || transparentNative) && (!hasOverlay || exportDataset.nativeDatasetId !== undefined);
+      if (nativeRequest && (estimate ? useNativeFfmpeg && useConstantQuality : gpuSelected || useAutoNative || useNativeFfmpeg)) {
         if (hasOverlay && exportDataset.nativeDatasetId === undefined) throw new Error("共享纹理导出需要原生轨迹数据。");
         const id = crypto.randomUUID();
         gpuSessionRef.current = id;
@@ -387,12 +616,15 @@ export function OverlayExport({ dataset, movementDataset, range, apiKey, scene, 
         });
         const cancel = () => { void bridge.cancelGpuExport(id).catch(() => {}); };
         controller.signal.addEventListener("abort", cancel, {once: true});
-        setActiveEncoder("D3D11 共享纹理 · 硬件编码");
+        const gpuPipeline = hdr10 ? "HDR10 · HEVC Main 10" : !useNativeFfmpeg && settings.showMap && !(amfSelected || autoAmf
+          ? bridge.amfNativeMapExportAvailable : bridge.nativeMapExportAvailable) ? "D3D11 共享纹理" : "D3D11 原生导出";
+        setActiveEncoder(`${gpuPipeline} · ${useNativeFfmpeg ? preferHardware ? "自动选择编码器" : "软件编码" : "硬件编码"}`);
         try {
           controller.signal.throwIfAborted();
-          const result = await bridge.runGpuExport(id, plan.options, {...request, gpuEncoder: amfSelected || autoSharedTexture ? "amf" : undefined}, hasOverlay ? {
-            trajectory: clipOverlayDataset(exportDataset, plan.options.start - 61_000, plan.options.end + 2_000),
-            movement: settings.showMap
+          const result = await bridge.runGpuExport(id, plan.options, {...nativeRequest, gpuEncoder: useNativeFfmpeg ? "software" : amfSelected || autoAmf ? "amf" : undefined}, hasOverlay ? {
+            trajectoryId: exportDataset.nativeDatasetId!,
+            movementId: settings.showMap ? movementDataset.nativeDatasetId : undefined,
+            movement: settings.showMap && movementDataset.nativeDatasetId === undefined
               ? clipOverlayDataset(movementDataset, plan.options.start - 61_000, plan.options.end + 61_000, headingStart !== undefined)
               : undefined,
             visibility: scene.current.visibility,
@@ -400,13 +632,20 @@ export function OverlayExport({ dataset, movementDataset, range, apiKey, scene, 
               ? committedAnnotationGeometry(scene.current.annotationGeometry) : {type: "FeatureCollection", features: []},
             showStats: settings.showStats, showMap: settings.showMap,
             headingStart: settings.showMap ? headingStart : undefined,
-          } : null);
+          } : null, estimate);
           if (result && !controller.signal.aborted) {
+            if (estimate) {
+              if (result.sampleBytes === undefined) throw new Error("原生试压未返回文件大小。");
+              setSampleEstimate({dataset, range, settings, source, mediaOffsetMs,
+                bytes: Math.round(result.sampleBytes * fullPlan.totalFrames / plan.totalFrames)});
+              return;
+            }
             const rate = result.videoBitsPerSecond;
-            const bitrateText = rate === undefined ? "" :
+            const bitrateText = rate === undefined || useConstantQuality ? "" :
               ` · 视频约 ${(rate / 1_000_000).toFixed(1)} Mbps（目标 ${targetBitrate / 1_000_000} Mbps）`;
-            const backend = result.encoder === "amf" ? "AMD AMF" : "Media Foundation";
-            setExportError(`已保存：${result.path}（D3D11 共享纹理 · ${backend}${bitrateText}）`);
+            const backend = result.ffmpegHardware ? hardwareNames[result.ffmpegHardware]
+              : result.encoder === "software" ? "软件编码" : result.encoder === "amf" ? "AMD AMF" : "Media Foundation";
+            setExportError(`已保存：${result.path}（${gpuPipeline} · ${backend}${bitrateText}）`);
           }
         } finally {
           unsubscribe();
@@ -419,7 +658,6 @@ export function OverlayExport({ dataset, movementDataset, range, apiKey, scene, 
       const session = await (estimate ? bridge.beginExportEstimate(plan.options, request) : bridge.beginOfflineExport(plan.options, request));
       if (!session) { setProgress(null); return; }
       offlineSessionRef.current = session.id;
-      const hardwareNames = {videotoolbox: "VideoToolbox", nvenc: "NVENC", qsv: "Quick Sync", amf: "AMF"};
       const selectedEncoder = request ? (session.hardware ? `${hardwareNames[session.hardware]} 硬件编码` : "软件编码") : null;
       setActiveEncoder(selectedEncoder);
       if (cancelExportRef.current) controller.abort();
@@ -609,8 +847,17 @@ export function OverlayExport({ dataset, movementDataset, range, apiKey, scene, 
   return <section className="overlay-export">
     {/* Keep fixed-size renderers outside hidden workspace pages. */}
     {createPortal(<div ref={navigationContainerRef} className="navigation-map-renderer" style={{width: MINIMAP_SIZE, height: MINIMAP_SIZE}} aria-hidden="true" />, document.body)}
+    {previewContainer ? createPortal(<div ref={nativeMinimapFrameRef} className="native-minimap-frame"
+      style={{width: `min(100cqw, calc(100cqh * ${settings.width / settings.height}))`,
+        aspectRatio: `${settings.width} / ${settings.height}`, opacity: 0}} aria-hidden="true">
+      <canvas ref={nativeCanvasRef} className="native-minimap-layer" width={MINIMAP_SIZE} height={MINIMAP_SIZE}
+        style={{visibility: "hidden"}}/>
+      <canvas className="native-minimap-layer" data-native-hdr-output hidden/>
+    </div>, previewContainer) : <canvas ref={nativeCanvasRef} width={MINIMAP_SIZE} height={MINIMAP_SIZE} hidden/>}
+    {previewContainer && createPortal(<canvas ref={hudCanvasRef} width={settings.width} height={settings.height}
+      data-native-hud="" aria-hidden="true" style={{visibility: "hidden"}}/>, previewContainer)}
     {previewContainer ? createPortal(<canvas ref={canvasRef} width={settings.width} height={settings.height} aria-label="仪表与小地图预览"/>,previewContainer) : <canvas ref={canvasRef} width={settings.width} height={settings.height} hidden/>}
-    <button type="button" onClick={progress === null ? () => setIsSettingsOpen(true) : cancelActiveExport}>
+    <button type="button" title={progress === null ? "设置输出格式、编码器和画面叠层" : "停止当前导出任务"} onClick={progress === null ? () => setIsSettingsOpen(true) : cancelActiveExport}>
       {progress === null ? "导出..." : `取消${estimating ? "估算" : "导出"} ${Math.round(progress * 100)}%`}
     </button>
     {duration > 0 && <span>{composite ? "合成视频" : "透明叠加"} {duration.toFixed(1)} 秒 · {exportSize.width}×{exportSize.height} / {settings.fps}fps · {estimatedSize !== null ? `预计 ${formatBytes(estimatedSize)}` : preferHardware ? "按画质压制" : `按画质压制 · CRF ${crf}`}</span>}
@@ -618,28 +865,32 @@ export function OverlayExport({ dataset, movementDataset, range, apiKey, scene, 
     {isSettingsOpen && createPortal(<div className="export-dialog-backdrop" role="presentation" onMouseDown={() => setIsSettingsOpen(false)}>
       <div className="export-dialog" role="dialog" aria-modal="true" aria-label="导出设置" onMouseDown={(event) => event.stopPropagation()}>
         <h2>导出设置</h2>
-        <label>分辨率{gpuSelected ? <span>{sourceSettings ? `原片 ${sourceSettings.width}×${sourceSettings.height}` : "等待原片"}</span> : <select value={`${settings.width}x${settings.height}`} onChange={(event) => {
+        <label title={gpuSelected ? "共享纹理使用原片分辨率" : "设置成片的画面尺寸"}>分辨率{gpuSelected ? <span>{sourceSettings ? `原片 ${sourceSettings.width}×${sourceSettings.height}` : "等待原片"}</span> : <select value={`${settings.width}x${settings.height}`} onChange={(event) => {
           const [width, height] = event.target.value.split("x").map(Number); updateSettings({ width, height, followSource: false });
         }}><option value="1280x720">HD 1280×720</option><option value="1920x1080">Full HD 1920×1080</option><option value="3840x2160">4K 3840×2160</option></select>}</label>
-        <label>帧率<select value={settings.fps} onChange={(event) => updateSettings({ fps: Number(event.target.value), followSource: false })}>{[24, 30, 60].map((value) => <option key={value}>{value}</option>)}</select></label>
-        <label>导出格式<select value={format} onChange={(event) => updateSettings({format: event.target.value as ExportSettings["format"]})}>
+        <label title="每秒输出的画面帧数">帧率<select value={settings.fps} onChange={(event) => updateSettings({ fps: Number(event.target.value), followSource: false })}>{[24, 30, 60].map((value) => <option key={value}>{value}</option>)}</select></label>
+        <label title="MP4 将叠层合入视频，透明 WebM 可在剪辑软件中单独叠加">导出格式<select value={format} onChange={(event) => updateSettings({format: event.target.value as ExportSettings["format"]})}>
           <option value="h264">合成 MP4 · H.264</option>
           <option value="hevc">合成 MP4 · H.265</option>
+          {(hdr10Available || hdr10) && <option value="hdr10">合成 MP4 · HDR10</option>}
           <option value="transparent">仅透明叠加 · WebM</option>
         </select></label>
-        {hardwareAvailable && <label>编码器<select value={amfSelected ? "gpu-amf" : gpuSelected ? "gpu" : preferHardware ? "auto" : "software"} onChange={event => {
+        {hardwareAvailable && !hdr10 && <label title="自动优先硬件编码，D3D11 选项使用 GPU 共享纹理合成">编码器<select value={amfSelected ? "gpu-amf" : gpuSelected ? "gpu" : preferHardware ? "auto" : "software"} onChange={event => {
           updateSettings({encoder: event.target.value as ExportSettings["encoder"]});
         }}><option value="auto">自动 · 优先硬件编码</option><option value="software">软件编码</option>
-          {gpuAvailable && <option value="gpu">D3D11 共享纹理（实验）</option>}
-          {amfAvailable && <option value="gpu-amf">D3D11 共享纹理 · AMD AMF（实验）</option>}</select></label>}
-        {gpuSelected && <p role="status">共享纹理导出使用原片分辨率和目标码率。</p>}
+          {gpuAvailable && <option value="gpu">D3D11 · Media Foundation</option>}
+          {amfAvailable && <option value="gpu-amf">D3D11 · AMD AMF</option>}</select></label>}
+        {hdr10 ? <p role="status">{!hdr10Available ? "当前构建缺少 Windows 原生导出组件。"
+          : !sourceVideo?.hdr10 ? "请载入 PQ、BT.2020 和有限范围的十位原片。"
+          : settings.showMap && !hdr10MapAvailable ? "带小地图的 HDR10 导出需要原生地图组件。" : "HDR10 使用原片分辨率和目标码率。"}</p>
+          : gpuSelected && <p role="status">共享纹理导出使用原片分辨率和目标码率。</p>}
         {composite && (sourceStart === null || duration === 0 || exportStart !== range[0] || exportEnd !== range[1]) &&
           <p role="status">{sourceStart === null ? "合成需要载入带时间对齐的原视频。" : duration === 0 ? "导出区间与原视频没有重叠。" : `将合成导出区间与原视频重叠的 ${duration.toFixed(1)} 秒。`}</p>}
-        <label>{preferHardware ? "软件回退预设" : "压制预设"}<select value={encodingPreset} onChange={(event) => {
+        <label title={preferHardware ? "只在回退到软件编码时生效" : "调整软件编码速度和压缩效率"}>{preferHardware ? "软件回退预设" : "压制预设"}<select value={encodingPreset} onChange={(event) => {
           const value = event.target.value as keyof typeof encodingPresets;
           updateSettings({ encodingPreset: value });
         }}>{Object.entries(encodingPresets).map(([value, {label}]) => <option key={value} value={value}>{label}</option>)}</select></label>
-        <label>压制模式<select disabled={gpuSelected} value={useConstantQuality ? "quality" : "bitrate"} onChange={(event) => {
+        <label title={gpuSelected ? "共享纹理导出使用目标码率" : "按画质控制清晰度，按目标码率估算文件大小"}>压制模式<select disabled={gpuSelected} value={useConstantQuality ? "quality" : "bitrate"} onChange={(event) => {
           const rateControl = event.target.value === "quality" ? "quality" : "bitrate";
           updateSettings({
             rateControl,
@@ -647,30 +898,32 @@ export function OverlayExport({ dataset, movementDataset, range, apiKey, scene, 
           });
         }}><option value="quality">{preferHardware ? "按画质" : "按画质（CRF）"}</option><option value="bitrate">按目标码率</option></select></label>
         {useConstantQuality
-          ? <label>视频画质<select value={quality.value} onChange={(event) => updateSettings({ crf: Number(event.target.value) })}>
+          ? <label title="画质越高，文件通常越大">视频画质<select value={quality.value} onChange={(event) => updateSettings({ crf: Number(event.target.value) })}>
             {crfPresets.map(preset => <option key={preset.value} value={preset.value}>{preset.label}{preferHardware ? "" : ` · CRF ${crfForFormat(preset, format)}`}</option>)}
           </select></label>
-          : <label>视频码率<select value={settings.bitrate} onChange={(event) => updateSettings({ bitrate: Number(event.target.value), followSource: false })}>{[6, 12, 24, 48].map((value) => <option key={value} value={value}>{value} Mbps</option>)}</select></label>}
-        <label className="check-row"><input type="checkbox" disabled={!sourceSettings} checked={settings.followSource} onChange={(event) => applyFollowSource(event.target.checked)} />遵从原视频设置{sourceSettings ? `（${sourceSettings.width}×${sourceSettings.height} · ${sourceSettings.fps}fps）` : "（未载入视频）"}</label>
+          : <label title="设定每秒视频数据量的目标值，实际值取决于编码器">视频码率<select value={settings.bitrate} onChange={(event) => updateSettings({ bitrate: Number(event.target.value), followSource: false })}>{[6, 12, 24, 48].map((value) => <option key={value} value={value}>{value} Mbps</option>)}</select></label>}
+        <label className="check-row" title="沿用原片分辨率和帧率，目标码率模式下也沿用原片的近似码率"><input type="checkbox" disabled={!sourceSettings} checked={settings.followSource} onChange={(event) => applyFollowSource(event.target.checked)} />遵从原视频设置{sourceSettings ? `（${sourceSettings.width}×${sourceSettings.height} · ${sourceSettings.fps}fps）` : "（未载入视频）"}</label>
         <div className="export-estimate">
           预计文件大小：<strong>{estimatedSize === null ? "待估算" : `约 ${formatBytes(estimatedSize)}`}</strong>
           <small>{useConstantQuality ? "试压区间中部最多 1 秒，按帧数推算。画面变化大时误差也会更大。" : gpuSelected
             ? "按目标码率估算，实际文件大小取决于硬件编码器。"
             : "按导出区间和目标码率估算。"}</small>
-          {useConstantQuality && <button type="button" disabled={!estimating && (progress !== null || !canStart)}
+          {useConstantQuality && <button type="button" title={estimating ? "停止当前试压" : "试压区间中的一小段，估算整段文件大小"} disabled={!estimating && (progress !== null || !canStart)}
             onClick={estimating ? cancelActiveExport : () => void exportVideo(true)}>
             {estimating ? `取消估算 ${Math.round((progress ?? 0) * 100)}%` : "试压估算"}
           </button>}
           {useConstantQuality && (estimating ? activeEncoder : exportError) && <small role="status">{estimating ? activeEncoder : exportError}</small>}
         </div>
-        <label className="check-row"><input type="checkbox" checked={settings.showStats} onChange={(event) => updateSettings({ showStats: event.target.checked })} />时间 / 速度 / 海拔 / 坡度</label>
-        <label className="check-row"><input type="checkbox" checked={settings.showMap} onChange={(event) => updateSettings({ showMap: event.target.checked })} />轨迹小地图</label>
-        {settings.showMap && (gpuSelected
+        <label className="check-row" title="在预览和成片上显示时间、速度、海拔和坡度"><input type="checkbox" checked={settings.showStats} onChange={(event) => updateSettings({ showStats: event.target.checked })} />时间 / 速度 / 海拔 / 坡度</label>
+        <label className="check-row" title="在预览和成片上显示道路底图、轨迹和方向箭头"><input type="checkbox" checked={settings.showMap} onChange={(event) => updateSettings({ showMap: event.target.checked })} />轨迹小地图</label>
+        {settings.showMap && (nativeMinimap
+          ? !window.replaymod?.settings.maptilerApiKey && <p role="status">小地图将绘制轨迹和方向。配置地图服务后可加入道路底图。</p>
+          : gpuSelected
           ? !window.replaymod?.settings.maptilerApiKey && <p role="status">小地图导出缺少地图配置。</p>
           : (mapFailure || !isMapReady) && <p role="status">{mapFailure ?? "正在加载道路地图…"}</p>)}
         <div className="dialog-actions">
-          <button type="button" onClick={() => setIsSettingsOpen(false)}>关闭</button>
-          <button type="button" disabled={progress !== null || !canStart} onClick={() => void exportVideo()}>导出</button>
+          <button type="button" title="关闭设置窗口，保留已选设置" onClick={() => setIsSettingsOpen(false)}>关闭</button>
+          <button type="button" title="选择保存位置，导出当前区间" disabled={progress !== null || !canStart} onClick={() => void exportVideo()}>导出</button>
         </div>
       </div>
     </div>, document.body)}

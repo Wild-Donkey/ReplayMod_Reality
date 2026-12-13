@@ -74,11 +74,12 @@ export function VideoPreview({source, range, time, playing, showOverlay, onOverl
             mediaError?.code === 4 ? "当前播放器无法读取此视频格式。" : "视频预览读取中断。";
           setFailure({url, message});
         }}/>}
-      <div className="video-preview-overlay" ref={onOverlayHost} style={{visibility: showOverlay ? undefined : "hidden"}}/>
+      <div className="video-preview-overlay" ref={onOverlayHost}
+        style={showOverlay ? undefined : {visibility: "hidden", opacity: 0}}/>
     </div>
     {status && <div className="video-preview-status" role="status">
       {status}
-      {error && <button type="button" onClick={() => setRetry(value => value + 1)}>重新加载预览</button>}
+      {error && <button type="button" title="重新打开当前视频的预览" onClick={() => setRetry(value => value + 1)}>重新加载预览</button>}
     </div>}
   </div>;
 }

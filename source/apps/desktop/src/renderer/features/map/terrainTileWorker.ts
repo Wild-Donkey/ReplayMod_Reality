@@ -62,7 +62,33 @@ async function terrainPng(image: Uint8Array) {
   }
 }
 
-function queryTerrain(query: TerrainTileQuery, exchange: (payload: TerrainPayload) => Uint8Array<ArrayBuffer>, profile?: TerrainPreparationProfile): PreparedTerrainTile | Float64Array {
+function queryTerrain(query: TerrainTileQuery, exchange: (payload: TerrainPayload) => Uint8Array<ArrayBuffer>, profile?: TerrainPreparationProfile): PreparedTerrainTile | Float64Array | Uint8Array<ArrayBuffer> {
+  if (query.kind === "astronomy-water") {
+    const {width, height, viewWidth, viewHeight, rings} = query;
+    const payload: (Float64Array | Uint8Array)[] = [Float64Array.of(7, width, height, viewWidth, viewHeight, rings.length, 0)];
+    for (const ring of rings) payload.push(Float64Array.of(ring.length / 2), ring);
+    const response = exchange(payload);
+    if (response.length !== width * height) throw new Error("天文水域遮罩尺寸无效");
+    return response.slice();
+  }
+  if (query.kind === "twilight") {
+    const {columns, rows, width, height, vectors, sun, thresholds} = query;
+    const response = exchange([Float64Array.of(6, columns, rows, thresholds.length, width, height, 0), sun, thresholds, vectors]);
+    if (response.length !== width * height * 4) throw new Error("昼夜遮罩尺寸无效");
+    return response.slice();
+  }
+  if (query.kind === "light-pollution") {
+    checkImage(query.image);
+    return exchange([Float64Array.of(4, query.image.length, query.palette.length / 2, 0, 0, 0, 0),
+      query.image, query.palette]).slice();
+  }
+  if (query.kind === "light-pollution-exposure") {
+    const {samples, target, peak} = query;
+    if (!samples.length) return Float64Array.of(0);
+    const response = exchange([Float64Array.of(5, samples.length, target, peak, 0, 0, 0), samples]);
+    if (response.length !== Float64Array.BYTES_PER_ELEMENT) throw new Error("光污染曝光响应长度无效");
+    return new Float64Array(response.slice().buffer);
+  }
   if (query.kind !== "prepare") {
     const {coordinates} = query;
     if (!(coordinates instanceof Float64Array) || coordinates.length % 2 || coordinates.length > 40_000_000) {
@@ -179,7 +205,7 @@ self.onmessage = async ({data}: MessageEvent<{query: TerrainTileQuery; profile?:
       : data.query.kind === "sample" ? {...data.query, image: await terrainPng(data.query.image)} : data.query;
     const result = queryTerrain(query, payload => exchange(engine, payload),
       data.profile ? profile => { stages = profile; } : undefined);
-    const transfer = result instanceof Float64Array ? result.buffer : result.numeric.buffer;
+    const transfer = ArrayBuffer.isView(result) ? result.buffer : result.numeric.buffer;
     self.postMessage({result, stages}, {transfer: [transfer]});
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);

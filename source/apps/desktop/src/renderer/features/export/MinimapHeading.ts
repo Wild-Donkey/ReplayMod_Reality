@@ -15,7 +15,7 @@ export function nearestAbsoluteHeading(times: ArrayLike<number>, headings: Array
   return null;
 }
 
-export function calibrateMediaHeading(dataset: PointDataset, times: Float64Array, headings: Float64Array, start: number) {
+export function mediaHeadingAnchors(dataset: PointDataset, times: Float64Array, headings: Float64Array, start: number) {
   const gps = dataset.footprintTimestamps;
   const coords = dataset.footprintCoordinates;
   const bins = new Map<number, {x: number; y: number; time: number; count: number}>();
@@ -44,6 +44,11 @@ export function calibrateMediaHeading(dataset: PointDataset, times: Float64Array
     const previous = anchors.at(-1)?.offset ?? angle;
     anchors.push({time: time / count, offset: previous + normalizeLongitudeDelta(angle, previous)});
   }
+  return anchors;
+}
+
+export function calibrateMediaHeading(dataset: PointDataset, times: Float64Array, headings: Float64Array, start: number) {
+  const anchors = mediaHeadingAnchors(dataset, times, headings, start);
   const anchorTimes = anchors.map(anchor => anchor.time);
   return (time: number) => {
     const yaw = nearestAbsoluteHeading(times, headings, time);

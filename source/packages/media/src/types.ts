@@ -15,6 +15,7 @@ export interface MediaTrack {
   readonly width?: number | null;
   readonly height?: number | null;
   readonly frameRate?: number | null;
+  readonly hdr10?: true;
   readonly durationSeconds: number | null;
   readonly sampleCount: number | null;
   readonly language: string | null;

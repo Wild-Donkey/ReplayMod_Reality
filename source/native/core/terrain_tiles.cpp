@@ -7,7 +7,9 @@
 #include <chrono>
 #include <cstdint>
 #include <istream>
+#include <limits>
 #include <ostream>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -78,6 +80,225 @@ bool decode_tile(std::istream& input, double size, Tile& tile) {
         tile.width == 0 || tile.height == 0) return false;
     state.decoder.zlibsettings.max_output_size = 16 * std::size_t(tile.width) * tile.height + 4096;
     return lodepng::decode(tile.rgba, tile.width, tile.height, state, png) == 0;
+}
+
+bool encode_light_pollution(std::istream& input, std::ostream& output, Tile& tile, double size, double classes) {
+    constexpr unsigned meter_edge = 64;
+    constexpr unsigned maximum_code = 224;
+    if (!valid_count(classes, 256) || !decode_tile(input, size, tile)) return false;
+    std::vector<std::array<double, 2>> palette(static_cast<std::size_t>(classes));
+    for (auto& entry : palette) {
+        if (!read(input, entry) || !valid_count(entry[0], 0xffffff) || !valid_count(entry[1], maximum_code)) return false;
+    }
+    for (std::size_t i = 0; i < tile.rgba.size(); i += 4) {
+        const auto color = (unsigned(tile.rgba[i]) << 16) | (unsigned(tile.rgba[i + 1]) << 8) | tile.rgba[i + 2];
+        const auto match = std::find_if(palette.begin(), palette.end(), [color](const auto& entry) { return entry[0] == color; });
+        const auto code = match == palette.end() ? std::min(maximum_code, unsigned(tile.rgba[i])) : unsigned((*match)[1]);
+        tile.rgba[i] = tile.rgba[i + 1] = 0;
+        tile.rgba[i + 2] = static_cast<unsigned char>(code);
+    }
+    std::vector<unsigned char> png;
+    if (lodepng::encode(png, tile.rgba, tile.width, tile.height)) return false;
+    std::array<unsigned char, meter_edge * meter_edge> samples;
+    for (unsigned y = 0; y < meter_edge; ++y) {
+        for (unsigned x = 0; x < meter_edge; ++x) {
+            const auto u = (2 * x + 1) * tile.width / (2 * meter_edge);
+            const auto v = (2 * y + 1) * tile.height / (2 * meter_edge);
+            samples[y * meter_edge + x] = tile.rgba[(v * tile.width + u) * 4 + 2];
+        }
+    }
+    write(output, samples);
+    write(output, png);
+    return bool(output);
+}
+
+bool measure_light_pollution(std::istream& input, std::ostream& output, double count, double target, double peak) {
+    if (!valid_count(count, 4096) || !(target > 0 && target <= 1) || !valid_count(peak, 255) || peak == 0) return false;
+    std::vector<unsigned char> samples(static_cast<std::size_t>(count));
+    if (!read(input, samples)) return false;
+    std::array<unsigned, 256> histogram{};
+    for (const auto sample : samples) ++histogram[sample];
+    const auto rank = static_cast<unsigned>(std::ceil(count * 0.99));
+    double exposure = 0;
+    for (unsigned code = 0, accumulated = 0; rank && code < histogram.size(); ++code) {
+        accumulated += histogram[code];
+        if (accumulated < rank) continue;
+        if (code) exposure = target * peak / code;
+        break;
+    }
+    write(output, std::array{exposure});
+    return bool(output);
+}
+
+void rasterize_mask(const std::vector<std::vector<Coordinate>>& rings, unsigned width, unsigned height,
+                    double grid_width, double grid_height, unsigned channels, unsigned band,
+                    bool even_odd, std::vector<unsigned char>& mask) {
+    constexpr unsigned vertical_samples = 2;
+    struct Crossing {
+        double x;
+        int winding;
+    };
+    std::vector<std::vector<Crossing>> intersections(height * vertical_samples);
+    for (const auto& ring : rings) {
+        for (std::size_t i = 0; i < ring.size(); ++i) {
+            auto a = ring[i], b = ring[(i + 1) % ring.size()];
+            const int winding = a[1] < b[1] ? 1 : -1;
+            if (winding < 0) std::swap(a, b);
+            if (a[1] == b[1]) continue;
+            const auto sample_row = [&](double y) {
+                return static_cast<unsigned>(std::clamp(std::ceil(y * intersections.size() / grid_height - .5),
+                                                        0., double(intersections.size())));
+            };
+            const auto first = sample_row(a[1]);
+            const auto end = sample_row(b[1]);
+            for (auto row = first; row < end; ++row) {
+                const double y = (row + .5) * grid_height / intersections.size();
+                const double x = a[0] + (y - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
+                intersections[row].push_back({x * width / grid_width, winding});
+            }
+        }
+    }
+    for (unsigned row = 0; row < intersections.size(); ++row) {
+        auto& edges = intersections[row];
+        std::sort(edges.begin(), edges.end(), [](const auto& a, const auto& b) { return a.x < b.x; });
+        int winding = 0;
+        for (std::size_t edge = 1; edge < edges.size(); ++edge) {
+            winding += even_odd ? 1 : edges[edge - 1].winding;
+            if (even_odd ? winding % 2 == 0 : winding == 0) continue;
+            const auto left = std::clamp(edges[edge - 1].x, 0., double(width));
+            const auto right = std::clamp(edges[edge].x, left, double(width));
+            for (auto x = static_cast<unsigned>(left); x < static_cast<unsigned>(std::ceil(right)); ++x) {
+                const double coverage = std::min(right, x + 1.) - std::max(left, double(x));
+                auto& pixel = mask[((row / vertical_samples) * width + x) * channels + band];
+                pixel = static_cast<unsigned char>(std::min(255u, pixel + static_cast<unsigned>(std::lround(coverage * 255 / vertical_samples))));
+            }
+        }
+    }
+}
+
+bool render_water_mask(std::istream& input, std::ostream& output, const std::array<double, 7>& query) {
+    const auto [operation, width, height, view_width, view_height, ring_count, reserved] = query;
+    if (!valid_count(width, 4096) || !valid_count(height, 4096) || width == 0 || height == 0 ||
+        !std::isfinite(view_width) || !std::isfinite(view_height) || view_width <= 0 || view_height <= 0 ||
+        !valid_count(ring_count, 100'000)) return false;
+    std::vector<std::vector<Coordinate>> rings(static_cast<std::size_t>(ring_count));
+    std::size_t budget = 2'000'000;
+    for (auto& ring : rings) {
+        std::array<double, 1> count;
+        if (!read(input, count) || !valid_count(count[0], budget) || count[0] < 3) return false;
+        ring.resize(static_cast<std::size_t>(count[0]));
+        budget -= ring.size();
+        for (auto& point : ring) {
+            if (!read(input, point) || !std::isfinite(point[0]) || !std::isfinite(point[1]) ||
+                std::abs(point[0]) > 1e12 || std::abs(point[1]) > 1e12) return false;
+        }
+    }
+    std::vector<unsigned char> pixels(static_cast<std::size_t>(width * height));
+    rasterize_mask(rings, static_cast<unsigned>(width), static_cast<unsigned>(height),
+                   view_width, view_height, 1, 0, false, pixels);
+    write(output, pixels);
+    return bool(output);
+}
+
+bool twilight_contours(std::istream& input, std::ostream& output, double width, double height, double band_count,
+                       double pixel_width, double pixel_height) {
+    if (!valid_count(width, 1024) || !valid_count(height, 1024) || width * height > 200'000 ||
+        width == 0 || height == 0 || !valid_count(band_count, 8)) return false;
+    const auto columns = static_cast<unsigned>(width);
+    const auto rows = static_cast<unsigned>(height);
+    const auto stride = columns + 3;
+    const bool raster = pixel_width != 0 || pixel_height != 0;
+    if (raster && (!valid_count(pixel_width, 8192) || !valid_count(pixel_height, 8192) ||
+        pixel_width == 0 || pixel_height == 0 || pixel_width * pixel_height > 16'777'216 || band_count != 4)) return false;
+    std::vector<unsigned char> mask(raster ? static_cast<std::size_t>(pixel_width * pixel_height) * 4 : 0);
+    Coordinate dimensions{width, height};
+    std::array<double, 3> sun;
+    std::vector<double> thresholds(static_cast<std::size_t>(band_count));
+    if (!read(input, sun) || !read(input, thresholds)) return false;
+    std::vector<double> altitudes(stride * (rows + 3), -std::numeric_limits<double>::infinity());
+    for (unsigned y = 1; y <= rows + 1; ++y) {
+        for (unsigned x = 1; x <= columns + 1; ++x) {
+            std::array<double, 3> direction;
+            if (!read(input, direction)) return false;
+            altitudes[y * stride + x] = direction[0] * sun[0] + direction[1] * sun[1] + direction[2] * sun[2];
+        }
+    }
+    const auto position = [&](unsigned index) -> Coordinate {
+        return {std::clamp(double(index % stride) - 1, 0., dimensions[0]),
+                std::clamp(double(index / stride) - 1, 0., dimensions[1])};
+    };
+    struct Vertex {
+        Coordinate point;
+        std::array<unsigned, 2> neighbours{};
+        unsigned degree = 0;
+    };
+    for (unsigned band = 0; band < thresholds.size(); ++band) {
+        const auto threshold = thresholds[band];
+        if (!std::isfinite(threshold)) return false;
+        std::unordered_map<unsigned, Vertex> vertices;
+        const auto crossing = [&](unsigned a, unsigned b) {
+            const bool above = altitudes[a] >= threshold;
+            if (above == (altitudes[b] >= threshold)) return 0u;
+            const auto first = std::min(a, b);
+            const auto distance = std::max(a, b) - first;
+            const auto key = 1 + first * 3 + (distance == 1 ? 0 : distance == stride ? 1 : 2);
+            if (vertices.find(key) == vertices.end()) {
+                const auto high = above ? a : b;
+                const auto low = above ? b : a;
+                const auto t = (altitudes[high] - threshold) / (altitudes[high] - altitudes[low]);
+                const auto u = position(high), v = position(low);
+                vertices.emplace(key, Vertex{{u[0] + t * (v[0] - u[0]), u[1] + t * (v[1] - u[1])}});
+            }
+            return key;
+        };
+        const auto triangle = [&](unsigned a, unsigned b, unsigned c) {
+            const std::array edges{crossing(a, b), crossing(b, c), crossing(c, a)};
+            unsigned previous = 0;
+            for (const auto edge : edges) {
+                if (!edge) continue;
+                if (previous) {
+                    auto& first = vertices.at(previous);
+                    auto& second = vertices.at(edge);
+                    if (first.degree >= 2 || second.degree >= 2) return false;
+                    first.neighbours[first.degree++] = edge;
+                    second.neighbours[second.degree++] = previous;
+                }
+                previous = edge;
+            }
+            return true;
+        };
+        for (unsigned y = 0; y <= rows + 1; ++y) {
+            for (unsigned x = 0; x <= columns + 1; ++x) {
+                const auto a = y * stride + x, b = a + 1, d = a + stride, c = d + 1;
+                const auto above = altitudes[a] >= threshold;
+                if (above == (altitudes[b] >= threshold) && above == (altitudes[c] >= threshold) &&
+                    above == (altitudes[d] >= threshold)) continue;
+                if (!triangle(a, b, c) || !triangle(a, c, d)) return false;
+            }
+        }
+        std::vector<std::vector<Coordinate>> rings;
+        while (!vertices.empty()) {
+            std::vector<Coordinate> ring;
+            auto vertex = vertices.begin();
+            while (vertex != vertices.end()) {
+                const auto neighbours = vertex->second.neighbours;
+                ring.push_back(vertex->second.point);
+                vertices.erase(vertex);
+                vertex = vertices.find(neighbours[0]);
+                if (vertex == vertices.end()) vertex = vertices.find(neighbours[1]);
+            }
+            if (raster) rings.push_back(std::move(ring));
+            else {
+                write(output, std::array{double(ring.size())});
+                for (const auto& point : ring) write(output, point);
+            }
+        }
+        if (raster) rasterize_mask(rings, static_cast<unsigned>(pixel_width), static_cast<unsigned>(pixel_height),
+                                  width, height, 4, band, true, mask);
+        else write(output, std::array{0.});
+    }
+    if (raster) write(output, mask);
+    return bool(output);
 }
 
 Coordinate project(const Coordinate& coordinate, double scale, double tile_x, double tile_y,
@@ -260,5 +481,9 @@ bool TerrainTiles::evaluate(std::istream& input, std::ostream& output) {
     if (query[0] == 1) return prepare(input, output, tile, query, state->water);
     if (query[0] == 2) return sample(input, output, tile, query[1], query[2]);
     if (query[0] == 3) return locate(input, output, query[1], query[2]);
+    if (query[0] == 4) return encode_light_pollution(input, output, tile, query[1], query[2]);
+    if (query[0] == 5) return measure_light_pollution(input, output, query[1], query[2], query[3]);
+    if (query[0] == 6) return twilight_contours(input, output, query[1], query[2], query[3], query[4], query[5]);
+    if (query[0] == 7) return render_water_mask(input, output, query);
     return false;
 }

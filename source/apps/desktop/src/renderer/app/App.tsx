@@ -345,6 +345,7 @@ export function App() {
   const [isTranscribing, setIsTranscribing] = useState(false);
   const [subtitleStatus, setSubtitleStatus] = useState("");
   const [maptilerKey, setMaptilerKey] = useState(() => window.replaymod?.settings.maptilerApiKey ?? "");
+  const hasMapWorkspace = Boolean(maptilerKey) || window.replaymod?.nativeMainMap === true;
   const [mapLanguage, setMapLanguage] = useState<MapLanguage>(() => window.replaymod?.settings.mapLanguage ?? "auto");
   const [buildingCacheLimitMB,setBuildingCacheLimitMB]=useState(()=>window.replaymod?.settings.buildingCacheLimitMB??256);
   const [cacheLimitMB, setCacheLimitMB] = useState(() => window.replaymod?.settings.cacheLimitMB ?? DEFAULT_CACHE_LIMIT_MB);
@@ -612,7 +613,7 @@ export function App() {
   return (
     <main className={`app-shell ${mediaActive ? "media-workspace" : ""}`}>
       {!mediaActive && <div className="map-background">
-        {maptilerKey ? (
+        {hasMapWorkspace ? (
           <MapViewport
             scene={replayScene}
             legendContainer={mapLegendContainer}
@@ -663,7 +664,7 @@ export function App() {
           <span>{isLoadingData ? "正在读取轨迹…" : pointDataset?.sourceName ?? "选择轨迹文件…"}</span>
           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg>
         </button>
-        {!mediaActive && maptilerKey && <nav className="titlebar-map-tools" aria-label="地图工具">
+        {!mediaActive && hasMapWorkspace && <nav className="titlebar-map-tools" aria-label="地图工具">
           <div className="render-layer-toggles" aria-label="图层开关">
             {(Object.keys(renderLayerLabels) as RenderLayerId[]).map(id => <button
               key={id} type="button" aria-pressed={resolvedLayerVisibility[id]}
@@ -754,10 +755,10 @@ export function App() {
                 </>
               ) : "尚未载入视频"}
             </div>
-            <button className="primary-action" type="button" disabled={isLoadingMedia} onClick={() => void openMedia()}>
+            <button className="primary-action" type="button" title="载入原片，并读取拍摄时间和可用的姿态数据" disabled={isLoadingMedia} onClick={() => void openMedia()}>
               {isLoadingMedia ? "正在检查视频..." : "载入视频"}
             </button>
-            {mediaSource && <button type="button" className="primary-action" onClick={() => setShowVideo(value => !value)}>
+            {mediaSource && <button type="button" className="primary-action" title="切换预览背景，继续显示仪表和小地图" onClick={() => setShowVideo(value => !value)}>
               {showVideo ? "使用黑底预览" : "显示视频预览"}
             </button>}
           </section>
@@ -784,13 +785,13 @@ export function App() {
           <div className="range-editor">
             <p>移动红色播放头，再设置导出区间。</p>
             <div>
-              <button type="button" disabled={!canSetExportRange} onClick={() => setExportBoundary("in")}>设为入点 (I)</button>
-              <button type="button" disabled={!canSetExportRange} onClick={() => setExportBoundary("out")}>设为出点 (O)</button>
+              <button type="button" title="将当前播放头位置设为导出起点（I）" disabled={!canSetExportRange} onClick={() => setExportBoundary("in")}>设为入点 (I)</button>
+              <button type="button" title="将当前播放头位置设为导出终点（O）" disabled={!canSetExportRange} onClick={() => setExportBoundary("out")}>设为出点 (O)</button>
             </div>
             {exportRange && <code>{new Date(exportRange[0]).toLocaleString("zh-CN")}<br />— {new Date(exportRange[1]).toLocaleString("zh-CN")}</code>}
           </div>
           {pointDataset && exportRange ? (
-            <OverlayExport dataset={pointDataset} movementDataset={rawPointDataset ?? pointDataset} range={exportRange} apiKey={maptilerKey} scene={replayScene} source={mediaSource} mediaOffsetMs={mediaOffsetMs} active={mediaActive} previewContainer={previewHost} previewTime={overlayPreviewTime} prepareExportDataset={prepareExportDataset} />
+            <OverlayExport dataset={pointDataset} movementDataset={rawPointDataset ?? pointDataset} range={exportRange} apiKey={maptilerKey} mapLanguage={mapLanguage} scene={replayScene} source={mediaSource} mediaOffsetMs={mediaOffsetMs} active={mediaActive} previewContainer={previewHost} previewTime={overlayPreviewTime} prepareExportDataset={prepareExportDataset} />
           ) : (
             <div className="inspector-empty"><div className="inspector-icon">i</div><p>载入轨迹后可导出视频。</p></div>
           )}

@@ -72,10 +72,14 @@ bool evaluate_footprint_lod(std::ostream& output, const std::vector<double>& coo
     if (!std::all_of(query.begin(), query.end(), [](double value) { return std::isfinite(value); })
         || (current != points && current != line && current != coarse) || zoom < -2 || zoom > 30 || diameter <= 0) return false;
     const double wrapped_east = east < west ? east + 360 : east;
-    const auto contains = [&](double lng, double lat) {
-        const double delta = lng - west;
-        const double wrapped = west + (delta - 360 * std::floor(delta / 360));
-        return lat >= south && lat <= north && (wrapped_east - west >= 360 || wrapped <= wrapped_east);
+    const auto contains = [&](double lng, double lat, double padding = 0) {
+        const double longitude_margin = (wrapped_east - west) * padding;
+        const double latitude_margin = (north - south) * padding;
+        const double left = west - longitude_margin;
+        const double delta = lng - left;
+        const double wrapped = left + (delta - 360 * std::floor(delta / 360));
+        const double right = wrapped_east + longitude_margin;
+        return lat >= south - latitude_margin && lat <= north + latitude_margin && (right - left >= 360 || wrapped <= right);
     };
     const double world_pixels = 512 * std::exp2(zoom);
     const double cosine = std::max(0.1, std::cos(latitude * radians));
@@ -100,9 +104,20 @@ bool evaluate_footprint_lod(std::ostream& output, const std::vector<double>& coo
     if (lod == coarse) {
         visit_anchors(coordinates, times, std::max(1.2, diameter * 0.75) * metres_per_pixel,
                       [&](std::size_t index, std::size_t) {
-            kept.push_back(coordinates[2 * index]);
-            kept.push_back(coordinates[2 * index + 1]);
+            const double longitude = coordinates[2 * index], latitude = coordinates[2 * index + 1];
+            // Keep points near the edges while the next view is being sampled.
+            if (!contains(longitude, latitude, 0.2)) return;
+            kept.push_back(longitude);
+            kept.push_back(latitude);
         });
+    }
+    if (lod == points) {
+        for (std::size_t index = 0; index < times.size(); ++index) {
+            const double longitude = coordinates[2 * index], latitude = coordinates[2 * index + 1];
+            if (!contains(longitude, latitude, 0.2)) continue;
+            kept.push_back(longitude);
+            kept.push_back(latitude);
+        }
     }
     const double response[] = {static_cast<double>(lod), static_cast<double>(kept.size())};
     return write_doubles(output, response, 2) && write_doubles(output, kept.data(), kept.size());

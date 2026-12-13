@@ -4,6 +4,7 @@
 #include <iosfwd>
 #include <limits>
 #include <memory>
+#include <utility>
 #include <vector>
 
 struct LocationColumns;
@@ -16,6 +17,7 @@ public:
                                                     std::numeric_limits<double>::quiet_NaN()},
                     const TimelineMetrics* raw_cache = nullptr);
     ~TimelineMetrics();
+    std::pair<double, bool> frame(double time);
     bool evaluate(std::istream& input, std::ostream& output);
 
 private:

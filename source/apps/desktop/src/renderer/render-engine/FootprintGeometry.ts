@@ -1,6 +1,39 @@
 export const FOOTPRINT_BREAK_DURATION = 5 * 60 * 1000;
 export type FootprintPath = [number, number][];
 
+export function footprintPathsInView(paths: readonly (readonly (readonly [number, number])[])[],
+  west: number, east: number, south: number, north: number): FootprintPath[] | undefined {
+  const span = (east < west ? east + 360 : east) - west;
+  const center = west + span / 2;
+  const halfWidth = span * .7;
+  const latitudeMargin = (north - south) * .2;
+  const result: FootprintPath[] = [];
+  let count = 0;
+  for (const path of paths) {
+    let visible: FootprintPath | undefined;
+    let previousShift: number | undefined;
+    for (let index = 1; index < path.length; index++) {
+      const [left, lower] = path[index - 1];
+      const [right, upper] = path[index];
+      const shift = 360 * Math.round((center - (left + right) / 2) / 360);
+      if (Math.max(lower, upper) < south - latitudeMargin || Math.min(lower, upper) > north + latitudeMargin ||
+          (halfWidth < 180 && (Math.max(left, right) + shift < center - halfWidth || Math.min(left, right) + shift > center + halfWidth))) {
+        visible = undefined;
+        continue;
+      }
+      if (!visible || shift !== previousShift) {
+        visible = [[left + shift, lower]];
+        result.push(visible);
+        count++;
+      }
+      visible.push([right + shift, upper]);
+      previousShift = shift;
+      if (++count > 80000) return undefined;
+    }
+  }
+  return result;
+}
+
 // Backend-independent geometry contract: recording gaps split paths, and a
 // single symmetric smoothing pass never moves their endpoints.
 export function compileFootprintPaths(

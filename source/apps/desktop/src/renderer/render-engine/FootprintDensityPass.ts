@@ -61,6 +61,15 @@ export interface FootprintDensityData {
   readonly coordinates: ArrayLike<number>;
   readonly paths: FootprintPaths;
   readonly mode: FootprintDensityMode;
+  readonly coarse?: boolean;
+  readonly nativePaths?: FootprintPaths;
+}
+
+export function nativeFootprintGeometry(footprint: FootprintDensityData | null) {
+  if (footprint?.mode === "line") return footprint.nativePaths;
+  const coordinates = footprint?.coordinates;
+  return footprint?.mode === "points" && coordinates instanceof Float64Array && coordinates.length > 0 && coordinates.length <= 160000
+    ? coordinates : undefined;
 }
 
 export interface FootprintDensityFrame {

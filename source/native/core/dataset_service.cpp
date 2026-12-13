@@ -33,7 +33,7 @@ namespace {
 using Id = std::uint64_t;
 constexpr double max_id = 9'007'199'254'740'991.;
 constexpr double max_frame = 256 * 1024 * 1024;
-enum Command { open_csv, timeline, footprint, select_trajectory, release, fit, cancel, flights, ping = 10, ground_begin, ground_plan, ground_tile, ground_checkpoint, ground_flights };
+enum Command { open_csv, timeline, footprint, select_trajectory, release, fit, cancel, flights, ping = 10, ground_begin, ground_plan, ground_tile, ground_checkpoint, ground_flights, export_slice, fit_export };
 
 template<class Values>
 bool read(std::istream& input, Values& values) {
@@ -66,6 +66,41 @@ struct Dataset {
     mutable FlightGround ground;
     std::shared_ptr<RawTimelineCache> raw_timeline;
 };
+
+bool write_export_slice(const Dataset& dataset, std::istream& input, std::ostream& output) {
+    std::array<double, 2> times;
+    if (!read(input, times) || !std::isfinite(times[0]) || !std::isfinite(times[1]) || times[1] < times[0] ||
+        input.peek() != std::char_traits<char>::eof()) return false;
+    const auto range = [&](const LocationColumns& columns) {
+        const auto& timestamps = columns.timestamps;
+        auto first = std::lower_bound(timestamps.begin(), timestamps.end(), times[0]);
+        auto last = std::lower_bound(first, timestamps.end(), times[1]);
+        if (first != timestamps.begin()) --first;
+        if (last != timestamps.end()) ++last;
+        return std::array<std::size_t, 2>{std::size_t(first - timestamps.begin()), std::size_t(last - first)};
+    };
+    const auto& original = *dataset.source;
+    const auto& timeline = dataset.derived ? dataset.derived->timeline : original.timeline();
+    const auto timeline_range = range(timeline);
+    const auto gps_range = range(original.footprint);
+    const auto processed_range = dataset.derived ? range(dataset.derived->processed) : std::array<std::size_t, 2>{};
+    const auto processed_bounds = dataset.derived ? dataset.derived->processed_bounds : std::array<double, 2>{};
+    if (timeline_range[1] > 2'000'000 || gps_range[1] > 2'000'000 || processed_range[1] > 2'000'000) return false;
+    write(output, std::array<double, 12>{double(timeline_range[1]), double(gps_range[1]), double(processed_range[1]),
+        double(bool(dataset.derived)), processed_bounds[0], processed_bounds[1], original.bounds[0], original.bounds[1],
+        original.bounds[2], original.bounds[3], original.time_bounds[0], original.time_bounds[1]});
+    const auto write_columns = [&](const LocationColumns& columns, const std::array<std::size_t, 2>& selection, bool altitude) {
+        const auto [first, count] = selection;
+        if (!count) return;
+        output.write(reinterpret_cast<const char*>(columns.timestamps.data() + first), count * sizeof(double));
+        output.write(reinterpret_cast<const char*>(columns.coordinates.data() + first * 2), count * 2 * sizeof(double));
+        if (altitude) output.write(reinterpret_cast<const char*>(columns.altitudes.data() + first), count * sizeof(double));
+    };
+    write_columns(timeline, timeline_range, true);
+    write_columns(original.footprint, gps_range, false);
+    if (dataset.derived) write_columns(dataset.derived->processed, processed_range, false);
+    return bool(output);
+}
 
 class Worker {
 public:
@@ -148,12 +183,12 @@ public:
             reply(request.id, 0, {});
             return;
         }
-        if (command == fit || command == flights || command == ground_flights) {
+        if (command == fit || command == fit_export || command == flights || command == ground_flights) {
             request.cancelled = std::make_shared<std::atomic_bool>(false);
             std::lock_guard<std::mutex> lock(jobs_mutex);
             jobs.emplace(request.id, request.cancelled);
         }
-        const auto worker_id = command == fit ? select_trajectory :
+        const auto worker_id = command == export_slice ? export_slice : command == fit || command == fit_export ? select_trajectory :
             command >= ground_begin ? flights : command;
         auto& worker = workers[worker_id];
         if (!worker) worker = std::make_unique<Worker>([this](Request current) { run(std::move(current)); });
@@ -206,7 +241,8 @@ private:
         const auto source = dataset(id);
         if (!source) return "Native dataset is closed";
         const auto& raw = source->source->footprint;
-        if (command == fit) return fit_dataset(request, *source, input, output);
+        if (command == export_slice) return write_export_slice(*source, input, output) ? nullptr : "Invalid export trajectory range";
+        if (command == fit || command == fit_export) return fit_dataset(request, *source, input, output);
         if (command == timeline) {
             // The timeline thread owns both the raw speed index and the derived views.
             auto& raw_metrics = source->raw_timeline->metrics;
@@ -349,7 +385,7 @@ private:
         }
         write(output, stats);
         write(output, std::array<double, 1>{end});
-        write_trajectory_columns(output, *derived);
+        if (request.command == fit) write_trajectory_columns(output, *derived);
         return nullptr;
     }
 
@@ -366,7 +402,7 @@ private:
     // Accessed only by the trajectory worker.
     std::string orientation_revision, orientation_samples;
     // Destroy and join workers before releasing the datasets they read.
-    std::array<std::unique_ptr<Worker>, ping + 1> workers;
+    std::array<std::unique_ptr<Worker>, export_slice + 1> workers;
 };
 } // namespace
 
@@ -380,7 +416,7 @@ int serve_datasets() {
     std::array<double, 4> header;
     while (read(std::cin, header)) {
         const auto [request, command, dataset, size] = header;
-        if (request < 1 || !natural(request, max_id) || !natural(command, ground_flights) ||
+        if (request < 1 || !natural(request, max_id) || !natural(command, fit_export) ||
             dataset < 1 || !natural(dataset, max_id) || !natural(size, max_frame)) return 2;
         std::string bytes(static_cast<std::size_t>(size), '\0');
         if (!read(std::cin, bytes)) return 2;

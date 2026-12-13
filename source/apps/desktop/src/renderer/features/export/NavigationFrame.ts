@@ -1,6 +1,6 @@
 import type maplibregl from "maplibre-gl";
 import type {createPublicBasemap} from "../map/PublicBasemap";
-import {ROAD_OPACITY_SCALE} from "../map/basemapStyle";
+import {ROAD_OPACITY_SCALE} from "../../../shared/basemapStyle";
 import {waitForMapFrame} from "../../render-engine/MapFrameBarrier";
 import {drawMinimapTrail, type TrailPoint} from "./MinimapTrail";
 import {MINIMAP_SIZE} from "./CircularMinimap";
@@ -17,8 +17,8 @@ export class FrameRenderError extends Error {
 }
 
 export function composeNavigationFrame(canvas: HTMLCanvasElement, map: maplibregl.Map | null,
-  publicMap: PublicBasemap | null, trail?: readonly TrailPoint[]) {
-  const source = map?.getCanvas();
+  publicMap: PublicBasemap | null, trail?: readonly TrailPoint[], nativeBase?: HTMLCanvasElement) {
+  const source = nativeBase ?? map?.getCanvas();
   const width = source?.width ?? MINIMAP_SIZE, height = source?.height ?? MINIMAP_SIZE;
   if (canvas.width !== width || canvas.height !== height) {canvas.width=width;canvas.height=height;}
   const context=canvas.getContext("2d")!;

@@ -1,4 +1,5 @@
 import { addProtocol, MercatorCoordinate, type ExpressionSpecification, type Map as GLMap } from "maplibre-gl";
+import { measureLightPollutionExposure, prepareLightPollutionTile } from "../map/terrainTileClient";
 import { daylightDisplayZones, type ObservationPoint } from "./astronomy";
 
 const atlas = "https://djlorenz.github.io/astronomy";
@@ -21,41 +22,14 @@ addProtocol(classTileProtocol, async ({url}, {signal}) => {
   // The atlas omits dark raster tiles and serves a separate black tile for them.
   if (response.status === 404) response = await fetch(`${rasterTiles}/black.png`, {signal});
   if (!response.ok) throw new Error(`光污染瓦片加载失败 (${response.status})`);
-  const bitmap = await createImageBitmap(await response.blob(), { colorSpaceConversion: "none" });
-  try {
-    signal.throwIfAborted();
-    const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
-    const context = canvas.getContext("2d");
-    if (!context) throw new Error("无法转换光污染瓦片");
-    context.drawImage(bitmap, 0, 0);
-    const image = context.getImageData(0, 0, bitmap.width, bitmap.height);
-    const {data} = image;
-    for (let i = 0; i < data.length; i += 4) {
-      const key = (data[i] << 16) | (data[i + 1] << 8) | data[i + 2];
-      const gray = tileGrays.get(key) ?? Math.min(encodedPeak, data[i]);
-      data[i] = data[i + 1] = 0;
-      data[i + 2] = gray;
-    }
-    const samples = new Uint8Array(meterSize ** 2);
-    for (let y = 0; y < meterSize; y++) {
-      for (let x = 0; x < meterSize; x++) {
-        const u = Math.floor((x + 0.5) * bitmap.width / meterSize);
-        const v = Math.floor((y + 0.5) * bitmap.height / meterSize);
-        samples[y * meterSize + x] = data[(v * bitmap.width + u) * 4 + 2];
-      }
-    }
-    context.putImageData(image, 0, 0);
-    const grayTile = await canvas.convertToBlob({ type: "image/png" });
-    signal.throwIfAborted();
-    const bytes = await grayTile.arrayBuffer();
-    signal.throwIfAborted();
-    meterTiles.delete(tile);
-    meterTiles.set(tile, samples);
-    if (meterTiles.size > 256) meterTiles.delete(meterTiles.keys().next().value!);
-    return {data: bytes};
-  } finally {
-    bitmap.close();
-  }
+  const result = await prepareLightPollutionTile(new Uint8Array(await response.arrayBuffer()), tilePalette, signal);
+  signal.throwIfAborted();
+  const sampleBytes = meterSize ** 2;
+  if (result.byteLength <= sampleBytes) throw new Error("光污染瓦片数据不完整");
+  meterTiles.delete(tile);
+  meterTiles.set(tile, result.slice(0, sampleBytes));
+  if (meterTiles.size > 256) meterTiles.delete(meterTiles.keys().next().value!);
+  return {data: result.slice(sampleBytes).buffer};
 });
 
 // Lorenz zones use the ratio of artificial to natural zenith brightness.
@@ -71,7 +45,7 @@ const atlasZones = [
 ] as const;
 
 const grayForZone = (index: number) => Math.round(index * encodedPeak / (atlasZones.length - 1));
-const tileGrays = new Map(atlasZones.map(([, hex], index) => [Number.parseInt(hex.slice(1), 16), grayForZone(index)]));
+const tilePalette = Float64Array.from(atlasZones.flatMap(([, hex], index) => [Number.parseInt(hex.slice(1), 16), grayForZone(index)]));
 export const lightPollutionZones = atlasZones.map(([zone, , upper], index) =>
   [zone, lightPollutionGray(index, defaultLightPollutionExposure), upper] as const
 );
@@ -119,25 +93,23 @@ function exposureRamp(exposure: number): ExpressionSpecification {
   ] as ExpressionSpecification;
 }
 
-function meterExposure(map: GLMap, ambient: Uint8ClampedArray | undefined) {
+function collectExposureSamples(map: GLMap, ambient: Uint8ClampedArray | undefined) {
   const { clientWidth: width, clientHeight: height } = map.getContainer();
   const zoom = Math.min(maxTileZoom, Math.max(0, Math.round(map.getZoom() - 1)));
-  const histogram = new Uint16Array(256);
-  let available = 0;
   const { width: columns, height: rows } = lightPollutionMeterGrid;
+  const samples = new Uint8Array(columns * rows);
+  let available = 0;
   const daylightFloor = lightPollutionZoneCode(daylightDisplayZones.water);
   for (let row = 0; row < rows; row++) {
     for (let column = 0; column < columns; column++) {
       const ambientCode = ambient?.[(row * columns + column) * 4] ?? 0;
       if (ambientCode >= daylightFloor) {
-        histogram[ambientCode]++;
-        available++;
+        samples[available++] = ambientCode;
         continue;
       }
       const point = map.unproject([(column + 0.5) * width / columns, (row + 0.5) * height / rows]).wrap();
       if (point.lat < coverage[1] || point.lat >= coverage[3]) {
-        histogram[ambientCode]++;
-        available++;
+        samples[available++] = ambientCode;
         continue;
       }
       const coordinate = MercatorCoordinate.fromLngLat(point);
@@ -152,19 +124,11 @@ function meterExposure(map: GLMap, ambient: Uint8ClampedArray | undefined) {
         break;
       }
       if (pollution !== undefined || ambientCode > 0) {
-        histogram[Math.max(pollution ?? 0, ambientCode)]++;
-        available++;
+        samples[available++] = Math.max(pollution ?? 0, ambientCode);
       }
     }
   }
-  if (!available) return null;
-  const rank = Math.ceil(available * 0.99);
-  for (let gray = 0, count = 0; gray < histogram.length; gray++) {
-    count += histogram[gray];
-    if (count < rank) continue;
-    return gray ? meterTarget * encodedPeak / gray : null;
-  }
-  return null;
+  return samples.subarray(0, available);
 }
 
 export function addLightPollutionLayer(map: GLMap, onExposure: (exposure: number) => void, meter: LightPollutionMeter) {
@@ -194,12 +158,26 @@ export function addLightPollutionLayer(map: GLMap, onExposure: (exposure: number
   let lastFrame = 0;
   let frame = 0;
   let needsMetering = false;
+  let metering = false;
+  const controller = new AbortController();
   onExposure(meterTarget);
   const animate = (now: number) => {
     frame = 0;
-    if (needsMetering) {
+    if (needsMetering && !metering) {
       needsMetering = false;
-      target = meterExposure(map, meter.ambient) ?? target;
+      metering = true;
+      const samples = collectExposureSamples(map, meter.ambient);
+      void measureLightPollutionExposure(samples, meterTarget, encodedPeak, controller.signal)
+        .then(next => {
+          if (!controller.signal.aborted && !needsMetering && next !== null) target = next;
+        }).catch(error => {
+          if (!controller.signal.aborted) console.warn("光污染曝光计算失败", error);
+        }).finally(() => {
+          metering = false;
+          if (!controller.signal.aborted && !frame && (needsMetering || exposure !== target)) {
+            frame = requestAnimationFrame(animate);
+          }
+        });
     }
     const elapsed = lastFrame ? Math.min(100, now - lastFrame) : 16;
     exposure += (target - exposure) * (1 - Math.exp(-elapsed / 350));
@@ -226,6 +204,7 @@ export function addLightPollutionLayer(map: GLMap, onExposure: (exposure: number
   map.on("resize", schedule);
   schedule();
   return () => {
+    controller.abort();
     delete meter.refresh;
     cancelAnimationFrame(frame);
     map.off("sourcedata", sourceChanged);

@@ -5,9 +5,115 @@ import {unpackMotionGpsResult,type MotionGpsWireUpdate} from "../shared/motionGp
 import type {LocalSpeechStatus,LocalSpeechUpdate} from "../shared/localSpeech";
 import type { AudioDocument, AudioBlock } from "../../../../packages/media/src/audio-document";
 import type { CompositeExportRequest, OfflineExportOptions, OfflineExportSession, OfflineExportSegment } from "../shared/overlayExport";
-import type {GpuExportResult, GpuOverlayRequest, GpuOverlayStart} from "../shared/gpuOverlay";
+import type {GpuExportResult, GpuOverlayRequest, GpuOverlayStart, NativeGpuOverlayRequest, NativeTrailInput, PreviewHudFrame} from "../shared/gpuOverlay";
 import type { DisplayHDRInfo } from "../shared/display";
-import { contextBridge, ipcRenderer } from "electron";
+import { contextBridge, ipcRenderer, sharedTexture } from "electron";
+import type {InteractiveMapCamera} from "../main/interactiveMapTexture";
+import type {FeatureCollection, Geometry} from "geojson";
+import type {NativeBasemapVisibility} from "../shared/nativeMapStyle";
+import {requestGPUDevice, type GPU} from "../renderer/shared/gpu";
+
+const hdrSurfaces = new WeakMap<HTMLCanvasElement, Promise<{device: GPU; context: GPU; width: number; height: number}>>();
+
+async function presentNativeHdr(canvas: HTMLCanvasElement, frame: VideoFrame) {
+  let pending = hdrSurfaces.get(canvas);
+  if (!pending) {
+    pending = requestGPUDevice().then(device => {
+      const context = (canvas as GPU).getContext("webgpu");
+      if (!context) throw new Error("Native HDR canvas has no WebGPU context");
+      void device.lost.then(() => hdrSurfaces.delete(canvas));
+      return {device, context, width: 0, height: 0};
+    }).catch(error => { hdrSurfaces.delete(canvas); throw error; });
+    hdrSurfaces.set(canvas, pending);
+  }
+  const surface = await pending;
+  const {device, context} = surface;
+  const width = frame.displayWidth, height = frame.displayHeight;
+  const probe = canvas.hasAttribute("data-probe-hdr");
+  if (surface.width !== width || surface.height !== height) {
+    canvas.width = surface.width = width;
+    canvas.height = surface.height = height;
+    context.configure({device, format: "rgba16float", alphaMode: "premultiplied",
+      toneMapping: {mode: "extended"}, usage: probe ? 0x13 : 0x12}); // COPY_DST | RENDER_ATTACHMENT; probe also reads back.
+  }
+  const texture = context.getCurrentTexture();
+  device.queue.copyExternalImageToTexture({source: frame}, {texture, premultipliedAlpha: true}, [width, height]);
+  if (probe) {
+    const buffer = device.createBuffer({size: 256, usage: 0x09}); // MAP_READ | COPY_DST
+    try {
+      const commands = device.createCommandEncoder();
+      commands.copyTextureToBuffer({texture, origin: [width >> 1, height >> 1]}, {buffer, bytesPerRow: 256}, [1, 1]);
+      device.queue.submit([commands.finish()]);
+      await buffer.mapAsync(1);
+      canvas.dataset.hdrProbePixel = Array.from(new Uint16Array(buffer.getMappedRange(), 0, 4)).join(",");
+    } finally {
+      buffer.destroy();
+    }
+  }
+}
+
+ipcRenderer.on("native-map:failed", (_event, id: string) => document.getElementById(id)?.dispatchEvent(new Event("native-map-failed")));
+ipcRenderer.on("native-map:textures", (event, canvasId: string) => {
+    const port = event.ports[0];
+    if (!port) return;
+    let latestFrame = 0;
+    port.onmessage = async ({data}) => {
+      let imported: Electron.SharedTextureImportedSubtle | undefined;
+      let failure: string | undefined;
+      const release = () => port.postMessage({frame: data.frame, error: failure});
+      try {
+        const canvas = document.getElementById(canvasId);
+        if (!(canvas instanceof HTMLCanvasElement)) return;
+        latestFrame = data.frame;
+        const sibling = canvas.nextElementSibling;
+        const hdrOutput = sibling instanceof HTMLCanvasElement && sibling.hasAttribute("data-native-hdr-output") ? sibling : null;
+        const ntHandle = Buffer.alloc(8);
+        ntHandle.writeBigUInt64LE(BigInt(data.handle));
+        imported = sharedTexture.subtle.importSharedTexture({
+          codedSize: {width: data.width, height: data.height}, pixelFormat: data.pixelFormat, handle: {ntHandle},
+          ...(data.pixelFormat === "rgbaf16" ? {colorSpace: {
+            primaries: "bt709", transfer: "linear", matrix: "rgb", range: "full",
+          } as const} : {}),
+        });
+        const frame = imported.getVideoFrame();
+        try {
+          if (data.pixelFormat === "rgbaf16") {
+            await presentNativeHdr(hdrOutput ?? canvas, frame);
+            if (document.getElementById(canvasId) !== canvas || latestFrame !== data.frame) return;
+            if (hdrOutput) {
+              hdrOutput.hidden = false;
+              canvas.style.opacity = "0";
+            }
+          }
+          else {
+            const context = canvas.getContext("2d");
+            if (!context) return;
+            if (canvas.hasAttribute("data-native-hud")) {
+              const x = canvas.width / 1920, y = canvas.height / 1080;
+              context.clearRect(0, 0, canvas.width, canvas.height);
+              context.drawImage(frame, data.left * x, data.top * y, frame.displayWidth * x, frame.displayHeight * y);
+            } else {
+              if (canvas.width !== frame.displayWidth) canvas.width = frame.displayWidth;
+              if (canvas.height !== frame.displayHeight) canvas.height = frame.displayHeight;
+              context.drawImage(frame, 0, 0);
+            }
+            if (hdrOutput) {
+              hdrOutput.hidden = true;
+              canvas.style.opacity = "";
+            }
+          }
+        }
+        finally { frame.close(); }
+        queueMicrotask(() => canvas.dispatchEvent(new Event("native-map-frame")));
+      } catch (error) {
+        failure = String(error);
+      } finally {
+        if (imported) imported.release(release);
+        else release();
+      }
+    };
+});
+contextBridge.exposeInMainWorld("replayMapTexture", {receive: () => Boolean(sharedTexture?.subtle)});
 import { ALIGN_MEDIA_CHANNEL, type MediaAlignmentRequest, type MediaAlignmentResult } from "../shared/mediaAlignment";
 import type { AppSettings } from "../shared/settings";
 import type { ConfirmedFlightRecord, FlightGroundResume, FlightScreeningCache } from "../shared/confirmedFlight";
@@ -45,9 +151,28 @@ export interface DesktopBridge {
   beginExportEstimate(options: OfflineExportOptions, composite?: CompositeExportRequest): Promise<OfflineExportSession | null>;
   writeOfflineExportFrame(id: string, segment: number, frame: number, rgba: Uint8Array): Promise<void>;
   gpuExportAvailable: boolean;
+  nativeMainMap: boolean;
+  nativeMapExportAvailable: boolean;
+  softwareNativeMapExportAvailable: boolean;
+  amfNativeMapExportAvailable: boolean;
+  openNativeMap(id: string, width: number, height: number, visibility: NativeBasemapVisibility,
+    annotations: FeatureCollection<Geometry>, preview?: boolean): Promise<boolean>;
+  moveNativeMap(id: string, camera: InteractiveMapCamera): void;
+  updateNativeMapAnnotations(id: string, annotations: FeatureCollection<Geometry>): void;
+  updateNativeMapTransit(id: string, stations: FeatureCollection<Geometry>): void;
+  setNativeMapTransitVisible(id: string, visible: boolean): void;
+  setNativeMapBasemapVisibility(id: string, visibility: NativeBasemapVisibility): void;
+  selectNativeMapTransit(id: string): void;
+  meterNativeMapTerrain(id: string): void;
+  setNativeMapHDRHeadroom(id: string, headroom: number): void;
+  updateNativeMapFootprints(id: string, coordinates: Float64Array | readonly (readonly (readonly [number, number])[])[], coarse?: boolean): void;
+  openNativeHud(id: string, trajectory?: NativeTrailInput): Promise<boolean>;
+  updateNativeHud(id: string, frame: PreviewHudFrame | null): void;
+  closeNativeHud(id: string): void;
+  closeNativeMap(id: string): void;
   amfGpuExportAvailable: boolean;
   timelineFrameGrid: boolean;
-  runGpuExport(id: string, options: OfflineExportOptions, request: CompositeExportRequest, snapshot: GpuOverlayRequest | null): Promise<GpuExportResult | null>;
+  runGpuExport(id: string, options: OfflineExportOptions, request: CompositeExportRequest, snapshot: GpuOverlayRequest | NativeGpuOverlayRequest | null, estimate?: boolean): Promise<GpuExportResult | null>;
   cancelGpuExport(id: string): Promise<void>;
   onGpuExportProgress(listener: (id: string, progress: number) => void): () => void;
   onGpuOverlayStart(listener: (start: GpuOverlayStart) => void): () => void;
@@ -135,10 +260,30 @@ const bridge: DesktopBridge = Object.freeze({
   beginExportEstimate: (options: OfflineExportOptions, composite?: CompositeExportRequest) => ipcRenderer.invoke("export:estimate-begin", options, composite),
   writeOfflineExportFrame: (id: string, segment: number, frame: number, rgba: Uint8Array) => ipcRenderer.invoke("export:offline-frame", id, segment, frame, rgba),
   gpuExportAvailable: bootstrap.gpuExportAvailable === true,
+  nativeMainMap: bootstrap.nativeMainMap === true,
+  nativeMapExportAvailable: bootstrap.nativeMapExportAvailable === true,
+  softwareNativeMapExportAvailable: bootstrap.softwareNativeMapExportAvailable === true,
+  amfNativeMapExportAvailable: bootstrap.amfNativeMapExportAvailable === true,
+  openNativeMap: (id: string, width: number, height: number, visibility: NativeBasemapVisibility,
+    annotations: FeatureCollection<Geometry>, preview?: boolean) =>
+    ipcRenderer.invoke("native-map:open", id, width, height, visibility, annotations, preview),
+  moveNativeMap: (id: string, camera: InteractiveMapCamera) => ipcRenderer.send("native-map:camera", id, camera),
+  updateNativeMapAnnotations: (id: string, annotations: FeatureCollection<Geometry>) => ipcRenderer.send("native-map:annotations", id, annotations),
+  updateNativeMapTransit: (id: string, stations: FeatureCollection<Geometry>) => ipcRenderer.send("native-map:stations", id, stations),
+  setNativeMapTransitVisible: (id: string, visible: boolean) => ipcRenderer.send("native-map:transit-visibility", id, visible),
+  setNativeMapBasemapVisibility: (id: string, visibility: NativeBasemapVisibility) => ipcRenderer.send("native-map:basemap-visibility", id, visibility),
+  selectNativeMapTransit: (id: string) => ipcRenderer.send("native-map:select-transit", id),
+  meterNativeMapTerrain: (id: string) => ipcRenderer.send("native-map:meter-terrain", id),
+  setNativeMapHDRHeadroom: (id: string, headroom: number) => ipcRenderer.send("native-map:hdr-headroom", id, headroom),
+  updateNativeMapFootprints: (id: string, coordinates: Float64Array | readonly (readonly (readonly [number, number])[])[], coarse?: boolean) => ipcRenderer.send("native-map:footprints", id, coordinates, coarse),
+  openNativeHud: (id: string, trajectory?: NativeTrailInput) => ipcRenderer.invoke("native-hud:open", id, trajectory),
+  updateNativeHud: (id: string, frame: PreviewHudFrame | null) => ipcRenderer.send("native-hud:frame", id, frame),
+  closeNativeHud: (id: string) => ipcRenderer.send("native-hud:close", id),
+  closeNativeMap: (id: string) => ipcRenderer.send("native-map:close", id),
   amfGpuExportAvailable: bootstrap.amfGpuExportAvailable === true,
   timelineFrameGrid: bootstrap.timelineFrameGrid === true,
-  runGpuExport: (id: string, options: OfflineExportOptions, request: CompositeExportRequest, snapshot: GpuOverlayRequest | null) =>
-    ipcRenderer.invoke("export:gpu-run", id, options, request, snapshot),
+  runGpuExport: (id: string, options: OfflineExportOptions, request: CompositeExportRequest, snapshot: GpuOverlayRequest | NativeGpuOverlayRequest | null, estimate?: boolean) =>
+    ipcRenderer.invoke("export:gpu-run", id, options, request, snapshot, estimate),
   cancelGpuExport: (id: string) => ipcRenderer.invoke("export:gpu-cancel", id),
   onGpuExportProgress: (listener: (id: string, progress: number) => void) => {
     const handler = (_event: Electron.IpcRendererEvent, id: string, progress: number) => listener(id, progress);

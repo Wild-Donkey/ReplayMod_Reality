@@ -1,6 +1,7 @@
 import type { PointDataset } from "../../../../../../packages/data/src";
 import type { AppliedMotionResult } from "../../../shared/mediaAlignment";
 import { packMotionGpsResult } from "../../../shared/motionGpsWire";
+import { nativeMotionDataset } from "../../../shared/nativeMotionDataset";
 
 const column = (values: readonly number[] | Float64Array) => values instanceof Float64Array ? values : Float64Array.from(values);
 
@@ -22,14 +23,7 @@ export async function motionInputPoints(dataset: PointDataset, start: number, du
 
 /** Source arrays, source identity and source selection remain available. */
 export async function withProcessedTrajectory(raw: PointDataset, result: AppliedMotionResult): Promise<PointDataset> {
-  if ("nativeDatasetId" in result) return {
-    ...raw, nativeDatasetId: result.nativeDatasetId,
-    timelineCoordinates: result.display.timeline.coordinates, timelineTimestamps: result.display.timeline.timestamps,
-    timelineAltitudes: result.display.timeline.altitudes, processedMotion: {
-      footprintTimestamps: result.display.processed.timestamps, footprintCoordinates: result.display.processed.coordinates,
-      headings: result.display.processed.altitudes, timeBounds: [result.videoStartSeconds * 1000, result.videoEndSeconds * 1000],
-    },
-  };
+  if ("nativeDatasetId" in result) return nativeMotionDataset(raw, result);
   if (result.points.length < 2) return raw;
   const desktop = window.replaymod;
   if (!desktop) throw new Error("轨迹处理需要桌面应用");

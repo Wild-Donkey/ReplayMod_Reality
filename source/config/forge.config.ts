@@ -14,6 +14,23 @@ const { buildCore, resource: coreResource } = requireFromSource("./scripts/nativ
   resource: string;
 };
 const windowsExifToolResources = ["../.tools/exiftool/exiftool.exe", "../.tools/exiftool/exiftool_files"];
+const buildExportTexture = requireFromSource("./scripts/native/build-export-texture.cjs") as
+  { (amf?: boolean, nativeMap?: boolean): string; configureMapSdk(): string | undefined };
+
+function buildWindowsExporters() {
+  const sdk = buildExportTexture.configureMapSdk();
+  const amf = Boolean(process.env.REPLAYMOD_AMF_SDK_INCLUDE);
+  const resources = [buildExportTexture()];
+  if (amf) resources.push(buildExportTexture(true));
+  if (sdk) {
+    resources.push(buildExportTexture(false, true));
+    if (amf) resources.push(buildExportTexture(true, true));
+    resources.push(path.resolve(sdk, "bin/maplibre-native-c.dll"), path.resolve(sdk, "share/maplibre-native-c"));
+    const runtime = path.resolve(sdk, "bin/vcruntime140.dll");
+    if (existsSync(runtime)) resources.push(runtime);
+  }
+  return resources;
+}
 
 class PortableZipMaker extends MakerZIP {
   override async make(options: Parameters<MakerZIP["make"]>[0]): Promise<string[]> {
@@ -38,14 +55,10 @@ const config: ForgeConfig = {
     preStart: async () => {
       const rebuild = process.env.REPLAYMOD_REBUILD_NATIVE === "1";
       if (process.platform === "win32") {
-        try { requireFromSource("./scripts/native/build-export-texture.cjs")(); }
+        try { buildWindowsExporters(); }
         catch (error) { console.warn("Windows GPU export helper could not be built", error); }
       }
-      if (rebuild || !existsSync(coreResource)) {
-        console.log("Building C++ core...");
-        buildCore(rebuild);
-        console.log("C++ core ready.");
-      }
+      buildCore(rebuild);
       const helpers = process.platform === "win32"
         ? [["hdr-display.exe", "build-hdr.cjs"], ["scroll-input-win.node", "build-scroll-input.cjs"]]
         : process.platform === "darwin"
@@ -80,13 +93,8 @@ const config: ForgeConfig = {
       }
       buildCore();
       if (platform === "win32") {
-        const gpuExporter = requireFromSource("./scripts/native/build-export-texture.cjs")() as string;
         const resources = forge.packagerConfig.extraResource as string[];
-        forge.packagerConfig.extraResource = [...new Set([...resources, gpuExporter])];
-        if (process.env.REPLAYMOD_AMF_SDK_INCLUDE) {
-          const amfExporter = requireFromSource("./scripts/native/build-export-texture.cjs")(true) as string;
-          forge.packagerConfig.extraResource.push(amfExporter);
-        }
+        forge.packagerConfig.extraResource = [...new Set([...resources, ...buildWindowsExporters()])];
       }
       if (process.platform === "win32" && windowsExifToolResources.every(file => existsSync(file))) {
         const resources = forge.packagerConfig.extraResource as string[];

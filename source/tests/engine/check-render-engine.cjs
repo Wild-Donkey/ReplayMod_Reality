@@ -904,7 +904,7 @@ assert.ok(Math.abs(scene.current.cursor.coordinate[0] - 0.0025) < 1e-12);
 
 // --- Footprint LOD policy ------------------------------------------------
 {
-  const {compileFootprintPaths,FOOTPRINT_BREAK_DURATION}=load('FootprintGeometry');
+  const {compileFootprintPaths,footprintPathsInView,FOOTPRINT_BREAK_DURATION}=load('FootprintGeometry');
   const raw=[0,0,2,4,4,0,8,0,10,0];
   const paths=compileFootprintPaths(raw,[0,1000,2000,FOOTPRINT_BREAK_DURATION+3000,FOOTPRINT_BREAK_DURATION+4000]);
   assert.equal(paths.length,2);
@@ -913,6 +913,10 @@ assert.ok(Math.abs(scene.current.cursor.coordinate[0] - 0.0025) < 1e-12);
   assert.equal(raw[3],4);
   const crossing=compileFootprintPaths([179.9,0,-179.9,0],[0,1000]);
   assert(Math.abs(crossing[0][1][0]-180.1)<1e-9);
+  const visible=footprintPathsInView([...crossing,[[0,0],[1,0]]],179.95,-179.95,-1,1);
+  assert.equal(visible.length,1);
+  assert.equal(visible[0].length,2);
+  assert.equal(footprintPathsInView(paths,30,31,-1,1).length,0);
   const invalid=compileFootprintPaths([0,0,1,0,NaN,0,2,0,3,0],[0,1,2,3,4]);
   assert.equal(invalid.length,2);
   assert.equal(invalid[0].length,2);

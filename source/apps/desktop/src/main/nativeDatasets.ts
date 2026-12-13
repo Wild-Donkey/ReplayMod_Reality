@@ -7,7 +7,7 @@ import { timelineMetricOperations, timelineQueryTimes, type TimelineMetricQuery 
 import { NativeBinarySession } from "./nativeBinarySession";
 
 const MAX_FRAME_BYTES = 256 * 1024 * 1024;
-enum Operation { Import, Timeline, Footprint, Select, Release, Fit, Cancel, Flights, Ping = 10, GroundBegin, GroundPlan, GroundTile, GroundCheckpoint, GroundFlights }
+enum Operation { Import, Timeline, Footprint, Select, Release, Fit, Cancel, Flights, Ping = 10, GroundBegin, GroundPlan, GroundTile, GroundCheckpoint, GroundFlights, ExportSlice, FitExport }
 
 interface Pending {
   resolve: (payload: Buffer) => void;
@@ -78,6 +78,29 @@ export class NativeDatasets {
     return [values[0], values[1]];
   }
 
+  async exportSlice(id: number, start: number, end: number, signal?: AbortSignal): Promise<PointDataset> {
+    const values = this.columns(await this.request(Operation.ExportSlice, id, [Float64Array.of(start, end)], signal), 12);
+    const [timelineCount, gpsCount, processedCount, derived, processedStart, processedEnd, west, south, east, north, first, last] = values;
+    if (![timelineCount, gpsCount, processedCount].every(count => Number.isSafeInteger(count) && count >= 0) ||
+        (derived !== 0 && derived !== 1) || values.length !== 12 + timelineCount * 4 + (gpsCount + processedCount) * 3) {
+      throw new Error("Invalid native export trajectory columns");
+    }
+    let offset = 12;
+    const take = (count: number) => {
+      const column = values.subarray(offset, offset + count);
+      offset += count;
+      return column;
+    };
+    const timelineTimestamps = take(timelineCount), timelineCoordinates = take(timelineCount * 2), timelineAltitudes = take(timelineCount);
+    const footprintTimestamps = take(gpsCount), footprintCoordinates = take(gpsCount * 2);
+    const processedMotion: PointDataset["processedMotion"] = derived ? {footprintTimestamps: take(processedCount),
+      footprintCoordinates: take(processedCount * 2), timeBounds: [processedStart, processedEnd]} : undefined;
+    return {nativeDatasetId: id, sourceName: "", timelineTimestamps, timelineCoordinates, timelineAltitudes,
+      footprintTimestamps, footprintCoordinates, processedMotion, footprintPointCount: gpsCount, pointCount: timelineCount,
+      photoPointCount: 0, skippedRowCount: 0, photoTimestamps: [], photoCoordinates: [],
+      bounds: [west, south, east, north], timeBounds: [first, last]};
+  }
+
   async timeline(id: number, query: TimelineMetricQuery) {
     const {operation, start, end, count, bandwidth} = query;
     const times = timelineQueryTimes(query);
@@ -102,10 +125,10 @@ export class NativeDatasets {
       Float64Array.from(excluded.flat()),
     ]), 2);
     const lod = footprintLodModes[values[0]];
-    if (!lod || values[1] !== values.length - 2 || values[1] % 2 !== 0 || (lod !== "coarse" && values[1] !== 0)) {
+    if (!lod || values[1] !== values.length - 2 || values[1] % 2 !== 0 || (lod === "line" && values[1] !== 0)) {
       throw new Error("Invalid native footprint result");
     }
-    return lod === "coarse" ? {lod, coordinates: values.subarray(2)} : {lod};
+    return lod !== "line" ? {lod, coordinates: values.subarray(2)} : {lod};
   }
 
   hasOrientation(revision: string) {
@@ -114,18 +137,7 @@ export class NativeDatasets {
 
   async fit(id: number, start: number, end: number, rate: number, orientation: readonly OrientationSample[] | undefined,
     signal: AbortSignal, progress: (update: {completed: number; total: number}) => void, revision = ""): Promise<NativeMotionDisplay> {
-    const nativeDatasetId = ++this.datasetId;
-    const samples = new Float64Array((orientation?.length ?? 0) * 5);
-    orientation?.forEach(({timeSeconds, quaternion}, index) => {
-      samples[index * 5] = timeSeconds;
-      samples.set(quaternion, index * 5 + 1);
-    });
-    try {
-      const values = this.columns(await this.request(Operation.Fit, id, [
-        Float64Array.of(nativeDatasetId, start, end, rate, Number(orientation !== undefined)), Buffer.from(revision + "\0"), samples,
-      ], signal, progress), 12);
-      signal.throwIfAborted();
-      this.orientationRevision = revision;
+    return this.requestFit(Operation.Fit, id, start, end, rate, orientation, signal, progress, revision, (values, nativeDatasetId) => {
       const [version, pointCount, contextCount, fittedWindows, attitudeConstraints, , , bridgedIntervals,
         videoEndSeconds, columnVersion, timelineCount, processedCount] = values;
       if (version !== 3 || columnVersion !== 1 ||
@@ -143,6 +155,36 @@ export class NativeDatasets {
         display: {timeline: read(12, timelineCount), processed: read(12 + timelineCount * 4, processedCount)},
         reason: attitudeConstraints ? "使用 DJI 姿态约束轨迹方向。" : "使用 GPS 和运动平滑约束拟合轨迹。",
       };
+    });
+  }
+
+  fitForExport(id: number, start: number, end: number, rate: number, orientation: readonly OrientationSample[] | undefined,
+    signal: AbortSignal, progress: (update: {completed: number; total: number}) => void, revision = "") {
+    return this.requestFit(Operation.FitExport, id, start, end, rate, orientation, signal, progress, revision, (values, nativeDatasetId) => {
+      const [version, pointCount, , , attitudeConstraints] = values;
+      if (values.length !== 9 || version !== 3 || !Number.isSafeInteger(pointCount) || pointCount < 2 ||
+          !Number.isSafeInteger(attitudeConstraints) || attitudeConstraints < 0) throw new Error("Invalid native export trajectory fit");
+      return {nativeDatasetId, pointCount, attitudeConstraints};
+    });
+  }
+
+  private async requestFit<T>(operation: Operation.Fit | Operation.FitExport, id: number, start: number, end: number, rate: number,
+    orientation: readonly OrientationSample[] | undefined, signal: AbortSignal,
+    progress: (update: {completed: number; total: number}) => void, revision: string,
+    decode: (values: Float64Array, nativeDatasetId: number) => T): Promise<T> {
+    const nativeDatasetId = ++this.datasetId;
+    const samples = new Float64Array((orientation?.length ?? 0) * 5);
+    orientation?.forEach(({timeSeconds, quaternion}, index) => {
+      samples[index * 5] = timeSeconds;
+      samples.set(quaternion, index * 5 + 1);
+    });
+    try {
+      const values = this.columns(await this.request(operation, id, [
+        Float64Array.of(nativeDatasetId, start, end, rate, Number(orientation !== undefined)), Buffer.from(revision + "\0"), samples,
+      ], signal, progress), 9);
+      signal.throwIfAborted();
+      this.orientationRevision = revision;
+      return decode(values, nativeDatasetId);
     } catch (error) {
       void this.release(nativeDatasetId).catch(() => {});
       throw error;
@@ -215,7 +257,7 @@ export class NativeDatasets {
       const cancel = (error: Error) => {
         if (!this.pending.delete(id)) return;
         finish();
-        if ((operation === Operation.Fit || operation === Operation.Flights || operation === Operation.GroundFlights) && this.stream === stream) {
+        if ((operation === Operation.Fit || operation === Operation.FitExport || operation === Operation.Flights || operation === Operation.GroundFlights) && this.stream === stream) {
           stream.write(Float64Array.of(++this.requestId, Operation.Cancel, id, 0));
         }
         reject(error);

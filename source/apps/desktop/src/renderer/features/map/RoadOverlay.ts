@@ -1,6 +1,6 @@
 import {waitForMapFrame} from "../../render-engine/MapFrameBarrier";
 import maplibregl, {type Map as GLMap, type StyleSpecification} from "maplibre-gl";
-import {compositeRoadLayers, ROAD_OPACITY_SCALE} from "./basemapStyle";
+import {compositeRoadLayers, ROAD_OPACITY_SCALE} from "../../../shared/basemapStyle";
 import {cachedMapRequest} from "../../shared/cache";
 
 // Roads are first composed opaquely into their own canvas. Applying opacity to

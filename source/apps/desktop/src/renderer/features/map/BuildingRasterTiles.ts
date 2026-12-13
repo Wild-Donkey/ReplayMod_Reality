@@ -1,5 +1,5 @@
 import type { Map as GLMap } from "maplibre-gl";
-import { BUILDING_HEIGHT_SCALE, BUILDING_MIN_ZOOM, BUILDING_OPACITY_STOPS } from "./basemapStyle";
+import { BUILDING_HEIGHT_SCALE, BUILDING_MIN_ZOOM, BUILDING_OPACITY_STOPS } from "../../../shared/basemapStyle";
 import { BUILDING_RASTER_SIZE, type BuildingFootprint, type BuildingRasterJob, type BuildingRasterReply, type BuildingTile } from "./buildingRasterData";
 
 export const BUILDING_VECTOR_ZOOM = 14;

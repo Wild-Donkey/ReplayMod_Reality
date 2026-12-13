@@ -1,0 +1,283 @@
+#pragma once
+
+#include <maplibre_native_c.h>
+#include <chrono>
+#include <algorithm>
+#include <cmath>
+#include <future>
+#include <cstdlib>
+#include <filesystem>
+#include <iostream>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+class NativeMapRenderer {
+public:
+    struct SourceFeature {
+        std::string geojson;
+        std::string source_layer;
+    };
+
+    struct Camera { double longitude; double latitude; double zoom; double bearing; double pitch; };
+
+    static bool needs_redraw(const Camera& previous, const Camera& next, double radius, double pixel_scale) {
+        constexpr double radians = .017453292519943295;
+        const auto mercator_y = [&](double latitude) {
+            return std::asinh(std::tan(std::clamp(latitude, -85.051129, 85.051129) * radians));
+        };
+        const double pixels_per_degree = (512. / 360.) * std::exp2(next.zoom);
+        const double dx = std::remainder(next.longitude - previous.longitude, 360.) * pixels_per_degree;
+        const double dy = (mercator_y(next.latitude) - mercator_y(previous.latitude)) / radians * pixels_per_degree;
+        const double scale = std::exp2(next.zoom - previous.zoom);
+        const double angle = std::abs(std::remainder(next.bearing - previous.bearing, 360.)) * radians;
+        const double drift = std::hypot(dx, dy) + radius * (std::abs(scale - 1) + 2 * std::sin(angle / 2));
+        return previous.pitch != next.pitch || !std::isfinite(drift) || drift * pixel_scale > .75;
+    }
+
+    class Frame {
+    public:
+        Frame(const Frame&) = delete;
+        Frame& operator=(const Frame&) = delete;
+        Frame(Frame&& other) noexcept : frame(std::exchange(other.frame, MLN_HANDLE_NULL)), texture(other.texture) {}
+        ~Frame() {
+            if (frame != MLN_HANDLE_NULL) {
+                const mln_gpu_sync complete{sizeof(mln_gpu_sync), MLN_GPU_SYNC_CPU_COMPLETE, 0, 0};
+                mln_acquired_frame_release(frame, &complete, nullptr);
+            }
+        }
+        // Finish GPU reads before returning this frame to the renderer's texture ring.
+        const mln_dxgi_shared_texture_frame& dxgi() const { return texture; }
+        mln_gpu_sync producer_sync() const {
+            mln_gpu_sync sync{sizeof(sync)};
+            mln_diagnostic diagnostic{sizeof(diagnostic)};
+            const auto status = mln_acquired_frame_get_producer_sync(frame, &sync, &diagnostic);
+            NativeMapRenderer::check(status, "Get native map texture synchronization", diagnostic.message);
+            return sync;
+        }
+
+    private:
+        friend class NativeMapRenderer;
+        explicit Frame(mln_acquired_frame acquired) : frame(acquired) {}
+        mln_acquired_frame frame;
+        mln_dxgi_shared_texture_frame texture{sizeof(mln_dxgi_shared_texture_frame)};
+    };
+
+    NativeMapRenderer(uint32_t width, uint32_t height, double scale = 1, uint32_t textures = 2) {
+        try {
+            mln_diagnostic diagnostic{sizeof(mln_diagnostic)};
+            const wchar_t* configured_cache = _wgetenv(L"REPLAYMOD_NATIVE_MAP_CACHE");
+            mln_runtime_options runtime_options{sizeof(mln_runtime_options)};
+            std::string cache;
+            if (configured_cache && *configured_cache) {
+                const std::filesystem::path path(configured_cache);
+                std::error_code error;
+                if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path(), error);
+                if (!error) cache = path.u8string();
+                else std::cerr << "Native map cache directory is unavailable; using memory\n";
+            }
+            runtime_options.cache_path = {cache.data(), cache.size()};
+            if (!cache.empty() && mln_runtime_create(&runtime_options, &runtime, &diagnostic) != MLN_STATUS_OK) {
+                std::cerr << "Native map cache could not be opened; using memory\n";
+            }
+            if (runtime == MLN_HANDLE_NULL) {
+                check(mln_runtime_create(nullptr, &runtime, &diagnostic), "Create map runtime", diagnostic.message);
+            }
+            mln_map_options options{sizeof(mln_map_options)};
+            options.initial_extent = {width, height, scale};
+            options.map_mode = MLN_MAP_MODE_STATIC;
+            wait("Create native map", [&](auto completion, auto error) {
+                return mln_runtime_create_map(runtime, &options, &map, completion, error);
+            });
+            mln_render_target target{sizeof(mln_render_target)};
+            target.kind = MLN_RENDER_TARGET_KIND_EXPORTED_RING;
+            target.data.exported_ring.logical_size = {width, height};
+            target.data.exported_ring.texture_count = textures;
+            target.data.exported_ring.export_kinds = MLN_GPU_EXPORT_KIND_FLAG_DXGI_SHARED_HANDLE;
+            mln_render_session_attach_options attach{sizeof(mln_render_session_attach_options)};
+            attach.driver = MLN_RENDER_DRIVER_CORE_WORKER;
+            wait("Attach native map texture target", [&](auto completion, auto error) {
+                return mln_map_attach(map, &target, MLN_HANDLE_NULL, &attach, &session, completion, error);
+            });
+        } catch (...) {
+            dispose();
+            throw;
+        }
+    }
+
+    NativeMapRenderer(const NativeMapRenderer&) = delete;
+    NativeMapRenderer& operator=(const NativeMapRenderer&) = delete;
+    ~NativeMapRenderer() { dispose(); }
+
+    void load_style(const std::string& json) {
+        wait("Load native map style", [&](auto completion, auto error) {
+            return mln_map_set_style_json(map, {json.data(), json.size()}, completion, error);
+        });
+    }
+
+    void load_style_url(const std::string& url) {
+        wait("Load native map style URL", [&](auto completion, auto error) {
+            return mln_map_set_style_url(map, {url.data(), url.size()}, completion, error);
+        });
+    }
+
+    void set_features(const std::string& source, const std::string& json) {
+        wait("Update native map features", [&](auto completion, auto error) {
+            return mln_map_set_geo_json_source_data(map, {source.data(), source.size()}, {json.data(), json.size()}, completion, error);
+        });
+    }
+
+    void set_layer_property(std::string_view layer, std::string_view property, std::string_view json) {
+        wait("Update native map layer", [&](auto completion, auto error) {
+            return mln_map_set_style_layer_property(map, {layer.data(), layer.size()}, {property.data(), property.size()},
+                {json.data(), json.size()}, completion, error);
+        });
+    }
+
+    std::vector<SourceFeature> source_features(std::string_view source, std::string_view layer = {},
+                                               std::string_view filter = {}) {
+        const mln_buffer_view layer_id{layer.data(), layer.size()};
+        mln_source_feature_query_options options{sizeof(options)};
+        if (!layer.empty()) {
+            options.fields = MLN_SOURCE_FEATURE_QUERY_OPTION_SOURCE_LAYER_IDS;
+            options.source_layer_ids = &layer_id;
+            options.source_layer_id_count = 1;
+        }
+        options.filter = {filter.data(), filter.size()};
+        return await_result<std::vector<SourceFeature>>("Query native map source", [&](auto completion, auto error) {
+            return mln_render_session_query_source_features(session, {source.data(), source.size()}, &options, completion, error);
+        }, [](const mln_completion_result& response) {
+            const auto copy = [](mln_buffer_view bytes) {
+                return bytes.size ? std::string(static_cast<const char*>(bytes.data), bytes.size) : std::string{};
+            };
+            std::vector<SourceFeature> features;
+            features.reserve(response.value_count);
+            for (size_t i = 0; i < response.value_count; ++i) {
+                const auto* feature = MLN_STRIDED_AT(mln_source_feature, response.value, response.value_size, i);
+                features.push_back({copy(feature->feature), copy(feature->source_layer_id)});
+            }
+            return features;
+        });
+    }
+
+    std::vector<mln_screen_point> project(const std::vector<mln_lat_lng>& coordinates) {
+        if (coordinates.empty()) return {};
+        Projection projection;
+        mln_diagnostic diagnostic{sizeof(mln_diagnostic)};
+        check(mln_map_projection_create(map, nullptr, &projection.handle, &diagnostic), "Create native map projection", diagnostic.message);
+        std::vector<mln_screen_point> pixels(coordinates.size());
+        check(mln_map_projection_pixels_for_lat_lngs(projection.handle, coordinates.data(), coordinates.size(), pixels.data(), &diagnostic),
+            "Project native map points", diagnostic.message);
+        return pixels;
+    }
+
+    std::vector<double> terrain_heights(const std::vector<mln_screen_point>& pixels) {
+        if (pixels.empty()) return {};
+        Projection projection;
+        mln_diagnostic diagnostic{sizeof(mln_diagnostic)};
+        check(mln_map_projection_create(map, nullptr, &projection.handle, &diagnostic),
+            "Create native terrain projection", diagnostic.message);
+        std::vector<mln_lat_lng> coordinates(pixels.size());
+        if (mln_map_projection_lat_lngs_for_pixels(projection.handle, pixels.data(), pixels.size(), coordinates.data(), &diagnostic)
+            != MLN_STATUS_OK) return {};
+        std::vector<double> heights;
+        heights.reserve(pixels.size());
+        for (const auto point : coordinates) {
+            mln_map_projection_terrain_elevation_result result{sizeof(result)};
+            if (mln_map_projection_get_terrain_elevation(projection.handle, point, &result, &diagnostic) == MLN_STATUS_OK
+                && result.has_elevation && std::isfinite(result.elevation_meters))
+                heights.push_back(result.elevation_meters);
+        }
+        return heights;
+    }
+
+    void set_style_property(std::string_view property, std::string_view json) {
+        wait("Update native map style property", [&](auto completion, auto error) {
+            return mln_map_set_style_root_property(map, {property.data(), property.size()}, {json.data(), json.size()},
+                completion, error);
+        });
+    }
+
+    Frame render(const Camera& camera) {
+        mln_camera_update update{sizeof(mln_camera_update)};
+        update.camera.size = sizeof(mln_camera_options);
+        update.camera.fields = MLN_CAMERA_OPTION_CENTER | MLN_CAMERA_OPTION_ZOOM |
+                               MLN_CAMERA_OPTION_BEARING | MLN_CAMERA_OPTION_PITCH;
+        update.camera.center = {camera.latitude, camera.longitude};
+        update.camera.zoom = camera.zoom;
+        update.camera.bearing = camera.bearing;
+        update.camera.pitch = camera.pitch;
+        wait("Set native map camera", [&](auto completion, auto error) {
+            return mln_map_update_camera(map, &update, completion, error);
+        });
+        wait("Render native map frame", [&](auto completion, auto error) {
+            return mln_map_request_still_image(map, completion, error);
+        });
+        mln_diagnostic diagnostic{sizeof(mln_diagnostic)};
+        mln_acquired_frame acquired = MLN_HANDLE_NULL;
+        check(mln_render_session_acquire_frame(session, &acquired, &diagnostic), "Acquire map frame", diagnostic.message);
+        if (acquired == MLN_HANDLE_NULL) throw std::runtime_error("Native map did not return a frame");
+        Frame frame(acquired);
+        check(mln_acquired_frame_get_dxgi_shared_texture(acquired, &frame.texture, &diagnostic), "Get map DXGI texture", diagnostic.message);
+        return frame;
+    }
+
+private:
+    struct Projection {
+        mln_map_projection handle = MLN_HANDLE_NULL;
+        ~Projection() { if (handle != MLN_HANDLE_NULL) mln_map_projection_release(handle); }
+    };
+    static void check(mln_status status, const char* operation, const std::string& diagnostic) {
+        if (status != MLN_STATUS_OK) {
+            throw std::runtime_error(std::string(operation) + " (" + std::to_string(status) + "): " + diagnostic);
+        }
+    }
+
+    template<class Command>
+    static void wait(const char* operation, Command command) {
+        await_result<bool>(operation, command, [](const auto&) { return true; });
+    }
+
+    template<class Value, class Command, class Decode>
+    static Value await_result(const char* operation, Command command, Decode decode) {
+        struct State {
+            std::promise<Value> result;
+            const char* operation;
+            Decode decode;
+        };
+        auto state = std::unique_ptr<State>(new State{{}, operation, std::move(decode)});
+        auto future = state->result.get_future();
+        mln_completion completion{sizeof(mln_completion)};
+        completion.user_data = state.get();
+        completion.callback = [](void* data, const mln_completion_result* response) noexcept {
+            auto& state = *static_cast<State*>(data);
+            try {
+                const auto message = response->diagnostic;
+                check(response->status, state.operation,
+                    message.size ? std::string(static_cast<const char*>(message.data), message.size) : "");
+                state.result.set_value(state.decode(*response));
+            } catch (...) { state.result.set_exception(std::current_exception()); }
+        };
+        completion.release_user_data = [](void* data) { delete static_cast<State*>(data); };
+        mln_diagnostic diagnostic{sizeof(mln_diagnostic)};
+        check(command(&completion, &diagnostic), operation, diagnostic.message);
+        state.release();
+        if (future.wait_for(std::chrono::seconds(30)) != std::future_status::ready) {
+            throw std::runtime_error(std::string(operation) + " timed out");
+        }
+        return future.get();
+    }
+
+    void dispose() noexcept {
+        if (session != MLN_HANDLE_NULL) mln_render_session_dispose(session, nullptr);
+        if (map != MLN_HANDLE_NULL) mln_map_dispose(map, nullptr);
+        if (runtime != MLN_HANDLE_NULL) mln_runtime_dispose(runtime, nullptr);
+    }
+
+    mln_runtime runtime = MLN_HANDLE_NULL;
+    mln_map map = MLN_HANDLE_NULL;
+    mln_render_session session = MLN_HANDLE_NULL;
+};

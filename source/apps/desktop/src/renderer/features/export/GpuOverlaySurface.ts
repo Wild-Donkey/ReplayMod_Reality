@@ -6,7 +6,7 @@ import { composeNavigationFrame, waitNavigationFrame, type FrameStage } from "./
 import type { TrailPoint } from "./MinimapTrail";
 import { drawOverlay, type OverlayAppearance, type OverlayValue } from "./drawOverlay";
 import { sample, sampleCourse, sampleTrail } from "./OverlayTrajectory";
-import type { GpuOverlayStart } from "../../../shared/gpuOverlay";
+import type { GpuOverlayDecoration, GpuOverlayStart } from "../../../shared/gpuOverlay";
 import { frameMetricQuery } from "../../../shared/timelineMetrics";
 import { calibrateMediaHeading } from "./MinimapHeading";
 import { ReplayScene } from "../../render-engine/ReplayScene";
@@ -30,6 +30,7 @@ declare global {
       draw: (frame: SurfaceFrame) => Promise<void>;
       drawIndex: (index: number) => Promise<boolean | "reuse">;
       drawBatch: (index: number) => Promise<boolean>;
+      drawNativeBatch: (index: number) => Promise<{changed: boolean; decorations: (GpuOverlayDecoration | null)[]}>;
       stats: () => {mapFrames: number; reusedMapFrames: number; mapReadyMs: number; drawnFrames: number};
     };
   }
@@ -65,6 +66,7 @@ export function mountGpuOverlaySurface(root: HTMLElement) {
   let textureRows = 1;
   let trace = false;
   let previousFrame: SurfaceFrame | undefined;
+  let decoration: GpuOverlayDecoration | null = null;
   const scene = new ReplayScene();
   let releaseChannels: (() => void) | undefined;
   let capture: ReplayCanvasCapture | undefined;
@@ -249,6 +251,16 @@ export function mountGpuOverlaySurface(root: HTMLElement) {
       }
       return changed;
     },
+    async drawNativeBatch(index) {
+      const decorations: (GpuOverlayDecoration | null)[] = [];
+      let changed = false;
+      for (let frame = index; frame < index + textureRows; frame++) {
+        if (job && frame >= job.frames) break;
+        if (await window.replayGpuOverlay!.drawIndex(frame) === true) changed = true;
+        decorations.push(decoration);
+      }
+      return {changed, decorations};
+    },
     async drawIndex(index) {
       if (!job) {
         let timeout: ReturnType<typeof setTimeout> | undefined;
@@ -263,6 +275,7 @@ export function mountGpuOverlaySurface(root: HTMLElement) {
         }
       }
       if (index !== nextIndex || index >= job.frames) throw new Error("GPU 导出帧顺序错误");
+      decoration = null;
       if (!job.snapshot.showMap && !job.snapshot.showStats) {
         nextIndex++;
         return false;
@@ -296,6 +309,10 @@ export function mountGpuOverlaySurface(root: HTMLElement) {
         value.bearing = (heading ? headingAt?.(timestamp - heading.start) : null) ?? value.course;
       }
       const {showMap, showStats} = job.snapshot;
+      if (job.nativeDecorations) {
+        decoration = {timestamp, compass: {bearing: value.bearing, course: value.course},
+          instruments: showStats ? {speed: value.speed, altitude: value.altitude, grade: value.grade} : undefined};
+      }
       const trail = visibility.trajectory && showMap ? sampleTrail(trajectory, timestamp, value) : [];
       const previous = previousFrame;
       if (job.reuseFrames && previous) {

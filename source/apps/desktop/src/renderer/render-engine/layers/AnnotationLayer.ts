@@ -3,7 +3,7 @@ import type { Layer } from "@deck.gl/core";
 import type { Feature, FeatureCollection, Geometry } from "geojson";
 import type { ReplayLayerFactory } from "../LayerRegistry";
 import { parseReplayColor } from "../ReplayColor";
-import { annotationPickingGeometry, annotationVisualGeometry, legacyMapAnnotationGeometry } from "../AnnotationGeometry";
+import { annotationPickingGeometry, annotationVisualGeometry, draftAnnotationGeometry, legacyMapAnnotationGeometry } from "../AnnotationGeometry";
 
 type AnnotationFeature = Feature<Geometry>;
 const cachedFeatures = new WeakMap<FeatureCollection<Geometry>, ReadonlySet<AnnotationFeature>>();
@@ -36,7 +36,9 @@ export function annotationColor(value: unknown): [number, number, number, number
   return [...(typeof value === "string" ? parseReplayColor(value) : null) ?? [85, 207, 255, 255]] as [number, number, number, number];
 }
 const annotationVisualLayer = (includePlaceMarkers: boolean): ReplayLayerFactory<Layer> => scene => {
-  const data = annotationVisualGeometry(includePlaceMarkers ? scene.annotationGeometry : legacyMapAnnotationGeometry(scene.annotationGeometry));
+  const geometry = includePlaceMarkers ? scene.annotationGeometry : scene.nativeMapFeatures
+    ? draftAnnotationGeometry(scene.annotationGeometry) : legacyMapAnnotationGeometry(scene.annotationGeometry);
+  const data = annotationVisualGeometry(geometry);
   if (!data.features.length) return [];
   return [new GeoJsonLayer({
     id: "map/annotation-visual", data, pickable: false, stroked: true, filled: true,

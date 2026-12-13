@@ -31,8 +31,8 @@ export class NativeFootprintLod {
       const lod = footprintLodModes[header.readDoubleLE(0)];
       const size = header.readDoubleLE(8);
       if (!lod || !Number.isSafeInteger(size) || size % 2 !== 0 || size < 0 || size > this.count * 2 ||
-          (lod !== "coarse" && size !== 0)) throw new Error("Invalid native footprint response");
-      if (lod !== "coarse") return {lod};
+          (lod === "line" && size !== 0)) throw new Error("Invalid native footprint response");
+      if (lod === "line") return {lod};
       const payload = await this.session.read(size * 8);
       return {lod, coordinates: new Float64Array(payload.buffer, payload.byteOffset, size)};
     } finally {
