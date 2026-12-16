@@ -490,7 +490,7 @@ button:focus-visible {
   display: block;
 }
 
-.map-container {
+.map-viewport > .map-container {
   position: absolute;
   inset: 0;
 }
