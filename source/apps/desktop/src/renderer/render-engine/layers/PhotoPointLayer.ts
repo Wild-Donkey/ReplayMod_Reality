@@ -1,7 +1,7 @@
 import { ScatterplotLayer } from "@deck.gl/layers";
 import type { Layer } from "@deck.gl/core";
 import type { ReplayLayerFactory } from "../LayerRegistry";
-import { photoPointRadiusStops } from "../PhotoPoints";
+import { photoPointRadiusStops } from "../../../shared/mapPhotoStyle";
 
 class PhotoPointLayer extends ScatterplotLayer {
   static layerName = "PhotoPointLayer";
@@ -25,7 +25,7 @@ class PhotoPointLayer extends ScatterplotLayer {
 }
 
 export const buildPhotoPointLayer: ReplayLayerFactory<Layer> = scene => {
-  if (!scene.photos?.length) return [];
+  if (scene.nativeMapFeatures || !scene.photos?.length) return [];
   return [new PhotoPointLayer({
     id: "map/photo-visual", data: scene.photos, radiusUnits: "pixels", getRadius: 1,
     getFillColor: [255, 227, 110, 209], billboard: true, pickable: false, wrapLongitude: true,

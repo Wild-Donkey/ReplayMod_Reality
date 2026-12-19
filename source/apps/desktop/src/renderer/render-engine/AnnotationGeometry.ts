@@ -51,6 +51,7 @@ export function annotationVisualGeometry(geometry: FeatureCollection<Geometry>):
   let cached = visualGeometry.get(geometry);
   if (cached) return cached;
   cached = {type: "FeatureCollection", features: geometry.features.flatMap<Feature<Geometry>>(feature => {
+    if (feature.geometry.type === "MultiPoint" && feature.properties?.role === "photo") return [feature];
     if (feature.geometry.type === "LineString") return [{...feature, geometry: {type: "LineString" as const, coordinates: feature.geometry.coordinates.map(coordinate => coordinate.slice(0, 2))}}];
     if (feature.geometry.type === "Point") return [{...feature, geometry: {type: "Point" as const, coordinates: feature.geometry.coordinates.slice(0, 2)}}];
     return [];

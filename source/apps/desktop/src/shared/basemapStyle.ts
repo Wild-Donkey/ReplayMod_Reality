@@ -65,7 +65,7 @@ export function styleRoadLayers(map: Map, composite = false) {
 // line layers. Provider styles also contain road-area outlines, casings and
 // other boundaries; treating all of those as roads creates the rectangular
 // and parallel-line artefacts seen around dense city blocks.
-export function compositeRoadLayers(layers: readonly LayerSpecification[]): LayerSpecification[] {
+export function compositeRoadLayers(layers: readonly LayerSpecification[], opacity = 1) {
   const template = layers.find(layer =>
     "source-layer" in layer && layer["source-layer"] === "transportation" &&
     "source" in layer && typeof layer.source === "string");
@@ -92,10 +92,10 @@ export function compositeRoadLayers(layers: readonly LayerSpecification[]): Laye
       layout: {"line-cap": "round", "line-join": "round"},
       paint: {
         "line-color": appearance.compositeColor,
-        "line-opacity": 1,
+        "line-opacity": opacity,
         "line-width": zoomWidth(appearance.width),
       },
-    };
+    } satisfies LayerSpecification;
   });
 }
 
@@ -135,17 +135,16 @@ export const buildingMaskPaint = {
 
 export const BUILDING_MIN_ZOOM = 7;
 
-export function addElevationBuildings(map: Map) {
-  const layers = map.getStyle().layers ?? [];
-  const candidates = layers.filter(layer =>
-    "source-layer" in layer && layer["source-layer"] === "building" && "source" in layer && typeof layer.source === "string");
-  const template = candidates.find(layer => layer.type === "fill" || layer.type === "fill-extrusion") ?? candidates[0];
-  if (!template || !("source" in template) || typeof template.source !== "string") return false;
+export function isBuildingLayer(layer: LayerSpecification) {
+  return "source-layer" in layer && layer["source-layer"] === "building";
+}
 
-  for (const layer of candidates) map.setLayoutProperty(layer.id, "visibility", "none");
-  if (map.getLayer("elevation-buildings")) return true;
-  const firstSymbol = layers.find(layer => layer.type === "symbol")?.id;
-  map.addLayer({
+export function elevationBuildingLayer(layers: readonly LayerSpecification[]) {
+  const candidates = layers.filter(layer =>
+    isBuildingLayer(layer) && "source" in layer && typeof layer.source === "string");
+  const template = candidates.find(layer => layer.type === "fill" || layer.type === "fill-extrusion") ?? candidates[0];
+  if (!template || !("source" in template) || typeof template.source !== "string") return undefined;
+  return {
     id: "elevation-buildings",
     type: "fill",
     source: template.source,
@@ -155,11 +154,21 @@ export function addElevationBuildings(map: Map) {
     // buildings disappear even though the source still has usable geometry.
     minzoom: BUILDING_MIN_ZOOM,
     paint: buildingMaskPaint,
-  }, firstSymbol);
+  } satisfies LayerSpecification;
+}
+
+export function addElevationBuildings(map: Map) {
+  const layers = map.getStyle().layers ?? [];
+  const buildings = elevationBuildingLayer(layers);
+  if (!buildings) return false;
+  for (const layer of layers) if (isBuildingLayer(layer) && layer.id !== buildings.id) {
+    map.setLayoutProperty(layer.id, "visibility", "none");
+  }
+  if (!map.getLayer(buildings.id)) map.addLayer(buildings, layers.find(layer => layer.type === "symbol")?.id);
   return true;
 }
 
 export function stylePublicBasemap(map: Map) {
   hideRoadLayers(map);
-  for(const layer of map.getStyle().layers??[])if("source-layer" in layer&&layer["source-layer"]==="building")map.setLayoutProperty(layer.id,"visibility","none");
+  for (const layer of map.getStyle().layers ?? []) if (isBuildingLayer(layer)) map.setLayoutProperty(layer.id, "visibility", "none");
 }

@@ -36,7 +36,9 @@ export function annotationColor(value: unknown): [number, number, number, number
   return [...(typeof value === "string" ? parseReplayColor(value) : null) ?? [85, 207, 255, 255]] as [number, number, number, number];
 }
 const annotationVisualLayer = (includePlaceMarkers: boolean): ReplayLayerFactory<Layer> => scene => {
-  const data = annotationVisualGeometry(includePlaceMarkers ? scene.annotationGeometry : legacyMapAnnotationGeometry(scene.annotationGeometry));
+  if (scene.nativeMapFeatures) return [];
+  const geometry = includePlaceMarkers ? scene.annotationGeometry : legacyMapAnnotationGeometry(scene.annotationGeometry);
+  const data = annotationVisualGeometry(geometry);
   if (!data.features.length) return [];
   return [new GeoJsonLayer({
     id: "map/annotation-visual", data, pickable: false, stroked: true, filled: true,

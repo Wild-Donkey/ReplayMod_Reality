@@ -23,6 +23,7 @@ export interface ReplaySceneSnapshot {
   readonly metricSeries: Readonly<Partial<Record<ReplayMetricViewId, ReplayMetricSeries>>>;
   readonly annotationHandles: readonly (readonly [number, number])[];
   readonly annotationGeometry: FeatureCollection<Geometry>;
+  readonly nativeMapFeatures?: boolean;
   readonly mapViewState: ReplayCamera;
   readonly cursor: ReplayCursor | null;
   readonly visibility: Readonly<LayerVisibility>;
@@ -80,6 +81,10 @@ export class ReplayScene {
   setAnnotationGeometry(annotationGeometry: FeatureCollection<Geometry>) {
     if (this.snapshot.annotationGeometry === annotationGeometry) return;
     this.update({...this.snapshot, annotationGeometry});
+  }
+
+  setNativeMapFeatures(enabled: boolean) {
+    if (Boolean(this.snapshot.nativeMapFeatures) !== enabled) this.update({...this.snapshot, nativeMapFeatures: enabled});
   }
 
   setVisibility(visibility: LayerVisibility) {

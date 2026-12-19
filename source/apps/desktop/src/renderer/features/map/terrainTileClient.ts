@@ -1,6 +1,6 @@
 import type { PreparedTerrainTile, TerrainTileQuery, TerrainTileRequest, WaterShape } from "../../../shared/terrainTiles";
 
-type Result = PreparedTerrainTile | Float64Array;
+type Result = PreparedTerrainTile | Float64Array | Uint8Array<ArrayBuffer>;
 interface Job {
   query: TerrainTileQuery;
   finish: (result: Result) => void;
@@ -91,7 +91,7 @@ async function run(job: Job) {
 
 export async function prepareTerrainTileInBackground(request: TerrainTileRequest, water: readonly WaterShape[] | undefined, signal: AbortSignal) {
   const result = await requestTile({kind: "prepare", request, water}, signal);
-  if (result instanceof Float64Array) throw new Error("地形瓦片响应类型无效");
+  if (ArrayBuffer.isView(result)) throw new Error("地形瓦片响应类型无效");
   return result;
 }
 
@@ -108,4 +108,45 @@ export async function locateTerrainSamples(zoom: number, coordinates: Float64Arr
     throw new Error("地形采样瓦片坐标无效");
   }
   return result;
+}
+
+export async function prepareLightPollutionTile(image: Uint8Array, palette: Float64Array, signal: AbortSignal) {
+  const result = await requestTile({kind: "light-pollution", image, palette}, signal);
+  if (!(result instanceof Uint8Array)) throw new Error("光污染瓦片响应类型无效");
+  return result;
+}
+
+export async function measureLightPollutionExposure(samples: Uint8Array, target: number, peak: number, signal: AbortSignal) {
+  const result = await requestTile({kind: "light-pollution-exposure", samples, target, peak}, signal);
+  if (!(result instanceof Float64Array) || result.length !== 1 || !Number.isFinite(result[0]) || result[0] < 0) {
+    throw new Error("光污染曝光响应无效");
+  }
+  return result[0] || null;
+}
+
+export async function renderTwilightMask(query: Extract<TerrainTileQuery, {kind: "twilight"}>, signal: AbortSignal) {
+  const result = await requestTile(query, signal);
+  if (!(result instanceof Uint8Array)) throw new Error("昼夜遮罩响应无效");
+  return result;
+}
+
+export async function renderAstronomyWaterMask(query: Extract<TerrainTileQuery, {kind: "astronomy-water"}>, signal: AbortSignal) {
+  const result = await requestTile(query, signal);
+  if (!(result instanceof Uint8Array)) throw new Error("天文水域遮罩响应无效");
+  return result;
+}
+
+export async function cacheAstronomyTile(query: Extract<TerrainTileQuery, {kind: "astronomy-tile"}>, signal: AbortSignal) {
+  await requestTile(query, signal);
+}
+
+export async function renderAstronomyFrame(query: Extract<TerrainTileQuery, {kind: "astronomy-frame"}>, signal: AbortSignal) {
+  const result = await requestTile(query, signal);
+  if (!(result instanceof Uint8Array) || result.length !== 8 + query.width * query.height * 4) {
+    throw new Error("天文叠层响应无效");
+  }
+  return {
+    exposure: new DataView(result.buffer, result.byteOffset, 8).getFloat64(0, true),
+    pixels: new Uint8ClampedArray(result.buffer, result.byteOffset + 8, result.length - 8),
+  };
 }

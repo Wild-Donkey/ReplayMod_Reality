@@ -88,6 +88,24 @@ async function checkSharing() {
   assert.equal(cache.reads, before, 'URL validation precedes cache access');
 }
 
+async function checkAstronomyAtlas() {
+  const directory = 'https://djlorenz.github.io/astronomy/image_tiles/tiles2025/';
+  const missing = directory + 'tile_6_12_34.png', black = directory + 'black.png';
+  const cache = memoryDisk(), downloaded = [];
+  const resources = new MapResources(cache, async (address, options) => {
+    downloaded.push(address);
+    assert.equal(options.redirect, 'error');
+    return address === black ? new Response(Uint8Array.of(5, 6)) : new Response(null, {status:404});
+  });
+  assert.deepEqual([...await resources.load(missing)], [5, 6]);
+  assert.deepEqual(downloaded, [missing, black]);
+  const offline = new MapResources(cache, async () => {throw new Error('network is offline');});
+  assert.deepEqual([...await offline.load(missing)], [5, 6]);
+  await assert.rejects(offline.load(missing + '?redirect=1'), /不支持/);
+  await assert.rejects(offline.load(directory + '../unrelated.png'), /不支持/);
+  await assert.rejects(offline.load(missing, true), /不支持/);
+}
+
 async function checkQueues() {
   const network = controlledNetwork();
   const resources = new MapResources(memoryDisk(), network.fetch);
@@ -274,6 +292,7 @@ async function benchmarkReuse() {
 
 (async () => {
   await checkSharing();
+  await checkAstronomyAtlas();
   await checkQueues();
   await checkRefreshAndPersistence();
   await checkRefreshIsolation();

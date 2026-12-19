@@ -6,6 +6,7 @@ import { TerrainWaterShapes } from "./terrainWaterMask";
 import { locateTerrainSamples, prepareTerrainTileInBackground, sampleTerrainTileInBackground } from "./terrainTileClient";
 import type { MapCoordinate } from "../../../../../../packages/data/src";
 import { loadMapBytes } from "../../shared/mapResource";
+import {elevationTileJSON} from "../../../shared/elevationSource";
 
 export type TerrainProfilePoint = [number, number, number];
 
@@ -57,7 +58,7 @@ export async function loadTerrainMetadata(apiKey: string, signal: AbortSignal): 
 }
 
 async function loadTerrainTileJSON(dataset: "terrain-rgb-v2" | "ocean-rgb", apiKey: string, signal: AbortSignal) {
-  const url = `https://api.maptiler.com/tiles/${dataset}/tiles.json?key=${encodeURIComponent(apiKey)}`;
+  const url = elevationTileJSON(dataset, apiKey);
   try {
     const bytes = await (window.replaymod ? loadMapBytes(url, signal) : loadTerrainBytes(url, signal));
     signal.throwIfAborted();

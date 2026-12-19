@@ -159,6 +159,13 @@ TimelineMetrics::TimelineMetrics(const LocationColumns& footprint, const std::ve
 
 TimelineMetrics::~TimelineMetrics() = default;
 
+std::pair<double, bool> TimelineMetrics::frame(double time) {
+    const auto [start, end] = state->processed_bounds;
+    const bool active = std::isfinite(start) && time >= start && time <= end;
+    auto& samples = active ? state->processed : *state->raw;
+    return {samples.smoothed_speed(time), !active || samples.has_coverage(time)};
+}
+
 bool TimelineMetrics::evaluate(std::istream& input, std::ostream& output) {
     std::array<double, 5> query;
     if (!read(input, query)) return false;
@@ -179,9 +186,14 @@ bool TimelineMetrics::evaluate(std::istream& input, std::ostream& output) {
         std::vector<double> result;
         result.reserve(times.size() * (operation == 6 ? 2 : 1));
         for (const auto time : times) {
-            const auto in_processed = std::isfinite(processed_start) && time >= processed_start && time <= processed_end;
-            if (operation == 6) result.push_back((in_processed ? processed : raw).smoothed_speed(time));
-            result.push_back(!in_processed || processed.has_coverage(time));
+            if (operation == 6) {
+                const auto [speed, covered] = frame(time);
+                result.push_back(speed);
+                result.push_back(covered);
+            } else {
+                const auto in_processed = std::isfinite(processed_start) && time >= processed_start && time <= processed_end;
+                result.push_back(!in_processed || processed.has_coverage(time));
+            }
         }
         write(output, result);
     } else {

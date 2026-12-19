@@ -1,3 +1,4 @@
+import { orientationHeadingColumns } from "./orientationHeadingColumns";
 import "./guardStdio";
 import { prepareWindows } from "./windowsSetup";
 import {GPS_PROGRESS_CHANNEL,GPS_RESULT_CHANNEL,POST_GPS_CHANNEL,type MotionGpsProgress,type MotionGpsRequest} from "../shared/mediaAlignment";
@@ -12,7 +13,7 @@ import { installShutdown } from "./shutdown";
 import { processNativeTrajectoryColumns } from "./nativeTrajectoryColumns";
 import type { TrajectoryColumnQuery } from "../shared/trajectoryColumns";
 import { NativeTimelineMetrics } from "./nativeTimelineMetrics";
-import type { TimelineMetricDataset, TimelineMetricQuery } from "../shared/timelineMetrics";
+import { type TimelineMetricDataset, type TimelineMetricQuery } from "../shared/timelineMetrics";
 import { detectNativeFlights } from "./nativeFlightDetection";
 import { NativeFootprintLod } from "./nativeFootprintLod";
 import { CLOSE_FOOTPRINT_LOD_CHANNEL, FOOTPRINT_LOD_CHANNEL, type FootprintLodSamples, type FootprintLodView } from "../shared/footprintLod";
@@ -27,23 +28,32 @@ import { OfflineExportManager } from "./offlineExport";
 import { probeExportGpu } from "./exportGpuProbe";
 import { GpuExportJob } from "./gpuExportJob";
 import { createGpuOverlaySurface, gpuOverlayTop, windowsTextureHandle } from "./gpuOverlayWindow";
-import type { GpuExportResult, GpuOverlayRequest, GpuOverlaySnapshot } from "../shared/gpuOverlay";
+import type { GpuExportResult, GpuOverlayDecoration, GpuOverlayRequest, GpuOverlaySnapshot, NativeGpuOverlayRequest, NativeTrailInput, PreviewHudFrame } from "../shared/gpuOverlay";
+import {nativeMapSceneChunks, nativeTrailChunks} from "./gpuExportEncoder";
 import { clipOverlayDataset, sample } from "../renderer/features/export/OverlayTrajectory";
+import { mediaHeadingAnchors } from "../renderer/features/export/MinimapHeading";
 import { sortedBound } from "../renderer/shared/sortedBounds";
 import { defaultLayerVisibility } from "../renderer/render-engine/LayerVisibility";
-import { compileAnnotationGeometry } from "../renderer/render-engine/AnnotationGeometry";
+import { annotationVisualGeometry, compileAnnotationGeometry } from "../renderer/render-engine/AnnotationGeometry";
+import { nativeViewportBasemapStyle, offlineNativeBasemapStyle, styleWithAnnotations, styleWithNativeFootprints,
+  styleWithNativeTransit, styleWithNativeViewportOverlays, type InteractiveMapOverlay, type NativeBasemapLayerGroup, type NativeBasemapVisibility } from "../shared/nativeMapStyle";
+import { mapStyleWithLanguage } from "../shared/mapLanguage";
+import { loadNativeExportMapStyle } from "./nativeExportMapStyle";
+import { openInteractiveMapTexture, openInteractiveTexture } from "./interactiveMapTexture";
+import type {InteractiveMapCamera} from "../shared/interactiveFrame";
+import type {FeatureCollection, Geometry} from "geojson";
 import { parseAnnotationProject } from "../renderer/features/annotations/annotations";
 import { ALIGN_MEDIA_CHANNEL, alignedMediaStart, splitAlignmentOffset, validAlignmentOffset, type MediaAlignmentRequest, type MediaAlignmentResult } from "../shared/mediaAlignment";
 import { shiftVideoTimestamps } from "../../../../packages/media/src/video-timestamps";
 import { compositeOverlayAtlas, compositeSourceDuration, OfflineFramePlan, type CompositeExportRequest, type OfflineExportOptions } from "../shared/overlayExport";
-import { findCompositeAudioMuxer, findCompositeVideoEncoder, findHardwareCompositeEncoder, findTransparentVideoEncoder, type VideoCompositeInput } from "../../../../packages/media/src/raw-video";
+import { findCompositeAudioMuxer, findCompositeVideoEncoder, findHardwareCompositeEncoder, findTransparentVideoEncoder, hardwareArguments, type VideoCompositeInput } from "../../../../packages/media/src/raw-video";
 import { installDisplayHDR } from "./displayHDR";
 import { AppStorage } from "./storage";
 import { storagePaths } from "./storage/paths";
 import { windowBackgroundOptions } from "./windowBackground";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
-import { access, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { app, BrowserWindow, dialog, ipcMain, shell, net, Menu, screen, type OpenDialogOptions, type WebContents } from "electron";
 import { installScrollInput } from "./scrollInput";
@@ -103,34 +113,74 @@ function loadGpuOverlay(window: BrowserWindow) {
 
 async function runGpuExport(sender: WebContents | undefined, id: string, options: OfflineExportOptions,
   request: CompositeExportRequest, snapshot: GpuOverlayRequest | null, signal: AbortSignal,
-  diagnostic?: {destination: string; textureRows?: 1 | 2 | 4}) {
-  if (!gpuExportAvailable() || request.codec !== "h264" || options.crf !== undefined ||
-      options.bitrate < 100000 || options.bitrate > 200000000 || (snapshot && snapshot.trajectory.nativeDatasetId === undefined) ||
-      !openedMediaPaths.has(request.sourcePath)) throw new Error("GPU 共享纹理导出需要已载入的视频、H.264 和固定码率。");
+  diagnostic?: {destination: string; textureRows?: 1 | 2 | 4; nativeMap?: boolean; omitBasemap?: boolean; jobOutput?: string}) {
+  const software = request.gpuEncoder === "software";
+  const transparent = request.transparentOverlay === true;
+  const hdr10 = request.hdr10 === true;
+  if (hdr10 && (software || transparent || request.codec !== "hevc")) {
+    throw new Error("HDR10 导出需要使用原生 HEVC Main 10 编码。");
+  }
+  if (transparent && !software) throw new Error("透明叠层需要软件编码。");
+  if (software && !transparent && options.crf !== undefined && options.crf > 51) throw new Error("合成导出画质参数无效。");
+  const bitrate = software && options.crf !== undefined ? 8_000_000 : options.bitrate;
+  if (!gpuExportAvailable() || (software ? !["h264", "hevc"].includes(request.codec) :
+      (!hdr10 && request.codec !== "h264") || options.crf !== undefined) ||
+      bitrate < 100000 || bitrate > 200000000 || (snapshot && snapshot.trajectory.nativeDatasetId === undefined) ||
+      (!transparent || request.sourcePath !== "") && !openedMediaPaths.has(request.sourcePath)) throw new Error(software
+    ? "原生软件导出需要已载入的视频、原生轨迹以及有效的 H.264 或 HEVC 编码参数。"
+    : "GPU 共享纹理导出需要已载入的视频、H.264 和固定码率。");
   const plan = new OfflineFramePlan(options);
-  const {source, revision} = await probeAlignedMedia(request.sourcePath);
-  const video = source.tracks.find(track => track.kind === "video");
-  const duration = compositeSourceDuration(source);
-  if (video?.width !== options.width || video.height !== options.height || duration === null ||
-      !Number.isFinite(request.offsetSeconds) || request.offsetSeconds < 0 || plan.segmentCount !== 1 ||
-      request.offsetSeconds + (options.end - options.start) / 1000 > duration + .001) {
+  const media = request.sourcePath ? await probeAlignedMedia(request.sourcePath) : undefined;
+  const source = media?.source;
+  const video = source?.tracks.find(track => track.kind === "video");
+  if (hdr10 && !video?.hdr10) throw new Error("HDR10 导出需要 PQ、BT.2020 和有限范围的十位原片。");
+  const duration = source ? compositeSourceDuration(source) : null;
+  if (plan.segmentCount !== 1 || (!transparent && (!video?.width || !video.height || (!software && (video.width !== options.width || video.height !== options.height)) || duration === null ||
+      !Number.isFinite(request.offsetSeconds) || request.offsetSeconds < 0 ||
+      request.offsetSeconds + (options.end - options.start) / 1000 > duration + .001))) {
     throw new Error("GPU 共享纹理导出需要与原片相同的画面尺寸，且导出区间必须在视频范围内。");
   }
-  const ffmpeg = await findCompositeAudioMuxer();
-  if (!ffmpeg) throw new Error("未找到支持 AAC 的 FFmpeg。");
-  const useAmf = request.gpuEncoder === "amf" || process.env.REPLAYMOD_GPU_ENCODER === "amf";
-  const executable = useAmf ? amfGpuExecutable() : gpuExecutable();
+  const quality = options.crf === undefined ? undefined : request.hardwareQuality;
+  const validQuality = options.crf === undefined || (quality !== undefined && Number.isInteger(quality) && quality >= 1 && quality <= 100);
+  const ffmpegHardware = software && !transparent && request.preferHardware === true && validQuality
+    ? await findHardwareCompositeEncoder(request.codec, options, quality, plan.totalFrames) : null;
+  const ffmpeg = ffmpegHardware?.executable ??
+    await (transparent ? findTransparentVideoEncoder() : software ? findCompositeVideoEncoder(request.codec) : findCompositeAudioMuxer());
+  if (!ffmpeg) throw new Error(transparent ? "未找到支持 VP9 透明叠层的 FFmpeg。" :
+    software ? "未找到支持所选视频编码和 AAC 的 FFmpeg。" : "未找到支持 AAC 的 FFmpeg。");
+  const directAmf = ffmpegHardware?.backend === "amf" && amfGpuExportAvailable() &&
+    (!snapshot?.showMap || Boolean(nativeMapRuntime(true)));
+  const useAmf = directAmf || (!software && !hdr10 && (request.gpuEncoder === "amf" || process.env.REPLAYMOD_GPU_ENCODER === "amf"));
+  const runtime = nativeMapRuntime(useAmf);
+  const key = diagnostic?.omitBasemap ? "" : userArchive.settings.maptilerApiKey;
+  const nativeMapReady = Boolean(snapshot?.showMap && snapshot.movement && runtime);
+  if ((diagnostic?.nativeMap === true || (snapshot?.showMap && (sender || hdr10 || software))) && !nativeMapReady) {
+    throw new Error("原生地图导出需要已构建的原生地图编码器、地图 SDK 和轨迹。");
+  }
+  const movement = snapshot?.movement;
+  const nativeMap = diagnostic?.nativeMap !== false && nativeMapReady && snapshot && movement && runtime ? await (async () => {
+    const style = await loadNativeExportMapStyle(mapResources, key, userArchive.settings.mapLanguage,
+      app.getPreferredSystemLanguages()[0] ?? app.getLocale(), snapshot.visibility,
+      snapshot.visibility.annotations ? snapshot.annotations : null, signal);
+    return {style, hdr10, libraries: runtime.libraries, cachePath: nativeMapCachePath,
+      trajectory: snapshot.trajectory, movement, drawTrail: snapshot.visibility.trajectory,
+      meterTerrain: Boolean(key) && snapshot.visibility.elevation};
+  })() : undefined;
+  const executable = nativeMap && runtime ? runtime.executable
+    : useAmf ? amfGpuExecutable() : gpuExecutable();
   if (!existsSync(executable)) throw new Error(useAmf ? "Windows 构建未包含 AMD AMF 编码器。" : "Windows 原生 GPU 编码器不存在。");
   signal.throwIfAborted();
+  const extension = transparent ? "webm" : "mp4";
   const selection = diagnostic ? {canceled: false, filePath: diagnostic.destination} :
-    await dialog.showSaveDialog({title: "导出 GPU 合成 MP4",
-    defaultPath: `${path.parse(request.sourcePath).name}-成片.mp4`, filters: [{name: "MP4", extensions: ["mp4"]}]});
+    await dialog.showSaveDialog({title: transparent ? "导出透明叠层" : "导出 GPU 合成 MP4",
+    defaultPath: transparent ? "透明叠层.webm" : `${path.parse(request.sourcePath).name}-成片.mp4`,
+    filters: [{name: extension.toUpperCase(), extensions: [extension]}]});
   signal.throwIfAborted();
   if (selection.canceled || !selection.filePath || sender?.isDestroyed()) return null;
   const headingStart = snapshot?.headingStart;
   let heading: GpuOverlaySnapshot["heading"];
-  if (snapshot?.showMap && snapshot.movement && headingStart !== undefined) {
-    const columns = await mediaHeadingColumns(source, revision).catch(error => {
+  if (media && snapshot?.showMap && snapshot.movement && headingStart !== undefined) {
+    const columns = await mediaHeadingColumns(media.source, media.revision).catch(error => {
       console.warn("[export-gpu] DJI heading unavailable", error);
       return null;
     });
@@ -144,7 +194,7 @@ async function runGpuExport(sender: WebContents | undefined, id: string, options
     }
   }
   signal.throwIfAborted();
-  const destination = /\.mp4$/i.test(selection.filePath) ? selection.filePath : `${selection.filePath}.mp4`;
+  const destination = selection.filePath.toLowerCase().endsWith(`.${extension}`) ? selection.filePath : `${selection.filePath}.${extension}`;
   const started = performance.now();
   let sampledPeakKiB = 0;
   let overlayProcessId: number | undefined;
@@ -175,14 +225,19 @@ async function runGpuExport(sender: WebContents | undefined, id: string, options
   const privateBaselineKiB = privatePeakKiB;
   const overlayTop = gpuOverlayTop(options.height, snapshot?.showMap === true);
   const overlayHeight = options.height - overlayTop;
-  const displayHeight = screen.getPrimaryDisplay().size.height;
-  const batchMap = snapshot?.showMap && snapshot.visibility.trajectory && plan.totalFrames > 1;
-  const preferFour = useAmf && batchMap && plan.totalFrames >= 4 && options.width <= 1920 && options.height <= 1080;
-  const requestedRows = diagnostic?.textureRows ?? (
-    preferFour ? 4 : batchMap && overlayHeight * 2 <= displayHeight ? 2 : 1
-  );
-  const {surface, textureRows} = snapshot
-    ? createGpuOverlaySurface(options.width, overlayHeight, requestedRows, diagnostic?.textureRows === undefined)
+  const nativeScene = snapshot && (nativeMap || (snapshot.showStats && !snapshot.showMap)) ? snapshot : undefined;
+  const nativeHeading = nativeMap && heading
+    ? {...heading, anchors: mediaHeadingAnchors(nativeMap.movement, heading.times, heading.headings, heading.start)} : undefined;
+  const nativeDecorations = snapshot?.showMap === true;
+  const {surface, textureRows} = snapshot && !nativeScene
+    ? (() => {
+      const batchMap = snapshot.showMap && snapshot.visibility.trajectory && plan.totalFrames > 1;
+      const preferFour = useAmf && batchMap && plan.totalFrames >= 4 && options.width <= 1920 && options.height <= 1080;
+      const requestedRows = diagnostic?.textureRows ?? (
+        preferFour ? 4 : batchMap && overlayHeight * 2 <= screen.getPrimaryDisplay().size.height ? 2 : 1
+      );
+      return createGpuOverlaySurface(options.width, overlayHeight, requestedRows, diagnostic?.textureRows === undefined);
+    })()
     : {surface: null, textureRows: 1};
   const memorySampler = setInterval(sampleWorkingSet, 250);
   memorySampler.unref();
@@ -200,22 +255,75 @@ async function runGpuExport(sender: WebContents | undefined, id: string, options
       signal.throwIfAborted();
       overlayProcessId = contents.getOSProcessId();
       contents.send("export:gpu-overlay-start", {snapshot: {...snapshot, heading}, width: options.width, height: options.height, top: overlayTop,
-        start: options.start, fps: options.fps, frames: plan.totalFrames, reuseFrames: textureRows === 1, textureRows});
+        start: options.start, fps: options.fps, frames: plan.totalFrames, reuseFrames: textureRows === 1 && !nativeDecorations,
+        textureRows, nativeDecorations});
       snapshot = null;
     }
+    let lastProgress = 0;
+    const reportProgress = (completed: number) => {
+      const now = performance.now();
+      if (sender && !sender.isDestroyed() && (now - lastProgress >= 250 || completed === plan.totalFrames)) {
+        sender.send("export:gpu-progress", id, completed / plan.totalFrames);
+        lastProgress = now;
+      }
+    };
+    const mapInput = nativeMap && {...nativeMap, heading: nativeHeading,
+      frameGrid: {start: options.start, showStats: snapshot?.showStats ?? false, onFrame: reportProgress}};
+    if (diagnostic?.jobOutput) {
+      if (!mapInput) throw new Error("保存原生导出任务需要 C++ 地图路径。");
+      const output = await open(diagnostic.jobOutput, "wx", 0o600);
+      try {
+        if (/[\r\n]/.test(request.sourcePath)) throw new Error("导出原片路径包含换行");
+        const header = `replaymod-map-job 1\n${path.resolve(request.sourcePath)}\n${options.fps} ${plan.totalFrames} ${Math.round(request.offsetSeconds * 10_000_000)} ${options.bitrate}\n`;
+        await output.writeFile(header);
+        for (const chunk of nativeMapSceneChunks(mapInput)) {
+          signal.throwIfAborted();
+          await output.writeFile(chunk);
+        }
+      } catch (error) {
+        await output.close();
+        await rm(diagnostic.jobOutput, {force: true});
+        throw error;
+      }
+      await output.close();
+      console.info("[export-gpu] Saved native export job.");
+    }
+    signal.throwIfAborted();
     job = new GpuExportJob(executable, ffmpeg, request.sourcePath, destination, options.fps, plan.totalFrames,
-      request.offsetSeconds, options.bitrate, !surface, useAmf ? options.fps : undefined,
-      source.tracks.some(track => track.kind === "audio"));
+      request.offsetSeconds, bitrate, nativeMap ? "map" : nativeScene ? "hud" : surface ? "composite" : "video",
+      useAmf ? options.fps : undefined, !transparent && (source?.tracks.some(track => track.kind === "audio") ?? false),
+      mapInput, reportProgress, nativeScene && !nativeMap ? {trajectory: nativeScene.trajectory,
+        frameGrid: {start: options.start, showStats: nativeScene.showStats, onFrame: reportProgress}} : undefined,
+      software ? {codec: transparent ? "vp9" : request.codec, width: options.width, height: options.height,
+        crf: directAmf && quality !== undefined ? Math.round(51 - quality * 0.4) : options.crf, cpuUsed: options.cpuUsed,
+        hardwareArguments: ffmpegHardware && !directAmf ? hardwareArguments(request.codec, ffmpegHardware.backend, options.bitrate, quality) : undefined}
+        : undefined, hdr10);
     const encoder = job;
     const captureFailure = new AbortController();
     const captureSignal = AbortSignal.any([signal, captureFailure.signal]);
     const setupMs = performance.now() - started;
     let renderMs = 0, encodeMs = 0, encoderWaitMs = 0;
-    let lastProgress = 0;
-    for (let frame = 0; frame < plan.totalFrames; frame += textureRows) {
+    const framesPerBatch = textureRows;
+    const clock = new Intl.DateTimeFormat("zh-CN", {hour: "numeric", minute: "numeric", second: "numeric", hour12: false});
+    for (let frame = 0; surface && frame < plan.totalFrames; frame += framesPerBatch) {
       const frameStarted = performance.now();
-      const draw = textureRows > 1 ? "drawBatch" : "drawIndex";
-      const captured = surface ? await surface.frame(`window.replayGpuOverlay.${draw}(${frame})`, captureSignal)
+      const draw = nativeDecorations ? "drawNativeBatch" : textureRows > 1 ? "drawBatch" : "drawIndex";
+      let decorations: string[] | undefined;
+      const readDecorations = surface && nativeDecorations ? (result: unknown) => {
+        const batch = result as {changed: boolean; decorations: (GpuOverlayDecoration | null)[]};
+        if (!Array.isArray(batch?.decorations) || batch.decorations.length !== Math.min(textureRows, plan.totalFrames - frame)) {
+          throw new Error("GPU 导出装饰帧数不符");
+        }
+        decorations = batch.decorations.map(frame => {
+          if (!frame) return "";
+          const {bearing, course} = frame.compass;
+          const stats = frame.instruments;
+          const hud = stats ? `${clock.format(frame.timestamp)} ${stats.speed} ${stats.altitude} ${stats.grade}` : "-";
+          return `${bearing} ${course} ${hud}`;
+        });
+        return batch.changed;
+      } : undefined;
+      const captured = surface ? await surface.frame(`window.replayGpuOverlay.${draw}(${frame})`, captureSignal, readDecorations)
         .catch((cause: unknown) => {
           captureSignal.throwIfAborted();
           const detail = cause instanceof Error ? cause.message : String(cause);
@@ -244,8 +352,8 @@ async function runGpuExport(sender: WebContents | undefined, id: string, options
       encoding = (async () => {
         const encodeStarted = performance.now();
         const handle = captured === "reuse" ? "reuse" : texture ? windowsTextureHandle(texture) : 0n;
-        const end = Math.min(frame + textureRows, plan.totalFrames);
-        await encoder.writeBatch(handle, overlayTop, textureRows, end - frame);
+        const end = Math.min(frame + framesPerBatch, plan.totalFrames);
+        await encoder.writeBatch(handle, overlayTop, textureRows, end - frame, decorations);
         // A batch's last acknowledgement follows the GPU read of its final band.
         // Give the capturer its buffer back even if the next batch is still painting.
         if (textureRows > 1 && texture) {
@@ -253,11 +361,7 @@ async function runGpuExport(sender: WebContents | undefined, id: string, options
           lastTexture = null;
         }
         encodeMs += performance.now() - encodeStarted;
-        const now = performance.now();
-        if (sender && !sender.isDestroyed() && (now - lastProgress >= 250 || end === plan.totalFrames)) {
-          sender.send("export:gpu-progress", id, end / plan.totalFrames);
-          lastProgress = now;
-        }
+        reportProgress(end);
       })();
       // A failed encoder must also wake a capture waiting on the renderer.
       void encoding.catch(error => captureFailure.abort(error));
@@ -272,7 +376,9 @@ async function runGpuExport(sender: WebContents | undefined, id: string, options
     const rendererStatsPromise = surface?.readStats().finally(() => surface.close());
     const finalizeStarted = performance.now();
     const filename = await job.finish();
-    const finalizeMs = performance.now() - finalizeStarted;
+    const autonomous = !surface;
+    if (autonomous) encodeMs = job.stats?.nativeElapsedMs ?? 0;
+    const finalizeMs = Math.max(0, performance.now() - finalizeStarted - (autonomous ? encodeMs : 0));
     const rendererStats = await rendererStatsPromise;
     sampleWorkingSet();
     const elapsedMs = performance.now() - started;
@@ -285,7 +391,8 @@ async function runGpuExport(sender: WebContents | undefined, id: string, options
       overlayRendererSampledPeakPrivateKiB: overlayPrivatePeakKiB,
       headingSamples: heading?.times.length ?? 0, renderer: rendererStats, capture: surface?.timings, encoder: job.stats}));
     return {path: filename, videoBitsPerSecond: job.stats?.videoFileBitsPerSecond,
-      encoder: useAmf ? "amf" as const : "media-foundation" as const};
+      encoder: useAmf ? "amf" as const : software ? "software" as const : "media-foundation" as const,
+      ffmpegHardware: directAmf ? undefined : ffmpegHardware?.backend};
   } finally {
     clearInterval(memorySampler);
     signal.removeEventListener("abort", abort);
@@ -299,14 +406,48 @@ async function runGpuExport(sender: WebContents | undefined, id: string, options
 }
 
 ipcMain.handle("export:gpu-run", (event, id: string, options: OfflineExportOptions,
-  request: CompositeExportRequest, snapshot: GpuOverlayRequest | null) => {
+  request: CompositeExportRequest, snapshot: GpuOverlayRequest | NativeGpuOverlayRequest | null, estimate = false) => {
   const owner = event.sender.id;
   if (gpuExports.has(owner) || offlineExports.active) throw new Error("已有导出正在运行。");
   const controller = new AbortController();
-  const done = runGpuExport(event.sender, id, options, request, snapshot, controller.signal);
+  const done = (async () => {
+    const {signal} = controller;
+    let resolved: GpuOverlayRequest | null;
+    if (snapshot && "trajectoryId" in snapshot) {
+      const {trajectoryId, movementId, ...settings} = snapshot;
+      const [trajectory, movement] = await Promise.all([
+        nativeDatasets.exportSlice(trajectoryId, options.start - 61_000, options.end + 4_000, signal),
+        settings.showMap && movementId !== undefined
+          ? nativeDatasets.exportSlice(movementId, options.start - 61_000, options.end + 61_000, signal)
+          : settings.movement,
+      ]);
+      resolved = {...settings, trajectory, movement};
+    } else resolved = snapshot;
+    signal.throwIfAborted();
+    return estimate
+      ? estimateNativeExport(event.sender, id, options, request, resolved, signal)
+      : runGpuExport(event.sender, id, options, request, resolved, signal);
+  })();
   gpuExports.set(owner, {id, controller, done});
   return done.finally(() => { gpuExports.delete(owner); });
 });
+
+async function estimateNativeExport(sender: WebContents | undefined, id: string, options: OfflineExportOptions,
+  request: CompositeExportRequest, snapshot: GpuOverlayRequest | null, signal: AbortSignal) {
+  if (request.gpuEncoder !== "software" || options.crf === undefined || options.end - options.start > 1000) {
+    throw new Error("原生试压需要软件按画质编码，试压区间最长为一秒。");
+  }
+  const directory = await mkdtemp(path.join(tmpdir(), "replay-export-estimate-"));
+  const destination = path.join(directory, request.transparentOverlay ? "sample.webm" : "sample.mp4");
+  try {
+    const result = await runGpuExport(sender, id, options, request, snapshot, signal, {destination});
+    if (!result) return null;
+    return {...result, sampleBytes: (await stat(result.path)).size};
+  } finally {
+    await rm(destination, {force: true});
+    await rmdir(directory);
+  }
+}
 ipcMain.handle("export:gpu-cancel", (event, id: string) => {
   const job = gpuExports.get(event.sender.id);
   if (job?.id === id) job.controller.abort();
@@ -428,6 +569,7 @@ app.setPath("userData", paths.data);
 if (!app.requestSingleInstanceLock()) process.exit(0);
 
 const storage = new AppStorage(platform, home, appData, env);
+const nativeMapCachePath = path.join(storage.paths.cache, "native-map.sqlite3");
 const localSpeech = new LocalSpeech(app.getAppPath(),process.resourcesPath,app.isPackaged,storage.paths.localSpeech);
 ipcMain.handle("speech:status",()=>localSpeech.status());
 ipcMain.handle("speech:download",(event,id:string)=>localSpeech.download(id,update=>{if(!event.sender.isDestroyed())event.sender.send("speech:progress",update);}));
@@ -482,6 +624,15 @@ const inferOpenDialogKind = (options: OpenDialogOptions): OpenDialogKind => {
   return "media";
 };
 (dialog as any).showOpenDialog = (options: OpenDialogOptions) => openFileDialog(inferOpenDialogKind(options), options);
+function nativeMapRuntime(amf = false) {
+  if (process.platform !== "win32") return null;
+  const sdk = process.env.REPLAYMOD_MAPLIBRE_NATIVE_SDK;
+  const libraries = app.isPackaged ? process.resourcesPath : sdk && path.resolve(sdk, "bin");
+  const executable = path.resolve(app.isPackaged ? process.resourcesPath : "native/build", `export-texture${amf ? "-amf" : ""}-map-win.exe`);
+  return libraries && existsSync(executable) && existsSync(path.join(libraries, "maplibre-native-c.dll"))
+    ? {libraries, executable} : null;
+}
+
 app.on("second-instance", () => {
   const window = BrowserWindow.getAllWindows()[0];
   if (!window) {
@@ -493,9 +644,235 @@ app.on("second-instance", () => {
 });
 ipcMain.on("storage:bootstrap", event => {
   const offscreen = event.sender.isOffscreen();
-  event.returnValue = { state: offscreen ? {} : userArchive.workspace, directory: storage.paths.cache,
-    settings: userArchive.settings, gpuExportAvailable: !offscreen && gpuExportAvailable(),
+  const viewProbe = process.env.REPLAYMOD_GPU_EXPORT_PROBE;
+  const tab = viewProbe === "interactive-main-map" || viewProbe === "interactive-main-map-offline" ? "annotations" : viewProbe === "interactive-astronomy" ? "astronomy" :
+    viewProbe?.startsWith("interactive-video") ? "sources" : undefined;
+  const range = userArchive.workspace.exportRange;
+  const shortExport = viewProbe === "interactive-video-route-only" && process.env.REPLAYMOD_GPU_PROBE_UI_EXPORT === "1" &&
+    Array.isArray(range) && range.length === 2 && range.every(Number.isFinite);
+  const state = offscreen ? {} : tab ? {...userArchive.workspace, "workspace-tab": tab,
+    ...(shortExport ? {exportRange: [range[0], Math.min(range[1], range[0] + 500)]} : {}),
+    ...(viewProbe === "interactive-astronomy" ? {"map-camera": {center: [122.15, 31.25], zoom: 7, bearing: 0, pitch: 0}} : {})
+  } : userArchive.workspace;
+  event.returnValue = { state, directory: storage.paths.cache,
+    settings: launchGpuProbe && viewProbe === "interactive-main-map-offline"
+      ? {...userArchive.settings, maptilerApiKey: ""} : userArchive.settings,
+    gpuExportAvailable: !offscreen && gpuExportAvailable(),
+    nativeRenderingRequired: !offscreen && process.platform === "win32",
+    nativeMainMapRequired: !offscreen && process.platform === "win32" && process.env.REPLAYMOD_NATIVE_MAIN_MAP !== "0",
+    nativeMainMap: !offscreen && process.env.REPLAYMOD_NATIVE_MAIN_MAP !== "0" && Boolean(nativeMapRuntime()),
+    nativeMapExportAvailable: !offscreen && Boolean(nativeMapRuntime(process.env.REPLAYMOD_GPU_ENCODER === "amf")),
+    softwareNativeMapExportAvailable: !offscreen && Boolean(nativeMapRuntime()),
+    amfNativeMapExportAvailable: !offscreen && Boolean(nativeMapRuntime(true)),
     amfGpuExportAvailable: !offscreen && amfGpuExportAvailable(), timelineFrameGrid: true };
+});
+const interactiveMaps = new Map<string, {close(): void; submit(camera: InteractiveMapCamera): void;
+  setBasemapVisibility(visibility: NativeBasemapVisibility): void;
+  updateTransit(stations: FeatureCollection<Geometry>): void;
+  setTransitVisible(visible: boolean): void;
+  selectTransit(): void;
+  meterTerrain(): void;
+  setHdrHeadroom(headroom: number): void;
+  updateOverlay(layer: InteractiveMapOverlay, features: FeatureCollection<Geometry>): void;
+  updateAnnotations(annotations: FeatureCollection<Geometry>): void; updateFootprints(coordinates: Float64Array | readonly (readonly (readonly [number, number])[])[], coarse: boolean): void}>();
+ipcMain.handle("native-map:open", async (event, id: string, width: number, height: number, visibility: NativeBasemapVisibility,
+  annotations: FeatureCollection<Geometry>, preview = false) => {
+  const sender = event.sender;
+  const frame = event.senderFrame;
+  const runtime = nativeMapRuntime();
+  const offlineProbe = launchGpuProbe && (preview ? probeMode === "interactive-video-route-only" : probeMode === "interactive-main-map-offline");
+  const apiKey = offlineProbe ? "" : userArchive.settings.maptilerApiKey;
+  if (!frame || frame !== sender.mainFrame || !runtime) return false;
+  const {libraries, executable} = runtime;
+  if (typeof id !== "string" || !/^replay-map-[\w:_-]{1,64}$/.test(id) ||
+      ![width, height].every(size => Number.isInteger(size) && size >= 1 && size <= 4096)) {
+    throw new Error("无效的原生地图画布参数");
+  }
+  const key = `${sender.id}:${id}`;
+  interactiveMaps.get(key)?.close();
+  const controller = new AbortController();
+  let layersByGroup: Record<NativeBasemapLayerGroup, string[]> | undefined;
+  let basemapVisibility = visibility;
+  let lastPreviewMeter = -Infinity;
+  let texture: ReturnType<typeof openInteractiveMapTexture> | undefined;
+  const session = {
+    submit(camera: InteractiveMapCamera) {
+      if (!texture) return;
+      const changed = texture.submit(camera);
+      const now = performance.now();
+      if (changed && preview && apiKey && basemapVisibility.elevation && now - lastPreviewMeter >= 200) {
+        lastPreviewMeter = now;
+        texture.meterTerrain();
+      }
+    },
+    updateAnnotations(annotations: FeatureCollection<Geometry>) {
+      if (texture) texture.updateAnnotations(JSON.stringify(annotationVisualGeometry(annotations)));
+    },
+    updateOverlay(layer: InteractiveMapOverlay, features: FeatureCollection<Geometry>) {
+      if (!preview) texture?.updateOverlay(layer, JSON.stringify(features));
+    },
+    updateTransit(stations: FeatureCollection<Geometry>) {
+      if (apiKey) texture?.updateTransit(JSON.stringify(stations));
+    },
+    setTransitVisible(visible: boolean) { if (apiKey) texture?.setTransitVisible(visible); },
+    setBasemapVisibility(next: NativeBasemapVisibility) {
+      const elevationEnabled = !basemapVisibility.elevation && next.elevation;
+      basemapVisibility = next;
+      const groups = layersByGroup;
+      if (!texture || !groups) return;
+      texture.setBasemapVisibility((Object.keys(groups) as NativeBasemapLayerGroup[]).flatMap(group =>
+        groups[group].map(layer => `${Number(next[group])}${layer}`)).join("\t"));
+      if (preview && elevationEnabled) {
+        lastPreviewMeter = performance.now();
+        texture.meterTerrain();
+      }
+    },
+    selectTransit() { if (apiKey) texture?.selectTransit(); },
+    meterTerrain() { if (apiKey && basemapVisibility.elevation) texture?.meterTerrain(); },
+    setHdrHeadroom(headroom: number) { texture?.setHdrHeadroom(headroom); },
+    updateFootprints(coordinates: Float64Array | readonly (readonly (readonly [number, number])[])[], coarse: boolean) {
+      if (!texture) return;
+      if (!(coordinates instanceof Float64Array)) {
+        texture.updateFootprints(JSON.stringify({type: "MultiLineString", coordinates}));
+        return;
+      }
+      const positions = [];
+      for (let index = 0; index < coordinates.length; index += 2) positions.push([coordinates[index], coordinates[index + 1]]);
+      texture.updateFootprints(JSON.stringify({type: "Feature", properties: {coarse}, geometry: {type: "MultiPoint", coordinates: positions}}));
+    },
+    close() {
+      sender.removeListener("destroyed", session.close);
+      if (interactiveMaps.get(key) === session) interactiveMaps.delete(key);
+      controller.abort();
+      texture?.close();
+    },
+  };
+  sender.once("destroyed", session.close);
+  interactiveMaps.set(key, session);
+  try {
+    const provider = apiKey
+      ? JSON.parse(new TextDecoder().decode(await mapResources.load(
+        `https://api.maptiler.com/maps/dataviz-dark/style.json?key=${encodeURIComponent(apiKey)}`, false, controller.signal)))
+      : {version: 8, sources: {}, layers: []};
+    if (controller.signal.aborted) return false;
+    const base = apiKey ? nativeViewportBasemapStyle(mapStyleWithLanguage(provider, userArchive.settings.mapLanguage,
+      app.getPreferredSystemLanguages()[0] ?? app.getLocale()), basemapVisibility, apiKey) : undefined;
+    layersByGroup = base?.layersByGroup;
+    const basemap = base ? (preview ? base.style : styleWithNativeTransit(base.style, apiKey, visibility.transit !== false))
+      : preview ? provider : offlineNativeBasemapStyle;
+    const withAnnotations = styleWithAnnotations(basemap, annotationVisualGeometry(annotations));
+    const style = preview ? withAnnotations : styleWithNativeViewportOverlays(styleWithNativeFootprints(withAnnotations));
+    texture = openInteractiveMapTexture({executable, libraries, width, height, scale: 1, preview,
+      style: JSON.stringify(style), cachePath: nativeMapCachePath, target: frame, displayPid: sender.getOSProcessId(), canvasId: id,
+      onError: error => {
+        console.warn("Native map display failed", error);
+        if (!sender.isDestroyed()) sender.send("native-map:failed", id);
+        session.close();
+      },
+    });
+    return true;
+  } catch (error) {
+    const cancelled = controller.signal.aborted;
+    session.close();
+    if (cancelled) return false;
+    throw error;
+  }
+});
+ipcMain.on("native-map:camera", (event, id: string, camera: InteractiveMapCamera) => {
+  if (Array.isArray(camera) && camera.length === 5 && camera.every(Number.isFinite)) {
+    interactiveMaps.get(`${event.sender.id}:${id}`)?.submit(camera);
+  }
+});
+ipcMain.on("native-map:transit-visibility", (event, id: string, visible: boolean) => {
+  if (typeof visible === "boolean") interactiveMaps.get(`${event.sender.id}:${id}`)?.setTransitVisible(visible);
+});
+ipcMain.on("native-map:basemap-visibility", (event, id: string, visibility: NativeBasemapVisibility) => {
+  if (visibility && [visibility.roads, visibility.buildings, visibility.elevation].every(value => typeof value === "boolean")) {
+    interactiveMaps.get(`${event.sender.id}:${id}`)?.setBasemapVisibility(visibility);
+  }
+});
+ipcMain.on("native-map:select-transit", (event, id: string) => {
+  interactiveMaps.get(`${event.sender.id}:${id}`)?.selectTransit();
+});
+ipcMain.on("native-map:meter-terrain", (event, id: string) => {
+  interactiveMaps.get(`${event.sender.id}:${id}`)?.meterTerrain();
+});
+ipcMain.on("native-map:hdr-headroom", (event, id: string, headroom: number) => {
+  if (Number.isFinite(headroom) && headroom >= 1 && headroom <= 16)
+    interactiveMaps.get(`${event.sender.id}:${id}`)?.setHdrHeadroom(headroom);
+});
+ipcMain.on("native-map:stations", (event, id: string, stations: FeatureCollection<Geometry>) => {
+  if (stations?.type === "FeatureCollection" && Array.isArray(stations.features) && stations.features.length <= 20_000) {
+    interactiveMaps.get(`${event.sender.id}:${id}`)?.updateTransit(stations);
+  }
+});
+ipcMain.on("native-map:annotations", (event, id: string, annotations: FeatureCollection<Geometry>) => {
+  if (annotations?.type === "FeatureCollection" && Array.isArray(annotations.features)) {
+    interactiveMaps.get(`${event.sender.id}:${id}`)?.updateAnnotations(annotations);
+  }
+});
+ipcMain.on("native-map:overlay", (event, id: string, layer: InteractiveMapOverlay, features: FeatureCollection<Geometry>) => {
+  if ((layer === "cursor" || layer === "flights" || layer === "airports") &&
+      features?.type === "FeatureCollection" && Array.isArray(features.features)) {
+    interactiveMaps.get(`${event.sender.id}:${id}`)?.updateOverlay(layer, features);
+  }
+});
+ipcMain.on("native-map:footprints", (event, id: string, coordinates: Float64Array | readonly (readonly (readonly [number, number])[])[], coarse = true) => {
+  if ((coordinates instanceof Float64Array && coordinates.length <= 160000 && coordinates.length % 2 === 0) ||
+      (Array.isArray(coordinates) && coordinates.every(Array.isArray) && coordinates.reduce((sum, path) => sum + path.length, 0) <= 80000)) {
+    interactiveMaps.get(`${event.sender.id}:${id}`)?.updateFootprints(coordinates, coarse !== false);
+  }
+});
+ipcMain.on("native-map:close", (event, id: string) => interactiveMaps.get(`${event.sender.id}:${id}`)?.close());
+const nativeHuds = new Map<number, {id: string; submit(command: string): void; close(): void}>();
+const hudClock = new Intl.DateTimeFormat("zh-CN", {hour: "numeric", minute: "numeric", second: "numeric", hour12: false});
+ipcMain.handle("native-hud:open", (event, id: string, trajectory?: NativeTrailInput) => {
+  const {sender, senderFrame} = event;
+  if (!gpuExportAvailable() || !senderFrame || senderFrame !== sender.mainFrame || !/^replay-hud-[\w-]{1,64}$/.test(id)) return false;
+  if (trajectory && (trajectory.timelineCoordinates.length !== trajectory.timelineTimestamps.length * 2 ||
+      trajectory.timelineTimestamps.length > 2_000_000 || (trajectory.processedMotion?.footprintTimestamps.length ?? 0) > 2_000_000)) return false;
+  nativeHuds.get(sender.id)?.close();
+  const senderId = sender.id;
+  const close = () => {
+    sender.removeListener("destroyed", close);
+    if (nativeHuds.get(senderId)?.id === id) nativeHuds.delete(senderId);
+    stream.close();
+  };
+  const stream = openInteractiveTexture({executable: gpuExecutable(), target: senderFrame,
+    displayPid: sender.getOSProcessId(), canvasId: id,
+    onError: error => {
+      console.warn("Native instrument preview failed", error);
+      if (!sender.isDestroyed()) sender.send("native-map:failed", id);
+      close();
+    },
+  }, undefined, trajectory ? nativeTrailChunks(trajectory) : undefined);
+  let previous = "";
+  nativeHuds.set(senderId, {id, close, submit(command) {
+    if (command !== previous) stream.submit(previous = command);
+  }});
+  sender.once("destroyed", close);
+  return true;
+});
+ipcMain.on("native-hud:frame", (event, id: string, frame: PreviewHudFrame | null) => {
+  const session = nativeHuds.get(event.sender.id);
+  if (!session || session.id !== id) return;
+  if (frame === null) { session.submit("hud -"); return; }
+  if (typeof frame?.timestamp !== "number" || !Number.isFinite(new Date(frame.timestamp).valueOf())) return;
+  const number = (value: number, digits: number) => Number.isFinite(value) ? value.toFixed(digits) : "nan";
+  const {stats, compass} = frame;
+  const instruments = stats
+    ? `${hudClock.format(frame.timestamp)} ${Number.isFinite(stats.speed) ? stats.speed.toFixed(1) : 0} ${number(stats.altitude, 0)} ${number(stats.grade, 1)}`
+    : "- 0 0 0";
+  const direction = compass && Number.isFinite(compass.bearing) && Number.isFinite(compass.course)
+    ? `${compass.bearing.toFixed(2)} ${compass.course.toFixed(2)}` : "- 0";
+  const trail = frame.trail;
+  const trailCamera = trail && [trail.longitude, trail.latitude, trail.zoom].every(Number.isFinite)
+    ? ` trail ${trail.longitude} ${trail.latitude} ${trail.zoom} ${frame.timestamp}` : "";
+  session.submit(`hud ${instruments} ${direction}${trailCamera}`);
+});
+ipcMain.on("native-hud:close", (event, id: string) => {
+  const session = nativeHuds.get(event.sender.id);
+  if (session?.id === id) session.close();
 });
 ipcMain.on("settings:save", (event, value: unknown) => {
   try {
@@ -509,6 +886,7 @@ ipcMain.on("settings:save", (event, value: unknown) => {
   } catch { event.returnValue = "配置保存失败，请检查配置格式及应用数据目录权限。"; }
 });
 ipcMain.handle("workspace:save", (_event, state: Record<string, unknown>) => {
+  if (["interactive-main-map", "interactive-main-map-offline", "interactive-astronomy", "interactive-video", "interactive-video-route-only"].includes(process.env.REPLAYMOD_GPU_EXPORT_PROBE ?? "")) return null;
   try {
     if (!state || typeof state !== "object" || Array.isArray(state)) throw new Error("缓存状态无效");
     updateUserArchive(current=>({...current,workspace:state}));
@@ -516,7 +894,12 @@ ipcMain.handle("workspace:save", (_event, state: Record<string, unknown>) => {
   } catch (error) { return String(error); }
 });
 ipcMain.handle("cache:open", () => shell.openPath(storage.paths.cache));
-ipcMain.handle("cache:usage", () => resources.usage());
+ipcMain.handle("cache:usage", async () => {
+  const [usage, files] = await Promise.all([resources.usage(), Promise.all(["", "-wal", "-shm", "-journal"].map(suffix =>
+    stat(nativeMapCachePath + suffix).catch(error => { if (error.code !== "ENOENT") throw error; return null; })))]);
+  return {bytes: usage.bytes + files.reduce((total, file) => total + (file?.size ?? 0), 0),
+    entries: usage.entries + Number(files[0] !== null)};
+});
 
 const buildingCachePrefix = (source: string) => {
   if (typeof source !== "string" || source.length > 64 * 1024) throw new Error("建筑数据源无效");
@@ -1119,16 +1502,7 @@ async function probeAlignedMedia(sourcePath: string) {
 
 async function mediaHeadingColumns(source: MediaSource, revision: string) {
   const samples = await getMediaOrientation(source, revision);
-  const rows = samples.flatMap(({timeSeconds, quaternion: [w, x, y, z]}) => {
-    const length = Math.hypot(w, x, y, z);
-    if (!Number.isFinite(timeSeconds) || !Number.isFinite(length) || length <= 1e-8) return [];
-    const yaw = Math.atan2(2 * (w * z + x * y), length * length - 2 * (y * y + z * z));
-    return [{time: timeSeconds * 1000, heading: (yaw * 180 / Math.PI + 360) % 360}];
-  }).sort((a, b) => a.time - b.time);
-  return {
-    times: Float64Array.from(rows, row => row.time),
-    headings: Float64Array.from(rows, row => row.heading),
-  };
+  return orientationHeadingColumns(samples);
 }
 
 ipcMain.handle("media:orientation-heading", async (_event, sourcePath: string) => {
@@ -1580,9 +1954,10 @@ ipcMain.on(MENU_STATE_CHANNEL, (event, state: MenuState) => {
   }
 });
 
-const createWindow = (): void => {
+const createWindow = (show = true) => {
   if (shutdown.isQuitting()) return;
   const mainWindow = new BrowserWindow({
+    show,
     width: 1440,
     height: 900,
     minWidth: 1024,
@@ -1594,6 +1969,7 @@ const createWindow = (): void => {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      backgroundThrottling: show,
     },
   });
 
@@ -1624,6 +2000,7 @@ const createWindow = (): void => {
     console.error("Failed to load the ReplayMod Reality window", error);
     app.quit();
   });
+  return mainWindow;
 };
 
 const nativeCoreFilename = process.platform === "win32" ? "replaymod-core.exe" : "replaymod-core";
@@ -1635,9 +2012,14 @@ const nativeDatasets = new NativeDatasets(nativeCoreExecutable);
 
 const probeMode = process.env.REPLAYMOD_GPU_EXPORT_PROBE;
 const sequenceProbe = probeMode === "sequence" || probeMode === "sequence-single" || probeMode === "sequence-four" ||
-  probeMode === "sequence-annotations" || probeMode === "sequence-auto";
+  probeMode === "sequence-annotations" || probeMode === "sequence-auto" || probeMode === "sequence-hud" ||
+  probeMode === "sequence-native-map" || probeMode === "sequence-software" || probeMode === "sequence-software-estimate" ||
+  probeMode === "sequence-transparent" || probeMode === "sequence-route-only" || probeMode === "sequence-ffmpeg-auto" ||
+  probeMode === "sequence-hdr10" || probeMode === "sequence-hdr10-hud" || probeMode === "sequence-hdr10-video";
 const launchGpuProbe = process.env.REPLAYMOD_PERFORMANCE_DEBUG === "1" &&
-  (probeMode === "1" || probeMode === "texture" || probeMode === "single" || sequenceProbe);
+  (probeMode === "1" || probeMode === "texture" || probeMode === "single" || probeMode === "interactive-map" ||
+    probeMode === "interactive-main-map" || probeMode === "interactive-main-map-offline" || probeMode === "interactive-astronomy" ||
+    probeMode === "interactive-video" || probeMode === "interactive-video-route-only" || sequenceProbe);
 const shutdown = installShutdown(async () => {
   gpsJobs.cancel(() => true);
   nativeDatasets.close();
@@ -1680,8 +2062,12 @@ async function runGpuSequenceProbe(textureRows: 1 | 2 | 4 | undefined, includeAn
   if (!lastMedia || !location || !Array.isArray(range) || range.length !== 2 || !range.every(Number.isFinite)) {
     throw new Error("GPU 序列诊断需要已保存的视频、轨迹和导出区间。");
   }
+  const hdr10 = probeMode?.startsWith("sequence-hdr10") === true;
+  const hdr10Video = probeMode === "sequence-hdr10-video";
+  const hdr10Hud = probeMode === "sequence-hdr10-hud";
+  const fixture = hdr10 ? process.env.REPLAYMOD_GPU_PROBE_HDR10_SOURCE : undefined;
   const [{source}, {dataset}] = await Promise.all([
-    probeAlignedMedia(lastMedia.sourcePath),
+    probeAlignedMedia(fixture ? path.resolve(fixture) : lastMedia.sourcePath),
     readLocationCsvSnapshot(location.mainFilePath, location.photoFilePath),
   ]);
   const video = source.tracks.find(track => track.kind === "video");
@@ -1689,7 +2075,7 @@ async function runGpuSequenceProbe(textureRows: 1 | 2 | 4 | undefined, includeAn
   if (!video?.width || !video.height || source.creationTimeSeconds === undefined || duration === null) {
     throw new Error("GPU 序列诊断需要带拍摄时间的视频。");
   }
-  const mediaStart = Math.round(source.creationTimeSeconds * 1000);
+  const mediaStart = fixture ? range[0] : Math.round(source.creationTimeSeconds * 1000);
   const start = Math.max(mediaStart, range[0]);
   const probeSeconds = process.env.REPLAYMOD_GPU_PROBE_SECONDS;
   const seconds = probeSeconds === undefined ? undefined : Number(probeSeconds);
@@ -1712,24 +2098,46 @@ async function runGpuSequenceProbe(textureRows: 1 | 2 | 4 | undefined, includeAn
   }
   const id = randomUUID();
   const requestedOutput = process.env.REPLAYMOD_GPU_PROBE_OUTPUT;
-  const destination = requestedOutput ? path.resolve(requestedOutput) : path.join(tmpdir(), `replay-gpu-sequence-${id}.mp4`);
-  if (!/\.mp4$/i.test(destination)) throw new Error("GPU 序列诊断输出文件必须使用 .mp4 扩展名。");
+  const transparent = probeMode === "sequence-transparent";
+  const extension = transparent ? ".webm" : ".mp4";
+  const destination = requestedOutput ? path.resolve(requestedOutput) : path.join(tmpdir(), `replay-gpu-sequence-${id}${extension}`);
+  if (!destination.toLowerCase().endsWith(extension)) throw new Error(`GPU 序列诊断输出需要 ${extension} 扩展名。`);
   // Full-interval diagnostics can take several minutes on the native encoder.
   const signal = AbortSignal.timeout(Math.min(2_147_483_647, Math.max(180_000, Math.ceil(end - start) * 2)));
   openedMediaPaths.add(source.sourcePath);
   try {
     console.info(`[export-gpu] Sequence probe layers=${textureRows ?? "auto"}, seconds=${(end - start) / 1000}, annotationFeatures=${annotations.features.length}`);
-    const result = await runGpuExport(undefined, id, {
+    const estimate = probeMode === "sequence-software-estimate";
+    const preferHardware = probeMode === "sequence-ffmpeg-auto";
+    const software = transparent || estimate || preferHardware || probeMode === "sequence-software";
+    const options: OfflineExportOptions = {
       width: video.width, height: video.height, start, end,
       fps: settings?.fps ?? 60, bitrate: (settings?.bitrate ?? 24) * 1_000_000,
-    }, {sourcePath: source.sourcePath, offsetSeconds: (start - mediaStart) / 1000, codec: "h264"}, {
-      trajectory: clipOverlayDataset(dataset, start - 61_000, end + 2_000),
+      ...(software ? {width: 1024, height: 768, bitrate: 0, crf: 24, cpuUsed: 5 as const} : {}),
+    };
+    const request: CompositeExportRequest = {sourcePath: transparent ? "" : source.sourcePath,
+      offsetSeconds: (start - mediaStart) / 1000, transparentOverlay: transparent, hdr10, preferHardware, hardwareQuality: 65,
+      codec: software || hdr10 ? "hevc" : "h264", gpuEncoder: software ? "software" : undefined};
+    const snapshot: GpuOverlayRequest | null = hdr10Video ? null : {
+      trajectory: clipOverlayDataset(dataset, start - 61_000, end + 4_000, true),
       movement: clipOverlayDataset(dataset, start - 61_000, end + 61_000, true),
       visibility: {...defaultLayerVisibility, ...userArchive.workspace["render-layer-visibility"] as object, annotations: includeAnnotations},
       annotations,
-      showStats: true, showMap: true, headingStart: mediaStart,
-    }, signal, {destination, textureRows});
+      showStats: true, showMap: probeMode !== "sequence-hud" && !hdr10Hud, headingStart: mediaStart,
+    };
+    if (estimate) {
+      const result = await estimateNativeExport(undefined, id, options, request, snapshot, signal);
+      if (!result?.sampleBytes) throw new Error("原生试压未生成有效成片。");
+      if (existsSync(path.dirname(result.path))) throw new Error("原生试压未清理临时目录。");
+      return `Native estimate verified ${result.sampleBytes} bytes`;
+    }
+    const result = await runGpuExport(undefined, id, options, request, snapshot, signal, {destination, textureRows,
+      nativeMap: probeMode === "sequence-auto" ? undefined : probeMode === "sequence-hdr10" || software ||
+        probeMode === "sequence-native-map" || probeMode === "sequence-route-only",
+      omitBasemap: probeMode === "sequence-route-only",
+      jobOutput: process.env.REPLAYMOD_GPU_PROBE_JOB});
     if (!result) throw new Error("GPU 序列诊断未生成视频。");
+    if (preferHardware) console.info("[export-gpu] Auto encoder", result.ffmpegHardware ? `FFmpeg ${result.ffmpegHardware}` : result.encoder);
     const bytes = (await stat(result.path)).size;
     if (requestedOutput) console.info(`[export-gpu] Probe output: ${result.path}`);
     else await rm(result.path, {force: true});
@@ -1737,6 +2145,392 @@ async function runGpuSequenceProbe(textureRows: 1 | 2 | 4 | undefined, includeAn
   } finally {
     if (!requestedOutput) await rm(destination, {force: true});
   }
+}
+
+async function runInteractiveMapProbe() {
+  const sdk = process.env.REPLAYMOD_MAPLIBRE_NATIVE_SDK;
+  if (!sdk || process.platform !== "win32") throw new Error("需要 Windows 原生地图 SDK");
+  const window = new BrowserWindow({show: false, webPreferences: {
+    preload: path.join(__dirname, "preload.js"), sandbox: true, backgroundThrottling: false,
+  }});
+  let stream: ReturnType<typeof openInteractiveMapTexture> | undefined;
+  try {
+    const probeWidth = Number(process.env.REPLAYMOD_MAP_PROBE_WIDTH ?? 128);
+    const probeHeight = Number(process.env.REPLAYMOD_MAP_PROBE_HEIGHT ?? 128);
+    const hdrHeadroom = process.env.REPLAYMOD_NATIVE_HDR_PROBE === "1" ? 3 : undefined;
+    const canvases = `<canvas id='map-test' width='128' height='128'></canvas>${hdrHeadroom
+      ? "<canvas id='map-test-hdr' data-native-hdr-output data-probe-hdr hidden></canvas>" : ""
+    }<canvas id='replay-map-probe' width='128' height='128'></canvas><canvas id='replay-hud-probe' data-native-hud width='960' height='540'></canvas>`;
+    if (hdrHeadroom) {
+      await loadGpuOverlay(window);
+      await window.webContents.executeJavaScript(`document.body.insertAdjacentHTML("beforeend", ${JSON.stringify(canvases)})`);
+    } else await window.loadURL(`data:text/html,${canvases}`);
+    if (!await window.webContents.executeJavaScript("window.replayMapTexture.receive()")) throw new Error("预加载环境没有共享纹理接口");
+    let failure: unknown;
+    stream = openInteractiveMapTexture({
+      executable: path.resolve("native/build/export-texture-map-win.exe"), libraries: path.resolve(sdk, "bin"),
+      width: probeWidth, height: probeHeight, scale: 1, target: window.webContents.mainFrame,
+      displayPid: window.webContents.getOSProcessId(), canvasId: "map-test",
+      style: JSON.stringify({version: 8, sources: {fixture: {type: "geojson", data: {
+        type: "Feature", properties: {}, geometry: {type: "Polygon", coordinates: [[[-1, -1], [1, -1], [1, 1], [-1, 1], [-1, -1]]]},
+      }}}, layers: [
+        {id: "background", type: "background", paint: {"background-color": "#0000ff"}},
+        {id: "fixture", type: "fill", source: "fixture", paint: {"fill-color": "#ff0000"}},
+      ]}),
+      onError: error => { failure = error; },
+    });
+    for (const longitude of [0, 10, 0, 10]) {
+      stream.submit([longitude, 0, 8, 0, 0]);
+      if (longitude === 0 && hdrHeadroom) stream.setHdrHeadroom(hdrHeadroom);
+      const deadline = performance.now() + 10000;
+      let pixel: number[] = [];
+      for (;;) {
+        if (failure) throw failure;
+        if (performance.now() >= deadline) throw new Error(`原生地图颜色未在时限内到达画布 (${pixel.join(",")})`);
+        pixel = await window.webContents.executeJavaScript(`(() => {
+          const canvas = document.getElementById('map-test');
+          const highPrecision = ${Boolean(hdrHeadroom)};
+          if (highPrecision) {
+            const hdr = document.getElementById('map-test-hdr');
+            return hdr.hidden ? [] : (hdr.dataset.hdrProbePixel?.split(',').map(Number) ?? []);
+          }
+          return Array.from(canvas.getContext('2d').getImageData(canvas.width >> 1, canvas.height >> 1, 1, 1).data);
+        })()`);
+        const primary = pixel[longitude ? 2 : 0], secondary = pixel[longitude ? 0 : 2];
+        const matched = hdrHeadroom
+          ? primary > 0x3c66 && primary < 0x7c00 && (secondary & 0x7fff) < 0x2e66 && pixel[3] === 0x3c00
+          : primary > 240 && secondary < 15;
+        if (matched) break;
+        await new Promise(resolve => setTimeout(resolve, 32));
+      }
+    }
+    if (hdrHeadroom) {
+      stream.setHdrHeadroom(1);
+      const deadline = performance.now() + 10000;
+      while (!await window.webContents.executeJavaScript(`(() => {
+        const canvas = document.getElementById('map-test');
+        return document.getElementById('map-test-hdr').hidden &&
+          canvas.getContext('2d').getImageData(canvas.width >> 1, canvas.height >> 1, 1, 1).data[2] > 240;
+      })()`)) {
+        if (failure) throw failure;
+        if (performance.now() >= deadline) throw new Error("原生地图未在当前会话切回 SDR");
+        await new Promise(resolve => setTimeout(resolve, 32));
+      }
+    }
+    if (userArchive.settings.maptilerApiKey) {
+      await window.webContents.executeJavaScript(`(async () => {
+        const id = 'replay-map-probe';
+        const canvas = document.getElementById(id);
+        if (!await window.replaymod.openNativeMap(id, ${probeWidth}, ${probeHeight}, {roads:true,buildings:true,elevation:true}, {type:'FeatureCollection',features:[]})) {
+          throw new Error('Configured native map did not open');
+        }
+        try {
+          const frame = (change) => new Promise((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error('Configured native map timed out')), 15000);
+            canvas.addEventListener('native-map-frame', () => { clearTimeout(timer); resolve(); }, {once:true});
+            canvas.addEventListener('native-map-failed', () => { clearTimeout(timer); reject(new Error('Configured native map failed')); }, {once:true});
+            change();
+          });
+          const center = () => Array.from(canvas.getContext('2d').getImageData(canvas.width >> 1, canvas.height >> 1, 1, 1).data);
+          const marked = ([r,g,b]) => r > 240 && g < 24 && b > 240;
+          await frame(() => window.replaymod.moveNativeMap(id, [-140,30,4,0,0]));
+          const [red,green,blue,alpha] = center();
+          if (red < 16 || red > 28 || green < 23 || green > 41 || blue < 30 || blue > 51 || alpha !== 255) {
+            throw new Error('Bathymetry ramp did not render at Pacific test point: '+[red,green,blue,alpha].join(','));
+          }
+          await frame(() => window.replaymod.setNativeMapBasemapVisibility(id, {roads:false,buildings:false,elevation:false}));
+          if (center().slice(0,3).every((value,index) => Math.abs(value - [red,green,blue][index]) <= 3))
+            throw new Error('Bathymetry remained visible after disabling native elevation');
+          await frame(() => window.replaymod.setNativeMapBasemapVisibility(id, {roads:true,buildings:true,elevation:true}));
+          if (center().slice(0,3).some((value,index) => Math.abs(value - [red,green,blue][index]) > 3))
+            throw new Error('Bathymetry did not return in the existing native map session');
+          await frame(() => window.replaymod.meterNativeMapTerrain(id));
+          if (center().slice(0,3).every((value,index) => Math.abs(value - [red,green,blue][index]) <= 3))
+            throw new Error('Native bathymetry metering did not change the displayed depth ramp');
+          const metered = center();
+          await frame(() => window.replaymod.setNativeMapBasemapVisibility(id, {roads:true,buildings:true,elevation:false}));
+          if (center().slice(0,3).every((value,index) => Math.abs(value - metered[index]) <= 3))
+            throw new Error('Metered terrain did not turn off in the existing native map session');
+          await frame(() => window.replaymod.setNativeMapBasemapVisibility(id, {roads:true,buildings:true,elevation:true}));
+          await frame(() => window.replaymod.meterNativeMapTerrain(id));
+          await frame(() => window.replaymod.moveNativeMap(id, [104.2,35.8,2.4,0,0]));
+          await frame(() => window.replaymod.updateNativeMapAnnotations(id, {type:'FeatureCollection',features:[{
+            type:'Feature', properties:{color:'#ff00ff',selected:true}, geometry:{type:'Point',coordinates:[104.2,35.8]},
+          }]}));
+          if (!marked(center())) throw new Error('Native map did not display the updated annotation');
+          await frame(() => window.replaymod.updateNativeMapAnnotations(id, {type:'FeatureCollection',features:[]}));
+          if (marked(center())) throw new Error('Native map did not clear the annotation');
+          await frame(() => window.replaymod.moveNativeMap(id, [104.2,35.8,15,0,0]));
+          await frame(() => window.replaymod.updateNativeMapTransit(id, {type:'FeatureCollection',features:[{
+            type:'Feature', properties:{interchange:false,color:'#ff00ff',name:''}, geometry:{type:'Point',coordinates:[104.2,35.8]},
+          }]}));
+          if (!marked(center())) throw new Error('Native map did not draw the station point');
+          await frame(() => window.replaymod.updateNativeMapTransit(id, {type:'FeatureCollection',features:[]}));
+          if (marked(center())) throw new Error('Native map did not clear the station point');
+          await frame(() => window.replaymod.setNativeMapTransitVisible(id, false));
+          await frame(() => window.replaymod.setNativeMapTransitVisible(id, true));
+          await frame(() => window.replaymod.selectNativeMapTransit(id));
+          await frame(() => window.replaymod.updateNativeMapAnnotations(id, {type:'FeatureCollection',features:[{
+            type:'Feature', properties:{role:'photo'}, geometry:{type:'MultiPoint',coordinates:[[104.2,35.8]]},
+          }]}));
+          const [photoRed,photoGreen,photoBlue] = center();
+          if (photoRed < 160 || photoGreen < 145 || photoBlue > photoGreen - 45) throw new Error('Native photo point did not render in its own style');
+          await frame(() => window.replaymod.updateNativeMapAnnotations(id, {type:'FeatureCollection',features:[]}));
+          const before = center();
+          const points = Float64Array.from(Array.from({length:8}, (_,index) => [104.2 + (index - 3.5) * .000003,35.8]).flat());
+          await frame(() => window.replaymod.updateNativeMapFootprints(id, points));
+          const after = center();
+          if (!(after[1] > before[1] + 12)) throw new Error('Native footprint density was not drawn');
+          await frame(() => window.replaymod.updateNativeMapFootprints(id, new Float64Array()));
+          if (Math.abs(center()[1] - before[1]) > 2) throw new Error('Native footprint density was not cleared');
+          await frame(() => window.replaymod.updateNativeMapFootprints(id, Float64Array.of(104.2,35.8), false));
+          if (!(center()[1] > before[1] + 8)) throw new Error('Native close-up footprint point was not drawn');
+          await frame(() => window.replaymod.updateNativeMapFootprints(id, [[[104.199,35.8],[104.201,35.8]]]));
+          if (!(center()[1] > before[1] + 8)) throw new Error('Native close-up footprint line was not drawn');
+        } finally { window.replaymod.closeNativeMap(id); }
+      })()`);
+    }
+    await window.webContents.executeJavaScript(`(async () => {
+      const id = 'replay-hud-probe';
+      const canvas = document.getElementById(id);
+      const bridge = window.replaymod;
+      if (!await bridge.openNativeHud(id, {timelineTimestamps:[1000,2000],timelineCoordinates:[-.002,0,0,0]})) {
+        throw new Error('Native HUD did not open');
+      }
+      try {
+        const draw = values => new Promise((resolve, reject) => {
+          const timeout = setTimeout(() => reject(new Error('Native HUD timed out')), 10000);
+          canvas.addEventListener('native-map-frame', () => {clearTimeout(timeout); resolve();}, {once:true});
+          canvas.addEventListener('native-map-failed', () => {clearTimeout(timeout); reject(new Error('Native HUD failed'));}, {once:true});
+          bridge.updateNativeHud(id, values);
+        });
+        const alpha = (x,y,w,h) => {
+          const pixels = canvas.getContext('2d').getImageData(x,y,w,h).data;
+          return pixels.some((value,index) => index % 4 === 3 && value !== 0);
+        };
+        await draw({timestamp:Date.now(),stats:{speed:35.4,altitude:493,grade:1.2}});
+        if (!alpha(240,430,720,110) || alpha(0,0,960,430)) throw new Error('Native HUD transparency or placement is incorrect');
+        const green = (x,y) => {
+          const [r,g,b,a] = canvas.getContext('2d').getImageData(x,y,1,1).data;
+          return g > r + 40 && g > b + 20 && a > 64;
+        };
+        await draw({timestamp:Date.now(),compass:{bearing:90,course:0}});
+        if (!green(125,421) || green(120,416) || alpha(240,430,720,110)) throw new Error('Native east-facing arrow is incorrect');
+        await draw({timestamp:Date.now(),compass:{bearing:90,course:90}});
+        if (!green(120,416) || green(125,421)) throw new Error('Native arrow did not follow relative heading');
+        await draw({timestamp:2000,compass:{bearing:0,course:0},trail:{longitude:0,latitude:0,zoom:16}});
+        if (!green(90,421)) throw new Error('Native trail was not drawn away from the heading arrow');
+        await draw(null);
+        if (alpha(0,0,960,540)) throw new Error('Uncovered frame retained the previous HUD');
+      } finally {bridge.closeNativeHud(id);}
+    })()`);
+    return hdrHeadroom ? "C++ FP16 map and transparent HUD reached the sandboxed preview canvases"
+      : "C++ map and transparent HUD reached the sandboxed preview canvases";
+  } finally {
+    stream?.close();
+    window.destroy();
+  }
+}
+
+async function runAstronomyPixelProbe(window: BrowserWindow) {
+  const coastal = Boolean(userArchive.settings.maptilerApiKey);
+  const point = await window.webContents.executeJavaScript(`(async () => {
+    const pause = () => new Promise(resolve => setTimeout(resolve, 45));
+    const canvas = document.querySelector('canvas.native-astronomy-canvas');
+    const date = document.querySelector('.astronomy-controls input[type="date"]');
+    const zone = document.querySelector('.astronomy-controls select');
+    const clock = document.querySelector('.astronomy-time-range');
+    if (!canvas || !date || !zone || !clock || document.querySelector('.astronomy-map-overlay'))
+      throw new Error('C++ astronomy canvas and timeline are required');
+    const setInput = (element, value) => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(element, value);
+      element.dispatchEvent(new Event('input', {bubbles: true}));
+      element.dispatchEvent(new Event('change', {bubbles: true}));
+    };
+    zone.value = '480';
+    zone.dispatchEvent(new Event('change', {bubbles: true}));
+    setInput(date, '2026-03-20');
+    const brightness = () => [0.3, 0.5, 0.7].map(fraction => {
+      const [gray, , , alpha] = canvas.getContext('2d').getImageData(canvas.width * fraction, canvas.height / 2, 1, 1).data;
+      return gray * alpha / 255;
+    });
+    const waitTime = async (minute, label, matches) => {
+      setInput(clock, minute);
+      const until = performance.now() + 20000;
+      for (;;) {
+        const samples = brightness();
+        const actual = clock.getAttribute('aria-valuetext');
+        if (actual === label && matches(samples)) return samples;
+        if (performance.now() > until) {
+          throw new Error('C++ astronomy at ' + label + ' shows ' + actual + ', brightness ' + samples +
+            ', atlas ' + canvas.dataset.atlasReady + ', water ' + canvas.dataset.waterPresent);
+        }
+        await pause();
+      }
+    };
+    const day = await waitTime('720', '12:00', samples =>
+      samples.every(value => value >= 80) && (!${coastal} || canvas.dataset.waterPresent === 'true'));
+    await waitTime('0', '00:00', samples => samples.some((value, index) => value < day[index] * .7));
+    const area = document.querySelector('.map-interaction-area').getBoundingClientRect();
+    return {x: Math.round((area.left + area.right) / 2), y: Math.round((area.top + area.bottom) / 2)};
+  })()`);
+  window.webContents.sendInputEvent({type: "mouseDown", button: "left", clickCount: 1, ...point});
+  window.webContents.sendInputEvent({type: "mouseUp", button: "left", clickCount: 1, ...point});
+  await window.webContents.executeJavaScript(`(async () => {
+    const canvas = document.querySelector('canvas.native-astronomy-canvas');
+    const bounds = canvas.getBoundingClientRect();
+    const x = Math.floor((${point.x} - bounds.left) * canvas.width / bounds.width);
+    const y = Math.floor((${point.y} - bounds.top) * canvas.height / bounds.height);
+    const until = performance.now() + 10000;
+    for (;;) {
+      const {data} = canvas.getContext('2d').getImageData(x - 4, y - 4, 9, 9);
+      let white = 0;
+      for (let i = 0; i < data.length; i += 4) if (data[i] > 245 && data[i+1] > 245 && data[i+2] > 245 && data[i+3] > 245) white++;
+      if (white >= 10 && document.querySelector('.astronomy-chart polyline')) return;
+      if (performance.now() > until) throw new Error('C++ observation point did not render after clicking the map');
+      await new Promise(resolve => setTimeout(resolve, 45));
+    }
+  })()`);
+}
+
+async function runMainMapProbe() {
+  const window = createWindow(false);
+  if (!window) throw new Error("主窗口未打开");
+  try {
+    if (window.webContents.isLoadingMainFrame()) await new Promise<void>((resolve, reject) => {
+      window.webContents.once("did-finish-load", () => resolve());
+      window.webContents.once("did-fail-load", (_event, _code, description) => reject(new Error(description)));
+    });
+    const deadline = performance.now() + 25000;
+    while (performance.now() < deadline) {
+      const dimensions: string | null = await window.webContents.executeJavaScript(`(() => {
+        const canvas = document.querySelector('.native-map-canvas[data-native-frame=ready]');
+        if (${probeMode === "interactive-astronomy"} &&
+            !document.querySelector('.astronomy-basemap[data-twilight-ready="true"][data-astronomy-water-ready="true"]')) return null;
+        const hdr = canvas?.nextElementSibling;
+        if (!canvas || !hdr?.matches('canvas[data-native-hdr-output]')) return null;
+        if (!hdr.hidden) return hdr.width + 'x' + hdr.height;
+        const alpha = canvas.getContext('2d').getImageData(canvas.width >> 1, canvas.height >> 1, 1, 1).data[3];
+        return alpha > 0 ? canvas.width + 'x' + canvas.height : null;
+      })()`);
+      if (dimensions) {
+        if (probeMode === "interactive-astronomy") await runAstronomyPixelProbe(window);
+        await window.webContents.executeJavaScript(`(async () => {
+          const canvas = document.querySelector('.native-map-canvas');
+          const zoom = document.querySelector('.maplibregl-ctrl-zoom-in');
+          if (!zoom) throw new Error('Main map controls unavailable');
+          for (let index = 0; index < 3; index++) {
+            await new Promise((resolve, reject) => {
+              const timeout = setTimeout(() => reject(new Error('Native map did not update after zoom')), 12000);
+              canvas.addEventListener('native-map-frame', () => { clearTimeout(timeout); resolve(); }, {once:true});
+              zoom.click();
+            });
+          }
+        })()`);
+        return probeMode === "interactive-astronomy"
+          ? `C++ astronomy painted daylight, night and observation directions on the Windows map (${dimensions})`
+          : `Main map displayed a native texture (${dimensions}) and updated after three zoom inputs`;
+      }
+      await new Promise(resolve => setTimeout(resolve, 80));
+    }
+    const state: unknown = await window.webContents.executeJavaScript(`(() => {
+      const canvas = document.querySelector('.native-map-canvas');
+      const map = document.querySelector('.map-container:not(canvas)');
+      return {enabled: window.replaymod?.nativeMainMap, media: !!document.querySelector('.media-workspace'),
+        canvas: canvas ? {id:canvas.id,frame:canvas.dataset.nativeFrame,width:canvas.width,height:canvas.height} : null,
+        bounds: map ? [map.clientWidth,map.clientHeight] : null, message: document.querySelector('.map-message')?.textContent};
+    })()`);
+    throw new Error(`当前工作区未显示原生主地图帧 ${JSON.stringify(state)}`);
+  } finally { window.destroy(); }
+}
+
+async function runVideoHudProbe() {
+  const window = createWindow(false);
+  if (!window) throw new Error("视频预览窗口未打开");
+  try {
+    const deadline = performance.now() + 35000;
+    while (performance.now() < deadline) {
+      if (!window.webContents.isLoadingMainFrame()) {
+        const painted = await window.webContents.executeJavaScript(`(() => {
+          const canvas = document.querySelector('.video-preview-overlay canvas[data-native-hud]');
+          const map = document.querySelector('.video-preview-overlay canvas[data-native-minimap="ready"]');
+          const fallback = document.querySelector('.video-preview-overlay canvas[aria-label="仪表与小地图预览"]');
+          if (!canvas || canvas.style.visibility !== 'visible' || !canvas.width || !canvas.height ||
+              !map || map.style.visibility !== 'visible' || fallback?.style.visibility !== 'hidden' ||
+              !map.clientWidth || !map.clientHeight ||
+              document.querySelector('.navigation-map-renderer .maplibregl-canvas')) return false;
+          const top = Math.floor(canvas.height * 860 / 1080);
+          const context = canvas.getContext('2d');
+          const stats = context.getImageData(Math.floor(canvas.width / 4), top, Math.floor(canvas.width * 3 / 4), canvas.height-top).data;
+          const x = Math.round(canvas.width * 240 / 1920), y = Math.round(canvas.height * 842 / 1080);
+          const arrow = context.getImageData(x-8,y-8,16,16).data;
+          return stats.some((value,index) => index % 4 === 3 && value !== 0) &&
+            arrow.some((value,index) => index % 4 === 1 && value > arrow[index-1] + 40 && value > arrow[index+1] + 20);
+        })()`);
+        if (painted) {
+          if (process.env.REPLAYMOD_GPU_PROBE_UI_EXPORT === "1") {
+            const directory = await mkdtemp(path.join(tmpdir(), "replay-export-ui-"));
+            const destination = path.join(directory, "overlay.webm");
+            const save = dialog.showSaveDialog;
+            dialog.showSaveDialog = async () => ({canceled: false, filePath: destination});
+            try {
+              await window.webContents.executeJavaScript(`(async () => {
+                document.querySelector('.overlay-export button').click();
+                const until = performance.now() + 30000;
+                const pause = () => new Promise(resolve => setTimeout(resolve, 40));
+                let settings;
+                while (!(settings = document.querySelector('[aria-label="导出设置"]'))) {
+                  if (performance.now() > until) throw new Error('Export settings did not open');
+                  await pause();
+                }
+                const format = [...settings.querySelectorAll('label')].find(label => label.textContent.startsWith('导出格式')).querySelector('select');
+                format.value = 'transparent';
+                format.dispatchEvent(new Event('change', {bubbles:true}));
+                for (;;) {
+                  const trigger = [...settings.querySelectorAll('button')].find(button => button.textContent.trim() === '导出');
+                  if (trigger && !trigger.disabled) { trigger.click(); break; }
+                  if (performance.now() > until) throw new Error('Native export UI did not enable the export button');
+                  await pause();
+                }
+                while (performance.now() < until) {
+                  const status = document.querySelector('.overlay-export > p[role=status]')?.textContent ?? '';
+                  if (status.includes('已保存') && status.includes('D3D11 原生导出')) return;
+                  await pause();
+                }
+                throw new Error('Native export UI did not publish the overlay: ' +
+                  document.querySelector('.overlay-export > p[role=status]')?.textContent);
+              })()`);
+              return `Windows export UI published a C++ transparent overlay (${(await stat(destination)).size} bytes)`;
+            } finally {
+              dialog.showSaveDialog = save;
+              await rm(destination, {force: true});
+              await rmdir(directory);
+            }
+          }
+          if (process.env.REPLAYMOD_NATIVE_HDR_PROBE === "1") {
+            await window.webContents.executeJavaScript(`(async () => {
+              const map = document.querySelector('.video-preview-overlay canvas[data-native-minimap="ready"]');
+              const hdr = map?.nextElementSibling;
+              if (!(hdr instanceof HTMLCanvasElement) || !hdr.hasAttribute('data-native-hdr-output'))
+                throw new Error('Video minimap has no native HDR output');
+              for (const headroom of [3, 1]) {
+                const until = performance.now() + 8000;
+                window.replaymod.setNativeMapHDRHeadroom(map.id, headroom);
+                while (hdr.hidden !== (headroom === 1) || (headroom > 1 && map.style.opacity !== '0')) {
+                  if (performance.now() >= until) throw new Error('Paused video minimap did not switch HDR mode');
+                  await new Promise(resolve => setTimeout(resolve, 32));
+                }
+              }
+            })()`);
+            return "Saved project video preview switched its native minimap between HDR and SDR while paused";
+          }
+          return "Saved project video preview displayed separate native minimap, instruments and heading layers";
+        }
+      }
+      await new Promise(resolve => setTimeout(resolve, 80));
+    }
+    throw new Error("已保存的视频工作区未显示原生仪表");
+  } finally { window.destroy(); }
 }
 
 void app.whenReady().then(() => {
@@ -1751,8 +2545,11 @@ void app.whenReady().then(() => {
   installDisplayHDR();
   installDesktopMenu();
   if (launchGpuProbe) {
-    const probe = sequenceProbe ? runGpuSequenceProbe(probeMode === "sequence-auto" || probeMode === "sequence-annotations" ? undefined :
-      probeMode === "sequence-single" ? 1 : probeMode === "sequence-four" ? 4 : 2, probeMode === "sequence-annotations")
+    const probe = probeMode === "interactive-video" || probeMode === "interactive-video-route-only" ? runVideoHudProbe()
+      : probeMode === "interactive-main-map" || probeMode === "interactive-main-map-offline" || probeMode === "interactive-astronomy" ? runMainMapProbe()
+      : probeMode === "interactive-map" ? runInteractiveMapProbe() : sequenceProbe ? runGpuSequenceProbe(probeMode === "sequence-auto" || probeMode === "sequence-annotations" ? undefined :
+      probeMode === "sequence-single" ? 1 : probeMode === "sequence-four" ? 4 : 2,
+      probeMode === "sequence-annotations" || probeMode === "sequence-native-map")
       : runGpuExportProbe(probeMode !== "texture", probeMode === "single" ? 1 : 2);
     void probe.then(
       value => { console.info("[export-gpu] Shared texture opened:", value); app.quit(); },

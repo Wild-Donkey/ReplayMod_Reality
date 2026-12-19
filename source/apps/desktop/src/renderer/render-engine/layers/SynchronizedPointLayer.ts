@@ -5,6 +5,7 @@ import { synchronizedPoint } from "../SynchronizedPoint";
 
 // One engine-owned map layer consumes every view's shared cursor and clock.
 export const buildSynchronizedPointLayer: ReplayLayerFactory<Layer> = (scene, clock) => {
+  if (scene.nativeMapFeatures) return [];
   const coordinate = synchronizedPoint(scene, clock);
   if (!coordinate) return [];
   return [new ScatterplotLayer({

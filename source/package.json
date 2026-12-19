@@ -28,7 +28,7 @@
     "check:audio-edit": "node tests/media/check-audio-edit.cjs",
     "check:audio-editor": "node tests/run-electron-checks.cjs media/check-audio-token-editor.cjs media/check-speech-model-ui.cjs",
     "check:media-alignment": "node tests/media/check-alignment.cjs && node tests/media/check-gps-motion.cjs",
-    "check:astronomy": "node tests/astronomy/check-astronomy.cjs",
+    "check:astronomy": "node tests/astronomy/check-astronomy.cjs && node tests/astronomy/check-astronomy-frame.cjs",
     "check:engine": "node tests/engine/check-render-engine.cjs && node tests/engine/check-metric-projection.cjs",
     "check:export:gpu": "node tests/run-electron-checks.cjs engine/check-export-capture.cjs",
     "check:export:layout": "node tests/run-electron-checks.cjs engine/check-capture-layout.cjs",

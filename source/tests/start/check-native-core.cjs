@@ -99,7 +99,8 @@ async function checkFootprintLod(executable) {
           const anchors = [0, 500].flatMap(start => Array.from({length: Math.ceil(500 / stride)},
             (_, index) => coordinates.slice(2 * (start + index * stride), 2 * (start + index * stride) + 2)));
           assert.deepEqual(result.coordinates, Float64Array.from(anchors.flatMap(point => Array.from(point))));
-        } else assert.equal(result.coordinates, undefined);
+        } else if (expected === "points") assert.deepEqual(result.coordinates, coordinates);
+        else assert.equal(result.coordinates, undefined);
       }
     }
     const wrapped = await native.evaluate({...view, east: 180.1});
@@ -267,6 +268,11 @@ async function checkDatasetService(executable) {
     assert.notEqual(motion.nativeDatasetId, id);
     assert.equal(motion.display.timeline.timestamps.length, 37);
     assert.equal(motion.display.timeline.altitudes[3], 303);
+    const exportSlice = await service.exportSlice(motion.nativeDatasetId, (start + 4) * 1000, (start + 5) * 1000);
+    assert.ok(Math.abs(exportSlice.timelineTimestamps[0] - (start + 3.8) * 1000) < .001);
+    assert.equal(exportSlice.timelineTimestamps.at(-1), (start + 5) * 1000);
+    assert.deepEqual(exportSlice.footprintTimestamps, source.footprintTimestamps.slice(3, 6));
+    assert.deepEqual(exportSlice.processedMotion.timeBounds, [(start + 3) * 1000, (start + 7) * 1000]);
     const coverage = await service.timeline(motion.nativeDatasetId, {
       operation:'coverage', start:0, end:0,count:1,times:Float64Array.of((start + 5) * 1000),
     });
@@ -326,9 +332,7 @@ async function checkDatasetService(executable) {
   console.log('Resident dataset services passed concurrent handle queries, fitting, cancellation, flights and independent lifetimes.');
 }
 
-async function check() {
-  checkMissingCompiler();
-  const executable = buildCore();
+async function check(executable) {
   const { status, stdout, error } = spawnSync(executable, [], {
     input: 'hello 2\nping\nhello 1\nping\n',
     encoding: 'utf8',
@@ -496,4 +500,16 @@ async function checkTrajectory(executable) {
   console.log('Native trajectory fit passed sampling, attitude, whole-interval continuity, dateline and missing altitude checks.');
 }
 
-check().catch(error => { console.error(error); process.exitCode = 1; });
+async function runCheck() {
+  checkMissingCompiler();
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'replay-native-core-check-'));
+  const executable = path.join(directory, process.platform === 'win32' ? 'replaymod-core.exe' : 'replaymod-core');
+  try {
+    await check(buildCore(false, executable));
+  } finally {
+    fs.rmSync(executable, {force: true});
+    fs.rmdirSync(directory);
+  }
+}
+
+runCheck().catch(error => { console.error(error); process.exitCode = 1; });

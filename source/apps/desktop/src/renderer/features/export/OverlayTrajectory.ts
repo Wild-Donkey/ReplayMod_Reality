@@ -123,10 +123,10 @@ export function clipOverlayDataset(dataset: PointDataset, start: number, end: nu
     footprintCoordinates: retainGps ? dataset.footprintCoordinates.slice(footLeft * 2, footRight * 2) : [],
     photoTimestamps: [],
     photoCoordinates: [],
-    processedMotion: motion && motionRight > motionLeft ? {
+    processedMotion: motion && (retainGps || motionRight > motionLeft) ? {
       timeBounds: motion.timeBounds,
       footprintTimestamps: motion.footprintTimestamps.slice(motionLeft, motionRight),
-      footprintCoordinates: [],
+      footprintCoordinates: retainGps ? motion.footprintCoordinates.slice(motionLeft * 2, motionRight * 2) : [],
     } : undefined,
   };
 }

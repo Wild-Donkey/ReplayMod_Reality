@@ -2,7 +2,7 @@ import {waitForMapFrame} from "../../render-engine/MapFrameBarrier";
 import maplibregl, {type CustomLayerInterface, type Map as GLMap, type StyleSpecification, type GeoJSONSource} from "maplibre-gl";
 import type {Feature, FeatureCollection, MultiPolygon, Polygon} from "geojson";
 import {cachedMapRequest} from "../../shared/cache";
-import {addElevationBuildings, BUILDING_MIN_ZOOM, buildingHeight, buildingMaskPaint} from "./basemapStyle";
+import {addElevationBuildings, BUILDING_MIN_ZOOM, buildingHeight, buildingMaskPaint} from "../../../shared/basemapStyle";
 import {BUILDING_VECTOR_ZOOM, BuildingRasterTiles} from "./BuildingRasterTiles";
 
 const MEMORY_SOURCE = "building-height-memory";

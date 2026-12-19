@@ -46,7 +46,7 @@ export class GpuOverlayWindow {
     receive(texture);
   };
 
-  async frame(command: string, cancellation: AbortSignal) {
+  async frame(command: string, cancellation: AbortSignal, readResult?: (result: unknown) => boolean) {
     this.renderingStarted = true;
     const signal = AbortSignal.any([cancellation, this.renderer.signal]);
     signal.throwIfAborted();
@@ -68,7 +68,7 @@ export class GpuOverlayWindow {
     });
     signal.throwIfAborted();
     this.timings.rendererCommandMs += performance.now() - commandStarted;
-    if (rendered === false) {
+    if (rendered === false || (readResult && !readResult(rendered))) {
       this.timings.skippedFrames++;
       return null;
     }

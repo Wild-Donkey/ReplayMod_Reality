@@ -15,6 +15,7 @@ export function drawCircularMinimap(
   bearing: number,
   mapBearing = 0,
   trail?: readonly TrailPoint[],
+  drawCompass = true,
 ) {
   const pixels = Math.max(1, Math.round(MINIMAP_SIZE * target.getTransform().a));
   let surface = surfaces.get(target);
@@ -52,25 +53,28 @@ export function drawCircularMinimap(
   context.fillStyle = surface.mask;
   context.fillRect(0, 0, MINIMAP_SIZE, MINIMAP_SIZE);
   context.globalCompositeOperation = "source-over";
-  context.fillStyle = MINIMAP_TRAJECTORY_COLOR;
-  context.globalAlpha = 1;
-  context.shadowBlur = 0;
-  context.save();
-  context.translate(center,center);
-  context.rotate((bearing-mapBearing)*Math.PI/180);
-  context.translate(-center,-center);
-  context.beginPath();
-  context.moveTo(center,center-14);
-  context.lineTo(center+10,center+11);
-  context.lineTo(center,center+6);
-  context.lineTo(center-10,center+11);
-  context.closePath();context.fill();
-  context.restore();
+  if (drawCompass) {
+    context.fillStyle = MINIMAP_TRAJECTORY_COLOR;
+    context.globalAlpha = 1;
+    context.shadowBlur = 0;
+    context.save();
+    context.translate(center,center);
+    context.rotate((bearing-mapBearing)*Math.PI/180);
+    context.translate(-center,-center);
+    context.beginPath();
+    context.moveTo(center,center-14);
+    context.lineTo(center+10,center+11);
+    context.lineTo(center,center+6);
+    context.lineTo(center-10,center+11);
+    context.closePath();context.fill();
+    context.restore();
+  }
   context.shadowBlur = 0;
   target.save();
   target.shadowBlur = 0;
   target.globalAlpha = 1;
   target.drawImage(canvas,60,662,MINIMAP_SIZE,MINIMAP_SIZE);
+  if (!drawCompass) { target.restore(); return; }
   // The compass sits across the circle's boundary, outside the feather mask.
   target.translate(60+center,662+center);
   target.globalAlpha = 1;

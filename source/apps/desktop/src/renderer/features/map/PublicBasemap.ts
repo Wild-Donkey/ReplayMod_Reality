@@ -1,9 +1,9 @@
 import type {Map as GLMap} from "maplibre-gl";
 import type {MapLanguage} from "../../../shared/settings";
 import {restoreWaterLayers} from "./water";
-import {stylePublicBasemap} from "./basemapStyle";
+import {stylePublicBasemap} from "../../../shared/basemapStyle";
 import {addUrbanTransitLayers} from "./transitStyle";
-import {applyMapLanguage} from "./mapLanguage";
+import {applyMapLanguage} from "../../../shared/mapLanguage";
 import {RoadOverlay} from "./RoadOverlay";
 import {BuildingHeightOverlay} from "./BuildingHeightOverlay";
 import {addElevationGlass,TerrainGPUError} from "./elevation";

@@ -10,10 +10,12 @@ const userData = app.commandLine.hasSwitch('user-data-dir') ? null : fs.mkdtempS
 if (userData) app.setPath('userData', userData);
 const root = path.resolve(__dirname, '../../apps/desktop/src/renderer/features/map');
 const sources = Object.fromEntries(['BuildingHeightOverlay', 'BuildingRasterTiles', 'buildingRasterData', 'basemapStyle', 'nearestMapPoint'].map(name => [name,
-  ts.transpileModule(fs.readFileSync(path.join(root, name + '.ts'), 'utf8'), {
+  ts.transpileModule(fs.readFileSync(path.join(root, name === 'basemapStyle' ? '../../../shared/basemapStyle.ts' : name + '.ts'), 'utf8'), {
     compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true},
   }).outputText.replace('import.meta.url', 'location.href'),
 ]));
+
+sources['../../../shared/basemapStyle'] = sources.basemapStyle;
 
 sources['../../shared/geography'] = ts.transpileModule(fs.readFileSync(path.resolve(root, '../../shared/geography.ts'), 'utf8'), {compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022}}).outputText;
 
@@ -51,12 +53,12 @@ app.whenReady().then(async () => {
   };
   const tiles = {12: makeTile(12, 60), 13: makeTile(13, 5), 14: makeTile(14, 60)};
   const workerModules = new Map(['buildingRasterWorker', 'buildingRasterData', 'basemapStyle', 'elevationRange'].map(name => [name,
-    ts.transpileModule(fs.readFileSync(path.join(root, name + '.ts'), 'utf8'), {
+    ts.transpileModule(fs.readFileSync(path.join(root, name === 'basemapStyle' ? '../../../shared/basemapStyle.ts' : name + '.ts'), 'utf8'), {
       compilerOptions: {module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022},
     }).outputText,
   ]));
   const server = http.createServer((request, response) => {
-    const script = workerModules.get(request.url.slice(1).replace(/\.ts$/, ''));
+    const script = workerModules.get(request.url.replace(/^\/(?:shared\/)?/, '').replace(/\.ts$/, ''));
     if (script) { response.setHeader('content-type', 'text/javascript'); response.end(script); }
     else response.end('<html></html>');
   });

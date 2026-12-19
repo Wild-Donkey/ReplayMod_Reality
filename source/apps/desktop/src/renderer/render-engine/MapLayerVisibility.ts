@@ -14,7 +14,7 @@ export function applyMapLayerVisibility(
   footprint: {density: boolean; line: boolean; photosInEngine?: boolean},
   group?: RenderLayerId,
 ) {
-  for (const {id} of map.getStyle().layers ?? []) {
+  for (const {id} of map.getStyle()?.layers ?? []) {
     const owner = id.startsWith("footprint-") || id.startsWith("photo-") ? "trajectory"
       : id.startsWith("annotation-") ? "annotations"
       : id.startsWith("airport-flight-") ? "airports"

@@ -22,6 +22,11 @@ interface ProbeStream {
   readonly width?: number;
   readonly height?: number;
   readonly avg_frame_rate?: string;
+  readonly pix_fmt?: string;
+  readonly color_transfer?: string;
+  readonly color_primaries?: string;
+  readonly color_space?: string;
+  readonly color_range?: string;
   readonly tags?: Record<string, string>;
 }
 
@@ -145,6 +150,9 @@ export const probeMediaFile = async (sourcePath: string): Promise<MediaSource> =
     width: Number.isInteger(stream.width) ? stream.width : null,
     height: Number.isInteger(stream.height) ? stream.height : null,
     frameRate: frameRateOrNull(stream.avg_frame_rate),
+    ...(stream.codec_type === "video" && (stream.pix_fmt === "yuv420p10le" || stream.pix_fmt === "p010le") &&
+      stream.color_transfer === "smpte2084" && stream.color_primaries === "bt2020" &&
+      stream.color_space === "bt2020nc" && stream.color_range === "tv" ? {hdr10: true as const} : {}),
     durationSeconds: numericOrNull(stream.duration),
     sampleCount: numericOrNull(stream.nb_frames),
     language: stream.tags?.language ?? null,

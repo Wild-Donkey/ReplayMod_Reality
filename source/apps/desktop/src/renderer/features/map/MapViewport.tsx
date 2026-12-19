@@ -1,17 +1,21 @@
 import { isEditableTarget } from "../../shared/keyboard";
 import {createPublicBasemap, publicBasemapStyle} from "./PublicBasemap";
+import {attachNativeViewport} from "./NativeViewport";
 import { addLightPollutionLayer, defaultLightPollutionExposure, lightPollutionColorKey, lightPollutionGray, lightPollutionSource, lightPollutionZones, type LightPollutionMeter } from "../astronomy/lightPollution";
 import { AstronomyOverlay } from "../astronomy/AstronomyOverlay";
+import { NativeAstronomyOverlay } from "../astronomy/NativeAstronomyOverlay";
 import type { AstronomyMapState, ObservationPoint } from "../astronomy/astronomy";
-import type { FootprintDensityData } from "../../render-engine/FootprintDensityPass";
+import { nativeFootprintGeometry, type FootprintDensityData } from "../../render-engine/FootprintDensityPass";
 import { FootprintDensity, footprintRadius } from "./footprintDensity";
-import { FOOTPRINT_BREAK_DURATION } from "../../render-engine/FootprintGeometry";
+import { FOOTPRINT_BREAK_DURATION, footprintPathsInView } from "../../render-engine/FootprintGeometry";
 import { FootprintLodQueue } from "./FootprintLodQueue";
 import type { FootprintLod } from "../../../shared/footprintLod";
 import { cachedMapRequest, readCached, writeCached } from "../../shared/cache";
+import { loadMapBytes } from "../../shared/mapResource";
 import { AnnotationLabels } from "../annotations/AnnotationLabels";
 import type { AnnotationProject, MapCoordinate } from "../../../../../../packages/data/src";
-import type { FeatureCollection } from "geojson";
+import type { FeatureCollection, Geometry } from "geojson";
+import {AIRPORT_MIN_ZOOM} from "../../../shared/nativeMapStyle";
 import { visibleAnnotations } from "../annotations/annotations";
 import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import maplibregl from "maplibre-gl";
@@ -24,7 +28,8 @@ import type { PointDataset } from "../../../../../../packages/data/src";
 import "maplibre-gl/dist/maplibre-gl.css";
 
 import { useHDRState } from "../../shared/displayHDR";
-import { photoPointRadiusStops, replayPhotoPoints } from "../../render-engine/PhotoPoints";
+import { replayPhotoPoints } from "../../render-engine/PhotoPoints";
+import {photoPointRadiusStops} from "../../../shared/mapPhotoStyle";
 import { presentHDR } from "../../shared/hdr";
 import { sampleTerrainProfile, type TerrainProfilePoint } from "./elevation";
 import { TerrainLegend } from "./TerrainLegend";
@@ -47,7 +52,6 @@ const FALLBACK_ROUTE_LAYER_ID = "footprint-route-line";
 const PHOTO_SOURCE_ID = "photo-points";
 const PHOTO_LAYER_ID = "photo-points-circle";
 const KEYBOARD_PAN_SPEED = 680;
-const AIRPORT_MIN_ZOOM = 10;
 const airportDisplayName = (airport: Airport, language: MapLanguage) => {
   const browserIsChinese = /^zh\b/i.test(navigator.languages?.[0] ?? navigator.language);
   const useChinese = language === "zh" ||
@@ -241,19 +245,27 @@ export function MapViewport({
   const [errorMessage, setErrorMessage] = useState("");
   const [transitStatus, setTransitStatus] = useState("");
   const hdrActive = useHDRState().active;
+  const nativeCanvas = useRef<HTMLCanvasElement>(null);
+  const [nativeFailed, setNativeFailed] = useState(false);
+  const nativeBasemap = window.replaymod?.nativeMainMap === true;
+  const nativeUnavailable = nativeFailed || (window.replaymod?.nativeMainMapRequired && !nativeBasemap);
   useEffect(() => {
-    scene.setPhotos(status === "ready" && pointDataset && !hdrActive ? replayPhotoPoints(pointDataset.photoCoordinates) : null);
+    scene.setNativeMapFeatures(nativeBasemap || window.replaymod?.nativeMainMapRequired === true);
+    return () => scene.setNativeMapFeatures(false);
+  }, [nativeBasemap, scene]);
+  useEffect(() => {
+    scene.setPhotos(status === "ready" && pointDataset && (!hdrActive || nativeBasemap) ? replayPhotoPoints(pointDataset.photoCoordinates) : null);
     return () => scene.setPhotos(null);
-  }, [scene, status, pointDataset, hdrActive]);
+  }, [scene, status, pointDataset, hdrActive, nativeBasemap]);
   const [footprint, setFootprint] = useState<FootprintDensityData | null>(null);
   useEffect(() => {
-    scene.setFootprint(status === "ready" && pointDataset && !hdrActive ? footprint : null);
+    scene.setFootprint(status === "ready" && pointDataset && (!hdrActive || nativeBasemap) ? footprint : null);
     return () => scene.setFootprint(null);
-  }, [scene, status, pointDataset, hdrActive, footprint]);
+  }, [scene, status, pointDataset, hdrActive, nativeBasemap, footprint]);
 
   useEffect(()=>{
     const route=annotations.nodes.find(node=>node.id===annotationSelectedId&&node.kind==="route");
-    if(!route){onAnnotationElevationProfile(null);return;}
+    if(!route || !apiKey){onAnnotationElevationProfile(null);return;}
     const controller=new AbortController();
     onAnnotationElevationProfile(undefined);
     sampleTerrainProfile(route.coordinates,apiKey,controller.signal).then(profile=>{if(!controller.signal.aborted)onAnnotationElevationProfile(profile);}).catch(error=>{if(!controller.signal.aborted){console.warn("路线海拔采样失败",error);onAnnotationElevationProfile(null);}});
@@ -266,6 +278,11 @@ export function MapViewport({
 
     setStatus("loading");
     setErrorMessage("");
+    if (nativeUnavailable) {
+      setErrorMessage("无法启动 C++ 地图渲染器。请检查 Windows 原生地图组件后重新启动。");
+      setStatus("error");
+      return;
+    }
     let baseStyleReady = false;
     let roadOverlay: RoadOverlay | null = null;
     let buildingOverlay: BuildingHeightOverlay | null = null;
@@ -274,7 +291,8 @@ export function MapViewport({
     let map: maplibregl.Map;
     try {
       map = new maplibregl.Map({
-        container, style: publicBasemapStyle(apiKey), center: [104.2, 35.8], zoom: 2.4, ...camera,
+        container, style: nativeBasemap || !apiKey ? {version:8, sources:{}, layers:[]} : publicBasemapStyle(apiKey),
+        center: [104.2, 35.8], zoom: 2.4, ...camera,
         transformRequest: cachedMapRequest, attributionControl: false,
         localIdeographFontFamily: '"Microsoft YaHei UI", "Microsoft YaHei", sans-serif',
       });
@@ -286,20 +304,28 @@ export function MapViewport({
     }
     const channels = new RenderChannelRegistry(scene);
     const elevationController = new AbortController();
-    mapRef.current = map;
     const publishCamera = () => {
       const center = map.getCenter();
       onMapViewStateChange?.({longitude:center.lng,latitude:center.lat,zoom:map.getZoom(),bearing:map.getBearing(),pitch:map.getPitch()});
     };
     publishCamera();
     map.on("move", publishCamera);
-    const hdr = presentHDR(map.getCanvas());
-    map.on("render", hdr.render);
+    const hdr = nativeBasemap ? undefined : presentHDR(map.getCanvas());
+    if (hdr) map.on("render", hdr.render);
     const basemap = map;
+    let detachNative: (() => void) | undefined;
     // Configure the visible layers before the first tile/glyph requests, rather
     // than waiting for a fully rendered provider style we immediately replace.
     basemap.once("style.load", () => {
       baseStyleReady = true;
+      mapRef.current = map;
+      if (nativeBasemap && nativeCanvas.current) {
+        const canvas = nativeCanvas.current;
+        detachNative = attachNativeViewport(map, canvas, scene, () => setNativeFailed(true));
+        setStatus("ready");
+        return;
+      }
+      if (!apiKey) { setStatus("ready"); return; }
       const publicMap = createPublicBasemap(basemap,apiKey,elevationController.signal,{
         language:mapLanguage,buildingCacheLimitMB:buildingCacheLimitRef.current,
         onAppearance:setTerrainAppearance,onUnavailable:()=>setElevationUnavailable(true),
@@ -352,22 +378,23 @@ export function MapViewport({
     });
 
     return () => {
+      detachNative?.();
       stopScrollInput();
       elevationController.abort();
       channels.destroy();
-      map.off("render", hdr.render);
+      if (hdr) map.off("render", hdr.render);
       map.off("move", publishCamera);
-      hdr.dispose();
+      hdr?.dispose();
       footprintDensityRef.current = null;
       if(buildingOverlayRef.current===buildingOverlay)buildingOverlayRef.current=null;
       mapRef.current = null;
       map.remove();
     };
-  }, [apiKey, mapLanguage, onMapViewStateChange, scene]);
+  }, [apiKey, mapLanguage, nativeBasemap, nativeUnavailable, onMapViewStateChange, scene]);
 
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || status !== "ready" || !astronomyActive) return;
+    if (!map || status !== "ready" || !astronomyActive || nativeBasemap) return;
     const stopExposure = addLightPollutionLayer(map, setLightPollutionExposure, lightPollutionMeter);
     // Let terrain show through the light pollution tiles when both are enabled.
     let opacity: number | undefined;
@@ -378,6 +405,7 @@ export function MapViewport({
       opacity = next;
     };
     const unsubscribe = scene.subscribe(syncOpacity);
+    syncOpacity();
     return () => {
       unsubscribe();
       stopExposure();
@@ -385,14 +413,68 @@ export function MapViewport({
       if (map.getLayer(lightPollutionSource)) map.removeLayer(lightPollutionSource);
       if (map.getSource(lightPollutionSource)) map.removeSource(lightPollutionSource);
     };
-  }, [astronomyActive, status, lightPollutionMeter, scene]);
+  }, [astronomyActive, nativeBasemap, status, lightPollutionMeter, scene]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || status !== "ready" || !nativeBasemap || !astronomyActive || !apiKey) return;
+    const controller = new AbortController();
+    const sourceIds = new Map<string, string>();
+    const layerIds: string[] = [];
+    void loadMapBytes(publicBasemapStyle(apiKey), controller.signal).then(bytes => {
+      controller.signal.throwIfAborted();
+      const style = JSON.parse(new TextDecoder().decode(bytes)) as maplibregl.StyleSpecification;
+      for (const layer of style.layers) {
+        if (layer.type !== "fill" || layer["source-layer"] !== "water" || /shadow/i.test(layer.id)) continue;
+        const source = style.sources[layer.source];
+        if (source?.type !== "vector") continue;
+        let id = sourceIds.get(layer.source);
+        if (!id) {
+          id = `astronomy-water-source-${sourceIds.size}`;
+          map.addSource(id, source);
+          sourceIds.set(layer.source, id);
+        }
+        const layerId = `astronomy-water-mask-${layerIds.length}`;
+        map.addLayer({...layer, id: layerId, source: id, layout: {visibility: "visible"}, paint: {"fill-opacity": 0}});
+        layerIds.push(layerId);
+      }
+    }).catch(error => {
+      if (!controller.signal.aborted) console.warn("天文水域遮罩载入失败", error);
+    });
+    return () => {
+      controller.abort();
+      if (mapRef.current !== map) return;
+      for (const id of layerIds) if (map.getLayer(id)) map.removeLayer(id);
+      for (const id of sourceIds.values()) if (map.getSource(id)) map.removeSource(id);
+    };
+  }, [apiKey, astronomyActive, nativeBasemap, status]);
 
   useEffect(() => {
     const map = mapRef.current;
     if (!map || status !== "ready") return;
-    const airports = airportGeoJson(mapLanguage).features;
+    const airportData = airportGeoJson(mapLanguage);
+    const airports = airportData.features;
     let visible = scene.current.visibility.airports;
     const registry = new RenderChannelRegistry(scene);
+    const canvas = nativeBasemap ? nativeCanvas.current : null;
+    if (canvas) {
+      const empty: FeatureCollection = {type: "FeatureCollection", features: []};
+      let session: string | undefined;
+      let published: boolean | undefined;
+      const update = () => {
+        if (canvas.dataset.nativeFrame !== "ready" || (session === canvas.id && published === visible)) return;
+        session = canvas.id;
+        published = visible;
+        window.replaymod?.updateNativeMapOverlay(session, "airports", visible ? airportData : empty);
+      };
+      canvas.addEventListener("native-map-frame", update);
+      registry.register({
+        id: "map/airports", group: "airports",
+        setVisible: value => { visible = value; update(); },
+        dispose: () => canvas.removeEventListener("native-map-frame", update),
+      });
+      return () => registry.destroy();
+    }
     let markers: maplibregl.Marker[] = [];
     const update = () => {
       markers.forEach(marker => marker.remove());
@@ -436,7 +518,7 @@ export function MapViewport({
       },
     });
     return () => registry.destroy();
-  }, [mapLanguage, status, scene]);
+  }, [mapLanguage, nativeBasemap, status, scene]);
 
   useEffect(()=>{buildingCacheLimitRef.current=buildingCacheLimitMB;buildingOverlayRef.current?.updateMemoryLimit(buildingCacheLimitMB);},[buildingCacheLimitMB]);
 
@@ -446,7 +528,9 @@ export function MapViewport({
     let failed = false;
     const update = () => {
       if (!scene.current.visibility.transit) { setTransitStatus(""); return; }
+      if (nativeBasemap && !apiKey) { setTransitStatus("配置地图服务后可显示轨道交通"); return; }
       if (map.getZoom() < TRANSIT_MIN_ZOOM) { setTransitStatus("轨道交通 · 继续放大显示线路"); return; }
+      if (nativeBasemap) { setTransitStatus(""); return; }
       if (failed) { setTransitStatus("轨道交通数据加载失败"); return; }
       const sources = TRANSIT_NETWORKS.map(network => `urban-transit-${network}`);
       if (map.getSource("urban-transit-current")) sources.push("urban-transit-current");
@@ -482,23 +566,33 @@ export function MapViewport({
       map.off("moveend", onMove);
       map.off("error", onError);
     };
-  }, [scene, status]);
+  }, [apiKey, nativeBasemap, scene, status]);
 
   useEffect(() => {
     const map = mapRef.current;
     if (!map || status !== "ready") return;
     const applyVisibility = (group: keyof typeof scene.current.visibility) => {
       const visibility = scene.current.visibility;
+      const nativeFootprint = scene.current.nativeMapFeatures && Boolean(nativeFootprintGeometry(scene.current.footprint));
       applyMapLayerVisibility(map, visibility, {
-        density: Boolean(footprintDensityRef.current || scene.visuals.current.footprint),
+        density: Boolean(footprintDensityRef.current || scene.visuals.current.footprint || nativeFootprint),
         line: footprintLodRef.current === "line",
-        photosInEngine: scene.visuals.current.photos,
+        photosInEngine: scene.visuals.current.photos || scene.current.nativeMapFeatures,
       }, group);
-      if (group === "trajectory") footprintDensityRef.current?.setVisible(scene.current.visibility.trajectory && !scene.visuals.current.footprint);
+      if (group === "trajectory") footprintDensityRef.current?.setVisible(visibility.trajectory && !scene.visuals.current.footprint && !nativeFootprint);
     };
     const disposeStyles = registerStyleRenderChannels(scene, map, "map/style", applyVisibility);
     const disposeVisuals = scene.visuals.subscribe(() => applyVisibility("trajectory"));
-    return () => { disposeVisuals(); disposeStyles(); };
+    let nativeFeatures = scene.current.nativeMapFeatures;
+    let nativeFootprint = nativeFootprintGeometry(scene.current.footprint);
+    const disposeNative = scene.subscribe(snapshot => {
+      const coordinates = nativeFootprintGeometry(snapshot.footprint);
+      if (nativeFeatures === snapshot.nativeMapFeatures && nativeFootprint === coordinates) return;
+      nativeFeatures = snapshot.nativeMapFeatures;
+      nativeFootprint = coordinates;
+      if (mapRef.current === map) applyVisibility("trajectory");
+    });
+    return () => { disposeNative(); disposeVisuals(); disposeStyles(); };
   }, [scene, status]);
 
   useEffect(() => {
@@ -521,7 +615,7 @@ export function MapViewport({
       latest = [event.lngLat.lng, event.lngLat.lat];
       onPointerLocation([latest[0], latest[1], Number.NaN]);
       window.clearTimeout(timer);
-      timer = window.setTimeout(sample, 180);
+      if (apiKey) timer = window.setTimeout(sample, 180);
     };
     map.on("mousemove", move);
     return () => {
@@ -534,14 +628,22 @@ export function MapViewport({
   useEffect(()=>{
     const map=mapRef.current;
     if(!map || status!=="ready")return;
+    let routeOpacity: "hidden" | "visible" | undefined;
     const applyRenderer = () => {
-      const opacity = scene.visuals.current.annotations ? 0 : 1;
-      for (const [id, property] of [["annotation-routes", "line-opacity"], ["annotation-points", "circle-opacity"], ["annotation-points", "circle-stroke-opacity"]] as const) {
+      if (mapRef.current !== map) return;
+      const opacity = nativeBasemap || scene.visuals.current.annotations ? 0 : 1;
+      const routes = opacity === 0 ? "hidden" : "visible";
+      if (routes !== routeOpacity && map.getLayer("annotation-routes")) {
+        routeOpacity = routes;
+        map.setPaintProperty("annotation-routes", "line-opacity", opacity);
+      }
+      for (const [id, property] of [["annotation-points", "circle-opacity"], ["annotation-points", "circle-stroke-opacity"]] as const) {
         if (map.getLayer(id) && map.getPaintProperty(id, property) !== opacity) map.setPaintProperty(id, property, opacity);
       }
     };
     const update = (snapshot: typeof scene.current) => {
-    const features = legacyMapAnnotationGeometry(snapshot.annotationGeometry);
+      if (mapRef.current !== map) return;
+      const features = legacyMapAnnotationGeometry(snapshot.annotationGeometry);
     const source=map.getSource("annotations") as maplibregl.GeoJSONSource|undefined;
     if(source)source.setData(features);
     else {
@@ -552,16 +654,22 @@ export function MapViewport({
     applyRenderer();
     };
     let previous = scene.current.annotationGeometry;
+    let previousNativeRoutes = scene.current.nativeMapFeatures;
     update(scene.current);
     const unsubscribe = scene.subscribe(snapshot => {
-      if (snapshot.annotationGeometry === previous) return;
+      const routesChanged = snapshot.nativeMapFeatures !== previousNativeRoutes;
+      previousNativeRoutes = snapshot.nativeMapFeatures;
+      if (snapshot.annotationGeometry === previous) {
+        if (routesChanged) applyRenderer();
+        return;
+      }
       previous = snapshot.annotationGeometry;
       update(snapshot);
     });
     const unsubscribeVisual = scene.visuals.subscribe(applyRenderer);
     map.on("styledata", applyRenderer);
     return () => { unsubscribe(); unsubscribeVisual(); map.off("styledata", applyRenderer); };
-  },[scene,status]);
+  },[scene,status,nativeBasemap]);
 
   useEffect(()=>{
     const map=mapRef.current;
@@ -662,147 +770,157 @@ export function MapViewport({
       return;
     }
 
-    const footprintGeoJson = toMultiPoint(
-      renderedFootprint.coordinates,
-    );
-    // Photos are sparse, independent observations: always keep the complete
-    // point set instead of applying the trajectory's continuity-based LOD.
-    const photoGeoJson = toMultiPoint(pointDataset.photoCoordinates);
-    const footprintSource = map.getSource(FOOTPRINT_SOURCE_ID);
-    const photoSource = map.getSource(PHOTO_SOURCE_ID);
-
-    if (footprintSource) {
-      (footprintSource as maplibregl.GeoJSONSource).setData(footprintGeoJson);
-    } else {
-      map.addSource(FOOTPRINT_SOURCE_ID, {
-        type: "geojson",
-        data: footprintGeoJson,
-      });
-      map.addLayer({
-        id: FOOTPRINT_LAYER_ID,
-        type: "circle",
-        source: FOOTPRINT_SOURCE_ID,
-        paint: {
-          "circle-color": "#b9f5c5",
-          "circle-opacity": 0.12,
-          "circle-radius": [
-            "interpolate",
-            ["linear"],
-            ["zoom"],
-            1,
-            0.6,
-            8,
-            1.1,
-            14,
-            2,
-          ],
-          "circle-blur": 0.15,
-        },
-      });
-    }
-
-    if (photoSource) {
-      (photoSource as maplibregl.GeoJSONSource).setData(photoGeoJson);
-    } else {
-      map.addSource(PHOTO_SOURCE_ID, {
-        type: "geojson",
-        data: photoGeoJson,
-      });
-      map.addLayer({
-        id: PHOTO_LAYER_ID,
-        type: "circle",
-        source: PHOTO_SOURCE_ID,
-        paint: {
-          "circle-color": "#ffe36e",
-          "circle-opacity": 0.82,
-          "circle-radius": [
-            "interpolate",
-            ["linear"],
-            ["zoom"],
-            ...photoPointRadiusStops,
-          ],
-          "circle-blur": 0.15,
-        },
-      });
-    }
-
     const routePaths = toFootprintRoutePaths(
       renderedFootprint.coordinates,
       renderedFootprint.timestamps,
     );
-    const density = footprintDensityRef.current;
-    if (density) {
-      density.setCoordinates(renderedFootprint.coordinates);
-      density.setLinePaths(routePaths);
-    } else {
-      const layer = new FootprintDensity(renderedFootprint.coordinates, routePaths);
-      try {
-        map.addLayer(layer, PHOTO_LAYER_ID);
-        footprintDensityRef.current = layer;
-        map.setLayoutProperty(FOOTPRINT_LAYER_ID, "visibility", "none");
-      } catch (error) {
-        console.warn("浮点轨迹密度不可用，使用普通轨迹点与路线", error);
-        if (map.getLayer(layer.id)) map.removeLayer(layer.id);
-        else layer.onRemove();
-        const fallbackSource = map.getSource(FALLBACK_ROUTE_SOURCE_ID);
-        if (fallbackSource) {
-          (fallbackSource as maplibregl.GeoJSONSource).setData({
-            type: "Feature",
-            properties: {},
-            geometry: {type: "MultiLineString", coordinates: routePaths},
-          });
-        } else {
-          map.addSource(FALLBACK_ROUTE_SOURCE_ID, {
-            type: "geojson",
-            data: {
+    let footprintGeoJson: ReturnType<typeof toMultiPoint> | undefined;
+    const ensureLegacyFootprintLayers = () => {
+      if (footprintGeoJson) return;
+      footprintGeoJson = toMultiPoint(renderedFootprint.coordinates);
+      // Photos are sparse, independent observations: always keep the complete
+      // point set instead of applying the trajectory's continuity-based LOD.
+      const photoGeoJson = toMultiPoint(pointDataset.photoCoordinates);
+      const footprintSource = map.getSource(FOOTPRINT_SOURCE_ID);
+      const photoSource = map.getSource(PHOTO_SOURCE_ID);
+
+      if (footprintSource) {
+        (footprintSource as maplibregl.GeoJSONSource).setData(footprintGeoJson);
+      } else {
+        map.addSource(FOOTPRINT_SOURCE_ID, {
+          type: "geojson",
+          data: footprintGeoJson,
+        });
+        map.addLayer({
+          id: FOOTPRINT_LAYER_ID,
+          type: "circle",
+          source: FOOTPRINT_SOURCE_ID,
+          paint: {
+            "circle-color": "#b9f5c5",
+            "circle-opacity": 0.12,
+            "circle-radius": [
+              "interpolate",
+              ["linear"],
+              ["zoom"],
+              1,
+              0.6,
+              8,
+              1.1,
+              14,
+              2,
+            ],
+            "circle-blur": 0.15,
+          },
+        });
+      }
+
+      if (photoSource) {
+        (photoSource as maplibregl.GeoJSONSource).setData(photoGeoJson);
+      } else {
+        map.addSource(PHOTO_SOURCE_ID, {
+          type: "geojson",
+          data: photoGeoJson,
+        });
+        map.addLayer({
+          id: PHOTO_LAYER_ID,
+          type: "circle",
+          source: PHOTO_SOURCE_ID,
+          paint: {
+            "circle-color": "#ffe36e",
+            "circle-opacity": 0.82,
+            "circle-radius": [
+              "interpolate",
+              ["linear"],
+              ["zoom"],
+              ...photoPointRadiusStops,
+            ],
+            "circle-blur": 0.15,
+          },
+        });
+      }
+
+      const density = footprintDensityRef.current;
+      if (density) {
+        density.setCoordinates(renderedFootprint.coordinates);
+        density.setLinePaths(routePaths);
+      } else {
+        const layer = new FootprintDensity(renderedFootprint.coordinates, routePaths);
+        try {
+          map.addLayer(layer, PHOTO_LAYER_ID);
+          footprintDensityRef.current = layer;
+          map.setLayoutProperty(FOOTPRINT_LAYER_ID, "visibility", "none");
+        } catch (error) {
+          console.warn("浮点轨迹密度不可用，使用普通轨迹点与路线", error);
+          if (map.getLayer(layer.id)) map.removeLayer(layer.id);
+          else layer.onRemove();
+          const fallbackSource = map.getSource(FALLBACK_ROUTE_SOURCE_ID);
+          if (fallbackSource) {
+            (fallbackSource as maplibregl.GeoJSONSource).setData({
               type: "Feature",
               properties: {},
               geometry: {type: "MultiLineString", coordinates: routePaths},
-            },
-          });
-          map.addLayer({
-            id: FALLBACK_ROUTE_LAYER_ID,
-            type: "line",
-            source: FALLBACK_ROUTE_SOURCE_ID,
-            layout: {
-              visibility: "none",
-              "line-cap": "round",
-              "line-join": "round",
-            },
-            paint: {
-              "line-color": "#b9f5c5",
-              "line-opacity": 0.72,
-              "line-width": ["interpolate", ["linear"], ["zoom"], 1, 0.7, 8, 1.4, 14, 2.4],
-              "line-blur": 0.2,
-            },
-          });
+            });
+          } else {
+            map.addSource(FALLBACK_ROUTE_SOURCE_ID, {
+              type: "geojson",
+              data: {
+                type: "Feature",
+                properties: {},
+                geometry: {type: "MultiLineString", coordinates: routePaths},
+              },
+            });
+            map.addLayer({
+              id: FALLBACK_ROUTE_LAYER_ID,
+              type: "line",
+              source: FALLBACK_ROUTE_SOURCE_ID,
+              layout: {
+                visibility: "none",
+                "line-cap": "round",
+                "line-join": "round",
+              },
+              paint: {
+                "line-color": "#b9f5c5",
+                "line-opacity": 0.72,
+                "line-width": ["interpolate", ["linear"], ["zoom"], 1, 0.7, 8, 1.4, 14, 2.4],
+                "line-blur": 0.2,
+              },
+            });
+          }
         }
       }
-    }
+    };
 
     let appliedLod: FootprintLod | null = null;
     const applyFootprintLod = (lod: FootprintLod, coordinates?: Float64Array) => {
-      if (lod === appliedLod && lod !== "coarse") return;
+      if (lod === appliedLod && !coordinates && !(lod === "line" && nativeBasemap)) return;
       const previousLod = appliedLod;
       appliedLod = lod;
       footprintLodRef.current = lod;
       const mode = lod === "line" ? "line" : "points";
       const displayCoordinates = coordinates ?? renderedFootprint.coordinates;
-      setFootprint(previous => previous?.mode === mode && previous.coordinates === displayCoordinates && previous.paths === routePaths
-        ? previous : {mode, coordinates: displayCoordinates, paths: routePaths});
+      const coarse = lod === "coarse";
+      const bounds = mode === "line" && nativeBasemap ? map.getBounds() : null;
+      const nativePaths = bounds ? footprintPathsInView(routePaths, bounds.getWest(), bounds.getEast(), bounds.getSouth(), bounds.getNorth()) : undefined;
+      const nextFootprint = {mode, coarse, coordinates: displayCoordinates, paths: routePaths, nativePaths} as const;
+      setFootprint(previous => previous?.mode === mode && previous.coarse === coarse && previous.coordinates === displayCoordinates && previous.paths === routePaths
+        && previous.nativePaths === nativePaths ? previous : nextFootprint);
 
+      const nativeGeometry = nativeBasemap && nativeFootprintGeometry(nextFootprint);
+      if (!nativeGeometry) ensureLegacyFootprintLayers();
       const legacyDensity = footprintDensityRef.current;
       if (legacyDensity) {
-        legacyDensity.setMode(mode);
-        legacyDensity.setCoordinates(displayCoordinates);
-        legacyDensity.setVisible(scene.current.visibility.trajectory && !scene.visuals.current.footprint);
-      } else if (lod === "coarse" || previousLod === "coarse") {
+        if (!nativeGeometry) {
+          legacyDensity.setMode(mode);
+          legacyDensity.setCoordinates(displayCoordinates);
+        }
+        legacyDensity.setVisible(scene.current.visibility.trajectory && !scene.visuals.current.footprint && !nativeGeometry);
+      } else if (!nativeGeometry && footprintGeoJson && (coordinates || previousLod !== lod)) {
         map.getSource<maplibregl.GeoJSONSource>(FOOTPRINT_SOURCE_ID)?.setData(coordinates ? toMultiPoint(coordinates) : footprintGeoJson);
       }
       applyMapLayerVisibility(map, scene.current.visibility, {
         density: Boolean(legacyDensity || scene.visuals.current.footprint),
         line: mode === "line",
-        photosInEngine: scene.visuals.current.photos,
+        photosInEngine: scene.visuals.current.photos || scene.current.nativeMapFeatures || nativeBasemap,
       }, "trajectory");
     };
 
@@ -884,7 +1002,7 @@ export function MapViewport({
     return () => {
       lodChannels.destroy();
     };
-  }, [pointDataset, renderedFootprint, status, scene]);
+  }, [pointDataset, renderedFootprint, status, scene, nativeBasemap]);
 
   useEffect(() => {
     const mapReady = mapRef.current;
@@ -896,10 +1014,10 @@ export function MapViewport({
       position: "absolute", inset: "0", width: "100%", height: "100%",
       pointerEvents: "none", overflow: "hidden", zIndex: "100",
     });
-    const routeContext = routeOverlay.getContext("2d");
-    if (!routeContext) return;
+    const routeContext = nativeBasemap ? null : routeOverlay.getContext("2d");
+    if (!nativeBasemap && !routeContext) return;
     // MapLibre 的内层 canvas 容器没有可用高度。
-    mapContainer.append(routeOverlay);
+    if (routeContext) mapContainer.append(routeOverlay);
     let routesVisible = scene.current.visibility.airports;
     // 分段线性插值（zoom→值），与原 MapLibre circle 层 interpolate 口径一致。
     const piecewise = (zoom: number, stops: ReadonlyArray<readonly [number, number]>) => {
@@ -913,25 +1031,40 @@ export function MapViewport({
       }
       return stops.at(-1)![1];
     };
+    let lastNativeFrame = "";
+    const publishFlights = (data: FeatureCollection<Geometry>) => {
+      const canvas = nativeCanvas.current;
+      if (!nativeBasemap || canvas?.dataset.nativeFrame !== "ready") return;
+      const frame = canvas.id + JSON.stringify(data.features);
+      if (frame === lastNativeFrame) return;
+      lastNativeFrame = frame;
+      window.replaymod?.updateNativeMapOverlay(canvas.id, "flights", data);
+    };
     const drawRoutes = () => {
+      const features: FeatureCollection<Geometry> = {type: "FeatureCollection", features: []};
       routeOverlay.style.display = routesVisible ? "block" : "none";
-      if (!routesVisible) return;
+      if (!routesVisible) { publishFlights(features); return; }
       const container = map.getContainer();
       const pixelRatio = window.devicePixelRatio || 1;
       const widthPx = Math.round(container.clientWidth * pixelRatio);
       const heightPx = Math.round(container.clientHeight * pixelRatio);
       if (routeOverlay.width !== widthPx) routeOverlay.width = widthPx;
       if (routeOverlay.height !== heightPx) routeOverlay.height = heightPx;
-      routeContext.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
-      routeContext.clearRect(0, 0, container.clientWidth, container.clientHeight);
+      if (routeContext) {
+        routeContext.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
+        routeContext.clearRect(0, 0, container.clientWidth, container.clientHeight);
+      }
       const zoom = map.getZoom();
       // 全国视角保持纤细（0.625px），放大到省级以下后逐步加粗，近地视角约 2.4px。
       const width = piecewise(zoom, [[1, .625], [5, .625], [14, 2.4]]);
       // 高饱和亮青、不透明：浅色低饱和青叠在灰度地形上会发“污”。
-      routeContext.strokeStyle = "#22ebff";
-      routeContext.lineWidth = width;
-      routeContext.lineCap = "round";
-      routeContext.lineJoin = "round";
+      if (routeContext) {
+        routeContext.strokeStyle = "#22ebff";
+        routeContext.lineWidth = width;
+        routeContext.lineCap = "round";
+        routeContext.lineJoin = "round";
+      }
+      const unproject = ({x, y}: {x: number; y: number}) => map.unproject([x, y]).toArray();
       // 箭头尺寸：全国视角 9px，随放大增长到约 13px。
       const arrowLength = piecewise(zoom, [[1, 9], [5, 9], [14, 13]]);
       // 放大后为机场图标和标签留空，避免多条航线的圆角端点叠成亮点。
@@ -995,11 +1128,16 @@ export function MapViewport({
         }
         const pathPoints = trimPolyline(points, endpointGap);
         if (pathPoints.length > 1) {
-          routeContext.beginPath();
-          pathPoints.forEach((point, index) => index
-            ? routeContext.lineTo(point.x, point.y)
-            : routeContext.moveTo(point.x, point.y));
-          routeContext.stroke();
+          if (routeContext) {
+            routeContext.beginPath();
+            pathPoints.forEach((point, index) => index
+              ? routeContext.lineTo(point.x, point.y)
+              : routeContext.moveTo(point.x, point.y));
+            routeContext.stroke();
+          } else {
+            const coordinates = endpointGap ? pathPoints.map(unproject) : route.map(point => [...point]);
+            features.features.push({type: "Feature", properties: {}, geometry: {type: "LineString", coordinates}});
+          }
         }
 
         // 裁切整段折线以定位箭头。高倍缩放时，相邻采样点之间也可能跨过安全边框。
@@ -1100,6 +1238,12 @@ export function MapViewport({
         const notchY = center.y - tangentY * notchBack;
         const wingLeftX = center.x - tangentX * halfLength - perpendicularX * halfWidth;
         const wingLeftY = center.y - tangentY * halfLength - perpendicularY * halfWidth;
+        if (!routeContext) {
+          const ring = [[tipX, tipY], [wingRightX, wingRightY], [notchX, notchY], [wingLeftX, wingLeftY], [tipX, tipY]]
+            .map(([x, y]) => unproject({x, y}));
+          features.features.push({type: "Feature", properties: {}, geometry: {type: "Polygon", coordinates: [ring]}});
+          continue;
+        }
         routeContext.beginPath();
         routeContext.moveTo(tipX, tipY);
         routeContext.lineTo(wingRightX, wingRightY);
@@ -1112,13 +1256,20 @@ export function MapViewport({
 
       // 按可见航线数增强机场光晕，放大到图标出现时隐藏光晕。
       if (zoom < AIRPORT_MIN_ZOOM) {
-        routeContext.save();
-        routeContext.globalCompositeOperation = "lighter";
+        routeContext?.save();
+        if (routeContext) routeContext.globalCompositeOperation = "lighter";
         const drawEndpoint = (longitude: number, latitude: number, traffic: number) => {
           const {x, y} = map.project([longitude, latitude]);
           const trafficScale = Math.sqrt(Math.max(1, traffic));
           const bloom = piecewise(zoom, [[1, 1.8], [8, 3.2], [9.9, 4.5]]) + (trafficScale - 1) * 1.15;
           const bloomAlpha = Math.min(.2 + Math.log2(Math.max(1, traffic) + 1) * .045, .42);
+          const core = piecewise(zoom, [[1, .7], [8, 1.05], [9.9, 1.4]])
+            + Math.min(Math.log2(Math.max(1, traffic) + 1) * .12, .55);
+          if (!routeContext) {
+            features.features.push({type: "Feature", properties: {bloom: bloom * 1.9, core, opacity: bloomAlpha},
+              geometry: {type: "Point", coordinates: [longitude, latitude]}});
+            return;
+          }
           const bloomGradient = routeContext.createRadialGradient(x, y, 0, x, y, bloom * 1.9);
           bloomGradient.addColorStop(0, `rgba(168,247,255,${bloomAlpha})`);
           bloomGradient.addColorStop(.28, `rgba(34,235,255,${bloomAlpha * .72})`);
@@ -1127,8 +1278,6 @@ export function MapViewport({
           routeContext.beginPath();
           routeContext.arc(x, y, bloom * 1.85, 0, Math.PI * 2);
           routeContext.fill();
-          const core = piecewise(zoom, [[1, .7], [8, 1.05], [9.9, 1.4]])
-            + Math.min(Math.log2(Math.max(1, traffic) + 1) * .12, .55);
           const coreGradient = routeContext.createRadialGradient(x, y, 0, x, y, core * 1.15);
           coreGradient.addColorStop(0, "rgba(226,252,255,.94)");
           coreGradient.addColorStop(.72, "rgba(168,247,255,.78)");
@@ -1142,8 +1291,9 @@ export function MapViewport({
           const traffic = visibleAirportTraffic.get(airportCoordinateKey([longitude, latitude])) ?? 0;
           if (traffic > 0) drawEndpoint(longitude, latitude, traffic);
         }
-        routeContext.restore();
+        routeContext?.restore();
       }
+      publishFlights(features);
     };
     const drawRoutesGuarded = () => {
       try {
@@ -1154,6 +1304,8 @@ export function MapViewport({
       }
     };
     map.on("render", drawRoutesGuarded);
+    const flightCanvas = nativeCanvas.current;
+    flightCanvas?.addEventListener("native-map-frame", drawRoutesGuarded);
     const registry = new RenderChannelRegistry(scene);
     registry.register({
       id: "map/airport-flight-routes",
@@ -1164,11 +1316,13 @@ export function MapViewport({
       },
       dispose: () => {
         map.off("render", drawRoutesGuarded);
+        flightCanvas?.removeEventListener("native-map-frame", drawRoutesGuarded);
+        publishFlights({type: "FeatureCollection", features: []});
         routeOverlay.remove();
       },
     });
     return () => registry.destroy();
-  }, [flightRoutes, flightAirports, scene, status]);
+  }, [flightRoutes, flightAirports, scene, status, nativeBasemap]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -1354,8 +1508,15 @@ export function MapViewport({
 
   return (
     <section className="viewport map-viewport">
+      {nativeBasemap && <>
+        <canvas ref={nativeCanvas} className="map-container native-map-canvas" aria-hidden="true" />
+        <canvas className="map-container native-map-hdr" data-native-hdr-output hidden aria-hidden="true" />
+      </>}
+      {nativeBasemap && astronomy && status === "ready" && mapRef.current &&
+        <NativeAstronomyOverlay map={mapRef.current} state={astronomy} scene={scene} onExposure={setLightPollutionExposure}/>}
       <div ref={containerRef} className={astronomyActive ? "map-container astronomy-basemap" : "map-container"} />
-      {astronomy && status === "ready" && mapRef.current && <AstronomyOverlay map={mapRef.current} state={astronomy} exposure={lightPollutionExposure} meter={lightPollutionMeter}/>}
+      {!nativeBasemap && astronomy && status === "ready" && mapRef.current &&
+        <AstronomyOverlay map={mapRef.current} state={astronomy} exposure={lightPollutionExposure} meter={lightPollutionMeter}/>}
       {/* Labels must share the map's gesture container so wheel/drag events reach its handlers. */}
       {status === "ready" && mapRef.current && createPortal(<AnnotationLabels
         map={mapRef.current}
@@ -1366,8 +1527,8 @@ export function MapViewport({
 
       {status === "loading" && (
         <div className="map-message">
-          <strong>正在连接 MapTiler</strong>
-          <span>加载全球矢量底图</span>
+          <strong>{apiKey ? "正在连接 MapTiler" : "正在打开地图"}</strong>
+          <span>{apiKey ? "加载全球矢量底图" : "加载本地足迹和标注"}</span>
         </div>
       )}
 
@@ -1382,9 +1543,10 @@ export function MapViewport({
         <div className="map-message map-error">
           <strong>地图载入失败</strong>
           <span>{errorMessage}</span>
-          <button type="button" onClick={onClearKey}>
+          {nativeFailed && <button type="button" onClick={() => setNativeFailed(false)}>重试地图</button>}
+          {!nativeUnavailable && <button type="button" onClick={onClearKey}>
             重新配置 Key
-          </button>
+          </button>}
         </div>
       )}
 
@@ -1402,7 +1564,7 @@ export function MapViewport({
               <i key={zone} title={zone} style={{background: lightPollutionGray(index, lightPollutionExposure)}}/>
             )}</span><span>7b</span>
           </a> : elevationUnavailable ? <span role="status">海拔图层暂不可用</span>
-            : <TerrainLegend appearance={terrainAppearance}/>}
+            : nativeBasemap ? null : <TerrainLegend appearance={terrainAppearance}/>}
         </div>, legendContainer
       )}
     </section>

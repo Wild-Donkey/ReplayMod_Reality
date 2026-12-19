@@ -127,16 +127,16 @@ export function MediaAlignmentPanel({source, dataset, active, onPreviewOffsetCha
     <p className="alignment-hint">{start === undefined ? "视频缺少拍摄时间。" : `当前拍摄时间 ${formatMediaTime(start * 1000, true)}`}</p>
     <label htmlFor="media-time-offset">时间偏移（秒）</label>
     <div className="alignment-controls">
-      <input id="media-time-offset" type="number" step="0.001" min="-86400" max="86400" value={offset} disabled={!canEdit}
+      <input id="media-time-offset" title="设置原片在轨迹时间轴上的偏移，单位为秒" type="number" step="0.001" min="-86400" max="86400" value={offset} disabled={!canEdit}
         onChange={event => editOffset(event.target.value)} />
-      <button type="button" disabled={!canApply} onClick={() => void apply()}>{saving ? "写入中…" : "微调"}</button>
+      <button type="button" title="保存当前时间偏移" disabled={!canApply} onClick={() => void apply()}>{saving ? "写入中…" : "微调"}</button>
     </div>
-    <input id="media-fine-offset" className="alignment-slider" type="range" min="-30" max="30" step="0.01" value={fineOffset} disabled={!canEdit}
+    <input id="media-fine-offset" title="拖动滑块预览小幅偏移，点击微调保存" className="alignment-slider" type="range" min="-30" max="30" step="0.01" value={fineOffset} disabled={!canEdit}
       aria-label="调整时间偏移" aria-valuetext={`${signed(fineOffset)} 秒`} onChange={event => moveSlider(Number(event.target.value))} />
     <div className="alignment-slider-ticks" aria-hidden="true"><span>−30</span><span>0</span><span>+30</span></div>
     {start !== undefined && <p className="alignment-hint">正数推后，负数提前。点击「微调」保存对齐。</p>}
     {offset.trim() !== "" && !valid && <p className="alignment-hint">请输入一天以内的偏移，最多三位小数。</p>}
-    <button type="button" disabled={!canEdit || !dataset || !valid || processing} onClick={() => { optimizationOffset.current = value; setRefresh(version => version + 1); }}>{processing ? "正在优化 GPS 与插值…" : "优化 GPS 与插值"}</button>
+    <button type="button" title="按当前视频对齐重新拟合和插值 GPS 轨迹" disabled={!canEdit || !dataset || !valid || processing} onClick={() => { optimizationOffset.current = value; setRefresh(version => version + 1); }}>{processing ? "正在优化 GPS 与插值…" : "优化 GPS 与插值"}</button>
     {processing && gpsProgress && <progress aria-label="轨迹拟合进度" value={gpsProgress.completed} max={gpsProgress.total} />}
     {!processing && !gpsError && gpsResult && gpsResult.videoStartSeconds === previewStart && <p role="status">
       {`姿态约束 ${gpsResult.attitudeConstraints} 个`}

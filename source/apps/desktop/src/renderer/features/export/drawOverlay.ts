@@ -60,6 +60,8 @@ export interface OverlayAppearance {
   top?: number;
   showStats: boolean;
   showMap: boolean;
+  nativeDecorations?: boolean;
+  nativeCompass?: boolean;
 }
 
 export interface OverlayValue {
@@ -93,7 +95,7 @@ export const drawOverlay = (
   context.rect(0, y, context.canvas.width, height);
   context.clip();
   context.setTransform(settings.width / 1920, 0, 0, settings.height / 1080, 0, y - (settings.top ?? 0));
-  if (settings.showStats) {
+  if (settings.showStats && !settings.nativeDecorations) {
     const second = Math.floor(Math.trunc(timestamp) / 1000);
     if (second !== lastClockSecond) {
       const date = new Date(timestamp);
@@ -105,6 +107,7 @@ export const drawOverlay = (
       Number.isFinite(value.grade) ? `${value.grade.toFixed(1)} %` : "—"], y - (settings.top ?? 0));
   }
 
-  if (settings.showMap) drawCircularMinimap(context, navigationCanvas, annotationCanvas, value.bearing, value.course, trail);
+  if (settings.showMap) drawCircularMinimap(context, navigationCanvas, annotationCanvas, value.bearing, value.course, trail,
+    !settings.nativeDecorations && !settings.nativeCompass);
   context.restore();
 };

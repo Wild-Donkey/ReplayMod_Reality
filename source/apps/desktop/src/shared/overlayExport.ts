@@ -7,7 +7,9 @@ export interface CompositeExportRequest {
   readonly codec: CompositeCodec;
   readonly preferHardware?: boolean;
   readonly hardwareQuality?: number;
-  readonly gpuEncoder?: "amf";
+  readonly transparentOverlay?: boolean;
+  readonly hdr10?: boolean;
+  readonly gpuEncoder?: "amf" | "software";
 }
 
 export interface OfflineExportOptions {
