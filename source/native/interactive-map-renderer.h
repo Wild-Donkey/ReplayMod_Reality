@@ -39,7 +39,7 @@ public:
     uint64_t submit(Camera camera, std::optional<std::string> annotations = {}, std::optional<std::string> footprints = {},
                     std::optional<std::string> stations = {}, std::optional<bool> transit_visible = {},
                     bool select_transit = false, std::optional<LayerVisibility> basemap_visibility = {}, bool meter_terrain = false,
-                    bool refresh_output = false) {
+                    bool refresh_output = false, std::map<std::string, std::string> overlays = {}) {
         uint64_t revision;
         {
             std::lock_guard lock(mutex);
@@ -53,6 +53,7 @@ public:
             if (basemap_visibility) pending_basemap_visibility = std::move(basemap_visibility);
             pending_terrain_meter |= meter_terrain;
             pending_output_refresh |= refresh_output;
+            for (auto& [source, features] : overlays) pending_overlays.insert_or_assign(source, std::move(features));
         }
         changed.notify_one();
         return revision;
@@ -101,6 +102,7 @@ private:
                 bool meter_terrain;
                 bool refresh_output;
                 std::optional<LayerVisibility> basemap_visibility;
+                std::map<std::string, std::string> overlays;
                 {
                     std::unique_lock lock(mutex);
                     changed.wait(lock, [&] { return stopping || pending.has_value(); });
@@ -115,9 +117,10 @@ private:
                     basemap_visibility.swap(pending_basemap_visibility);
                     meter_terrain = std::exchange(pending_terrain_meter, false);
                     refresh_output = std::exchange(pending_output_refresh, false);
+                    overlays.swap(pending_overlays);
                 }
                 if (reuse_camera && rendered_camera && !annotations && !footprints && !stations && !transit_visible &&
-                    !select_transit && !basemap_visibility && !meter_terrain && !refresh_output &&
+                    !select_transit && !basemap_visibility && !meter_terrain && !refresh_output && overlays.empty() &&
                     !NativeMapRenderer::needs_redraw(*rendered_camera, request.camera, std::hypot(width, height) / 2., scale)) {
                     std::lock_guard lock(mutex);
                     completed = request.revision;
@@ -126,6 +129,7 @@ private:
                 if (annotations) renderer->set_features("replaymod-annotations", *annotations);
                 if (footprints) renderer->set_features("replaymod-footprints", *footprints);
                 if (stations) renderer->set_features("urban-transit-station-points", *stations);
+                for (const auto& [source, features] : overlays) renderer->set_features(source, features);
                 if (basemap_visibility) {
                     for (const auto& [layer, visible] : *basemap_visibility) {
                         const auto before = applied_basemap_visibility.find(layer);
@@ -200,6 +204,7 @@ private:
     std::optional<std::string> pending_annotations;
     std::optional<std::string> pending_footprints;
     std::optional<std::string> pending_stations;
+    std::map<std::string, std::string> pending_overlays;
     std::optional<bool> pending_transit_visible;
     bool pending_transit_selection = false;
     bool pending_terrain_meter = false;

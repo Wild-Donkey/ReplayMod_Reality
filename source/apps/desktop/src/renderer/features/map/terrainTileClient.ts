@@ -135,3 +135,18 @@ export async function renderAstronomyWaterMask(query: Extract<TerrainTileQuery, 
   if (!(result instanceof Uint8Array)) throw new Error("天文水域遮罩响应无效");
   return result;
 }
+
+export async function cacheAstronomyTile(query: Extract<TerrainTileQuery, {kind: "astronomy-tile"}>, signal: AbortSignal) {
+  await requestTile(query, signal);
+}
+
+export async function renderAstronomyFrame(query: Extract<TerrainTileQuery, {kind: "astronomy-frame"}>, signal: AbortSignal) {
+  const result = await requestTile(query, signal);
+  if (!(result instanceof Uint8Array) || result.length !== 8 + query.width * query.height * 4) {
+    throw new Error("天文叠层响应无效");
+  }
+  return {
+    exposure: new DataView(result.buffer, result.byteOffset, 8).getFloat64(0, true),
+    pixels: new Uint8ClampedArray(result.buffer, result.byteOffset + 8, result.length - 8),
+  };
+}

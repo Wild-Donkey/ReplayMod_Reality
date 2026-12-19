@@ -3,6 +3,7 @@ import {createPublicBasemap, publicBasemapStyle} from "./PublicBasemap";
 import {attachNativeViewport} from "./NativeViewport";
 import { addLightPollutionLayer, defaultLightPollutionExposure, lightPollutionColorKey, lightPollutionGray, lightPollutionSource, lightPollutionZones, type LightPollutionMeter } from "../astronomy/lightPollution";
 import { AstronomyOverlay } from "../astronomy/AstronomyOverlay";
+import { NativeAstronomyOverlay } from "../astronomy/NativeAstronomyOverlay";
 import type { AstronomyMapState, ObservationPoint } from "../astronomy/astronomy";
 import { nativeFootprintGeometry, type FootprintDensityData } from "../../render-engine/FootprintDensityPass";
 import { FootprintDensity, footprintRadius } from "./footprintDensity";
@@ -13,7 +14,8 @@ import { cachedMapRequest, readCached, writeCached } from "../../shared/cache";
 import { loadMapBytes } from "../../shared/mapResource";
 import { AnnotationLabels } from "../annotations/AnnotationLabels";
 import type { AnnotationProject, MapCoordinate } from "../../../../../../packages/data/src";
-import type { FeatureCollection } from "geojson";
+import type { FeatureCollection, Geometry } from "geojson";
+import {AIRPORT_MIN_ZOOM} from "../../../shared/nativeMapStyle";
 import { visibleAnnotations } from "../annotations/annotations";
 import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import maplibregl from "maplibre-gl";
@@ -50,7 +52,6 @@ const FALLBACK_ROUTE_LAYER_ID = "footprint-route-line";
 const PHOTO_SOURCE_ID = "photo-points";
 const PHOTO_LAYER_ID = "photo-points-circle";
 const KEYBOARD_PAN_SPEED = 680;
-const AIRPORT_MIN_ZOOM = 10;
 const airportDisplayName = (airport: Airport, language: MapLanguage) => {
   const browserIsChinese = /^zh\b/i.test(navigator.languages?.[0] ?? navigator.language);
   const useChinese = language === "zh" ||
@@ -246,7 +247,12 @@ export function MapViewport({
   const hdrActive = useHDRState().active;
   const nativeCanvas = useRef<HTMLCanvasElement>(null);
   const [nativeFailed, setNativeFailed] = useState(false);
-  const nativeBasemap = window.replaymod?.nativeMainMap === true && !nativeFailed;
+  const nativeBasemap = window.replaymod?.nativeMainMap === true;
+  const nativeUnavailable = nativeFailed || (window.replaymod?.nativeMainMapRequired && !nativeBasemap);
+  useEffect(() => {
+    scene.setNativeMapFeatures(nativeBasemap || window.replaymod?.nativeMainMapRequired === true);
+    return () => scene.setNativeMapFeatures(false);
+  }, [nativeBasemap, scene]);
   useEffect(() => {
     scene.setPhotos(status === "ready" && pointDataset && (!hdrActive || nativeBasemap) ? replayPhotoPoints(pointDataset.photoCoordinates) : null);
     return () => scene.setPhotos(null);
@@ -272,6 +278,11 @@ export function MapViewport({
 
     setStatus("loading");
     setErrorMessage("");
+    if (nativeUnavailable) {
+      setErrorMessage("无法启动 C++ 地图渲染器。请检查 Windows 原生地图组件后重新启动。");
+      setStatus("error");
+      return;
+    }
     let baseStyleReady = false;
     let roadOverlay: RoadOverlay | null = null;
     let buildingOverlay: BuildingHeightOverlay | null = null;
@@ -379,11 +390,11 @@ export function MapViewport({
       mapRef.current = null;
       map.remove();
     };
-  }, [apiKey, mapLanguage, nativeBasemap, onMapViewStateChange, scene]);
+  }, [apiKey, mapLanguage, nativeBasemap, nativeUnavailable, onMapViewStateChange, scene]);
 
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || status !== "ready" || !astronomyActive) return;
+    if (!map || status !== "ready" || !astronomyActive || nativeBasemap) return;
     const stopExposure = addLightPollutionLayer(map, setLightPollutionExposure, lightPollutionMeter);
     // Let terrain show through the light pollution tiles when both are enabled.
     let opacity: number | undefined;
@@ -402,7 +413,7 @@ export function MapViewport({
       if (map.getLayer(lightPollutionSource)) map.removeLayer(lightPollutionSource);
       if (map.getSource(lightPollutionSource)) map.removeSource(lightPollutionSource);
     };
-  }, [astronomyActive, status, lightPollutionMeter, scene]);
+  }, [astronomyActive, nativeBasemap, status, lightPollutionMeter, scene]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -441,9 +452,29 @@ export function MapViewport({
   useEffect(() => {
     const map = mapRef.current;
     if (!map || status !== "ready") return;
-    const airports = airportGeoJson(mapLanguage).features;
+    const airportData = airportGeoJson(mapLanguage);
+    const airports = airportData.features;
     let visible = scene.current.visibility.airports;
     const registry = new RenderChannelRegistry(scene);
+    const canvas = nativeBasemap ? nativeCanvas.current : null;
+    if (canvas) {
+      const empty: FeatureCollection = {type: "FeatureCollection", features: []};
+      let session: string | undefined;
+      let published: boolean | undefined;
+      const update = () => {
+        if (canvas.dataset.nativeFrame !== "ready" || (session === canvas.id && published === visible)) return;
+        session = canvas.id;
+        published = visible;
+        window.replaymod?.updateNativeMapOverlay(session, "airports", visible ? airportData : empty);
+      };
+      canvas.addEventListener("native-map-frame", update);
+      registry.register({
+        id: "map/airports", group: "airports",
+        setVisible: value => { visible = value; update(); },
+        dispose: () => canvas.removeEventListener("native-map-frame", update),
+      });
+      return () => registry.destroy();
+    }
     let markers: maplibregl.Marker[] = [];
     const update = () => {
       markers.forEach(marker => marker.remove());
@@ -487,7 +518,7 @@ export function MapViewport({
       },
     });
     return () => registry.destroy();
-  }, [mapLanguage, status, scene]);
+  }, [mapLanguage, nativeBasemap, status, scene]);
 
   useEffect(()=>{buildingCacheLimitRef.current=buildingCacheLimitMB;buildingOverlayRef.current?.updateMemoryLimit(buildingCacheLimitMB);},[buildingCacheLimitMB]);
 
@@ -497,7 +528,9 @@ export function MapViewport({
     let failed = false;
     const update = () => {
       if (!scene.current.visibility.transit) { setTransitStatus(""); return; }
+      if (nativeBasemap && !apiKey) { setTransitStatus("配置地图服务后可显示轨道交通"); return; }
       if (map.getZoom() < TRANSIT_MIN_ZOOM) { setTransitStatus("轨道交通 · 继续放大显示线路"); return; }
+      if (nativeBasemap) { setTransitStatus(""); return; }
       if (failed) { setTransitStatus("轨道交通数据加载失败"); return; }
       const sources = TRANSIT_NETWORKS.map(network => `urban-transit-${network}`);
       if (map.getSource("urban-transit-current")) sources.push("urban-transit-current");
@@ -533,7 +566,7 @@ export function MapViewport({
       map.off("moveend", onMove);
       map.off("error", onError);
     };
-  }, [scene, status]);
+  }, [apiKey, nativeBasemap, scene, status]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -595,15 +628,14 @@ export function MapViewport({
   useEffect(()=>{
     const map=mapRef.current;
     if(!map || status!=="ready")return;
-    let routeOpacity: "hidden" | "draft" | "visible" | undefined;
+    let routeOpacity: "hidden" | "visible" | undefined;
     const applyRenderer = () => {
       if (mapRef.current !== map) return;
-      const opacity = scene.visuals.current.annotations ? 0 : 1;
-      const routes = opacity === 0 ? "hidden" : scene.current.nativeMapFeatures ? "draft" : "visible";
+      const opacity = nativeBasemap || scene.visuals.current.annotations ? 0 : 1;
+      const routes = opacity === 0 ? "hidden" : "visible";
       if (routes !== routeOpacity && map.getLayer("annotation-routes")) {
         routeOpacity = routes;
-        map.setPaintProperty("annotation-routes", "line-opacity", routes === "draft"
-          ? ["case", ["==", ["get", "id"], "draft"], 1, 0] : opacity);
+        map.setPaintProperty("annotation-routes", "line-opacity", opacity);
       }
       for (const [id, property] of [["annotation-points", "circle-opacity"], ["annotation-points", "circle-stroke-opacity"]] as const) {
         if (map.getLayer(id) && map.getPaintProperty(id, property) !== opacity) map.setPaintProperty(id, property, opacity);
@@ -637,7 +669,7 @@ export function MapViewport({
     const unsubscribeVisual = scene.visuals.subscribe(applyRenderer);
     map.on("styledata", applyRenderer);
     return () => { unsubscribe(); unsubscribeVisual(); map.off("styledata", applyRenderer); };
-  },[scene,status]);
+  },[scene,status,nativeBasemap]);
 
   useEffect(()=>{
     const map=mapRef.current;
@@ -982,10 +1014,10 @@ export function MapViewport({
       position: "absolute", inset: "0", width: "100%", height: "100%",
       pointerEvents: "none", overflow: "hidden", zIndex: "100",
     });
-    const routeContext = routeOverlay.getContext("2d");
-    if (!routeContext) return;
+    const routeContext = nativeBasemap ? null : routeOverlay.getContext("2d");
+    if (!nativeBasemap && !routeContext) return;
     // MapLibre 的内层 canvas 容器没有可用高度。
-    mapContainer.append(routeOverlay);
+    if (routeContext) mapContainer.append(routeOverlay);
     let routesVisible = scene.current.visibility.airports;
     // 分段线性插值（zoom→值），与原 MapLibre circle 层 interpolate 口径一致。
     const piecewise = (zoom: number, stops: ReadonlyArray<readonly [number, number]>) => {
@@ -999,25 +1031,40 @@ export function MapViewport({
       }
       return stops.at(-1)![1];
     };
+    let lastNativeFrame = "";
+    const publishFlights = (data: FeatureCollection<Geometry>) => {
+      const canvas = nativeCanvas.current;
+      if (!nativeBasemap || canvas?.dataset.nativeFrame !== "ready") return;
+      const frame = canvas.id + JSON.stringify(data.features);
+      if (frame === lastNativeFrame) return;
+      lastNativeFrame = frame;
+      window.replaymod?.updateNativeMapOverlay(canvas.id, "flights", data);
+    };
     const drawRoutes = () => {
+      const features: FeatureCollection<Geometry> = {type: "FeatureCollection", features: []};
       routeOverlay.style.display = routesVisible ? "block" : "none";
-      if (!routesVisible) return;
+      if (!routesVisible) { publishFlights(features); return; }
       const container = map.getContainer();
       const pixelRatio = window.devicePixelRatio || 1;
       const widthPx = Math.round(container.clientWidth * pixelRatio);
       const heightPx = Math.round(container.clientHeight * pixelRatio);
       if (routeOverlay.width !== widthPx) routeOverlay.width = widthPx;
       if (routeOverlay.height !== heightPx) routeOverlay.height = heightPx;
-      routeContext.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
-      routeContext.clearRect(0, 0, container.clientWidth, container.clientHeight);
+      if (routeContext) {
+        routeContext.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
+        routeContext.clearRect(0, 0, container.clientWidth, container.clientHeight);
+      }
       const zoom = map.getZoom();
       // 全国视角保持纤细（0.625px），放大到省级以下后逐步加粗，近地视角约 2.4px。
       const width = piecewise(zoom, [[1, .625], [5, .625], [14, 2.4]]);
       // 高饱和亮青、不透明：浅色低饱和青叠在灰度地形上会发“污”。
-      routeContext.strokeStyle = "#22ebff";
-      routeContext.lineWidth = width;
-      routeContext.lineCap = "round";
-      routeContext.lineJoin = "round";
+      if (routeContext) {
+        routeContext.strokeStyle = "#22ebff";
+        routeContext.lineWidth = width;
+        routeContext.lineCap = "round";
+        routeContext.lineJoin = "round";
+      }
+      const unproject = ({x, y}: {x: number; y: number}) => map.unproject([x, y]).toArray();
       // 箭头尺寸：全国视角 9px，随放大增长到约 13px。
       const arrowLength = piecewise(zoom, [[1, 9], [5, 9], [14, 13]]);
       // 放大后为机场图标和标签留空，避免多条航线的圆角端点叠成亮点。
@@ -1081,11 +1128,16 @@ export function MapViewport({
         }
         const pathPoints = trimPolyline(points, endpointGap);
         if (pathPoints.length > 1) {
-          routeContext.beginPath();
-          pathPoints.forEach((point, index) => index
-            ? routeContext.lineTo(point.x, point.y)
-            : routeContext.moveTo(point.x, point.y));
-          routeContext.stroke();
+          if (routeContext) {
+            routeContext.beginPath();
+            pathPoints.forEach((point, index) => index
+              ? routeContext.lineTo(point.x, point.y)
+              : routeContext.moveTo(point.x, point.y));
+            routeContext.stroke();
+          } else {
+            const coordinates = endpointGap ? pathPoints.map(unproject) : route.map(point => [...point]);
+            features.features.push({type: "Feature", properties: {}, geometry: {type: "LineString", coordinates}});
+          }
         }
 
         // 裁切整段折线以定位箭头。高倍缩放时，相邻采样点之间也可能跨过安全边框。
@@ -1186,6 +1238,12 @@ export function MapViewport({
         const notchY = center.y - tangentY * notchBack;
         const wingLeftX = center.x - tangentX * halfLength - perpendicularX * halfWidth;
         const wingLeftY = center.y - tangentY * halfLength - perpendicularY * halfWidth;
+        if (!routeContext) {
+          const ring = [[tipX, tipY], [wingRightX, wingRightY], [notchX, notchY], [wingLeftX, wingLeftY], [tipX, tipY]]
+            .map(([x, y]) => unproject({x, y}));
+          features.features.push({type: "Feature", properties: {}, geometry: {type: "Polygon", coordinates: [ring]}});
+          continue;
+        }
         routeContext.beginPath();
         routeContext.moveTo(tipX, tipY);
         routeContext.lineTo(wingRightX, wingRightY);
@@ -1198,13 +1256,20 @@ export function MapViewport({
 
       // 按可见航线数增强机场光晕，放大到图标出现时隐藏光晕。
       if (zoom < AIRPORT_MIN_ZOOM) {
-        routeContext.save();
-        routeContext.globalCompositeOperation = "lighter";
+        routeContext?.save();
+        if (routeContext) routeContext.globalCompositeOperation = "lighter";
         const drawEndpoint = (longitude: number, latitude: number, traffic: number) => {
           const {x, y} = map.project([longitude, latitude]);
           const trafficScale = Math.sqrt(Math.max(1, traffic));
           const bloom = piecewise(zoom, [[1, 1.8], [8, 3.2], [9.9, 4.5]]) + (trafficScale - 1) * 1.15;
           const bloomAlpha = Math.min(.2 + Math.log2(Math.max(1, traffic) + 1) * .045, .42);
+          const core = piecewise(zoom, [[1, .7], [8, 1.05], [9.9, 1.4]])
+            + Math.min(Math.log2(Math.max(1, traffic) + 1) * .12, .55);
+          if (!routeContext) {
+            features.features.push({type: "Feature", properties: {bloom: bloom * 1.9, core, opacity: bloomAlpha},
+              geometry: {type: "Point", coordinates: [longitude, latitude]}});
+            return;
+          }
           const bloomGradient = routeContext.createRadialGradient(x, y, 0, x, y, bloom * 1.9);
           bloomGradient.addColorStop(0, `rgba(168,247,255,${bloomAlpha})`);
           bloomGradient.addColorStop(.28, `rgba(34,235,255,${bloomAlpha * .72})`);
@@ -1213,8 +1278,6 @@ export function MapViewport({
           routeContext.beginPath();
           routeContext.arc(x, y, bloom * 1.85, 0, Math.PI * 2);
           routeContext.fill();
-          const core = piecewise(zoom, [[1, .7], [8, 1.05], [9.9, 1.4]])
-            + Math.min(Math.log2(Math.max(1, traffic) + 1) * .12, .55);
           const coreGradient = routeContext.createRadialGradient(x, y, 0, x, y, core * 1.15);
           coreGradient.addColorStop(0, "rgba(226,252,255,.94)");
           coreGradient.addColorStop(.72, "rgba(168,247,255,.78)");
@@ -1228,8 +1291,9 @@ export function MapViewport({
           const traffic = visibleAirportTraffic.get(airportCoordinateKey([longitude, latitude])) ?? 0;
           if (traffic > 0) drawEndpoint(longitude, latitude, traffic);
         }
-        routeContext.restore();
+        routeContext?.restore();
       }
+      publishFlights(features);
     };
     const drawRoutesGuarded = () => {
       try {
@@ -1240,6 +1304,8 @@ export function MapViewport({
       }
     };
     map.on("render", drawRoutesGuarded);
+    const flightCanvas = nativeCanvas.current;
+    flightCanvas?.addEventListener("native-map-frame", drawRoutesGuarded);
     const registry = new RenderChannelRegistry(scene);
     registry.register({
       id: "map/airport-flight-routes",
@@ -1250,11 +1316,13 @@ export function MapViewport({
       },
       dispose: () => {
         map.off("render", drawRoutesGuarded);
+        flightCanvas?.removeEventListener("native-map-frame", drawRoutesGuarded);
+        publishFlights({type: "FeatureCollection", features: []});
         routeOverlay.remove();
       },
     });
     return () => registry.destroy();
-  }, [flightRoutes, flightAirports, scene, status]);
+  }, [flightRoutes, flightAirports, scene, status, nativeBasemap]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -1444,8 +1512,11 @@ export function MapViewport({
         <canvas ref={nativeCanvas} className="map-container native-map-canvas" aria-hidden="true" />
         <canvas className="map-container native-map-hdr" data-native-hdr-output hidden aria-hidden="true" />
       </>}
+      {nativeBasemap && astronomy && status === "ready" && mapRef.current &&
+        <NativeAstronomyOverlay map={mapRef.current} state={astronomy} scene={scene} onExposure={setLightPollutionExposure}/>}
       <div ref={containerRef} className={astronomyActive ? "map-container astronomy-basemap" : "map-container"} />
-      {astronomy && status === "ready" && mapRef.current && <AstronomyOverlay map={mapRef.current} state={astronomy} exposure={lightPollutionExposure} meter={lightPollutionMeter}/>}
+      {!nativeBasemap && astronomy && status === "ready" && mapRef.current &&
+        <AstronomyOverlay map={mapRef.current} state={astronomy} exposure={lightPollutionExposure} meter={lightPollutionMeter}/>}
       {/* Labels must share the map's gesture container so wheel/drag events reach its handlers. */}
       {status === "ready" && mapRef.current && createPortal(<AnnotationLabels
         map={mapRef.current}
@@ -1472,9 +1543,10 @@ export function MapViewport({
         <div className="map-message map-error">
           <strong>地图载入失败</strong>
           <span>{errorMessage}</span>
-          <button type="button" onClick={onClearKey}>
+          {nativeFailed && <button type="button" onClick={() => setNativeFailed(false)}>重试地图</button>}
+          {!nativeUnavailable && <button type="button" onClick={onClearKey}>
             重新配置 Key
-          </button>
+          </button>}
         </div>
       )}
 

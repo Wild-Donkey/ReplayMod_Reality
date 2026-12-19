@@ -12,7 +12,7 @@ static void require(HRESULT status, const char* operation) {
 
 // Diagnostic only: read a single pixel to verify what the shared GPU texture contains.
 static std::array<unsigned char, 4> center_pixel(ID3D11Device1* device, ID3D11DeviceContext* context,
-                                                 const NativeMapRenderer::Frame& frame) {
+                                                 const NativeMapRenderer::Frame& frame, int offset_x = 0, int offset_y = 0) {
     const auto& shared = frame.dxgi();
     ComPtr<ID3D11Texture2D> texture;
     require(device->OpenSharedResource1(shared.handle, IID_PPV_ARGS(texture.GetAddressOf())), "Open native map texture in D3D11");
@@ -21,7 +21,7 @@ static std::array<unsigned char, 4> center_pixel(ID3D11Device1* device, ID3D11De
     const bool bgra = desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM;
     if ((!bgra && desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM) || desc.Width != shared.width || desc.Height != shared.height)
         throw std::runtime_error("Unexpected native map texture format " + std::to_string(desc.Format));
-    const UINT x = desc.Width / 2, y = desc.Height / 2;
+    const UINT x = desc.Width / 2 + offset_x, y = desc.Height / 2 + offset_y;
     desc.Width = 1;
     desc.Height = 1;
     desc.BindFlags = 0;
@@ -50,9 +50,17 @@ int main(int argc, char** argv) {
         require(base.As(&device), "Get D3D11.1 device");
         NativeMapRenderer renderer(128, 128);
         const auto style = R"({"version":8,"sources":{"replaymod-annotations":{"type":"geojson","data":
-            {"type":"Feature","properties":{"network":"probe"},"geometry":{"type":"Polygon","coordinates":[[[-1,-1],[1,-1],[1,1],[-1,1],[-1,-1]]]}}}},
+            {"type":"Feature","properties":{"network":"probe"},"geometry":{"type":"Polygon","coordinates":[[[-1,-1],[1,-1],[1,1],[-1,1],[-1,-1]]]} }},
+            "replaymod-cursor":{"type":"geojson","data":{"type":"FeatureCollection","features":[]}},
+            "replaymod-airports":{"type":"geojson","data":{"type":"FeatureCollection","features":[]}},
+            "replaymod-flights":{"type":"geojson","data":{"type":"FeatureCollection","features":[]}}},
             "layers":[{"id":"background","type":"background","paint":{"background-color":"#0000ff"}},
-            {"id":"polygon","type":"fill","source":"replaymod-annotations","paint":{"fill-color":"#ff0000"}}]})";
+            {"id":"polygon","type":"fill","source":"replaymod-annotations","paint":{"fill-color":"#ff0000"}},
+            {"id":"flight","type":"line","source":"replaymod-flights","paint":{"line-color":"#ffff00","line-width":5}},
+            {"id":"airport","type":"symbol","source":"replaymod-airports","minzoom":10,
+              "layout":{"text-field":"\u2708\ufe0e","text-font":["Segoe UI Symbol"],"text-size":22,"text-allow-overlap":true},
+              "paint":{"text-color":"#c9f7ff"}},
+            {"id":"cursor","type":"circle","source":"replaymod-cursor","paint":{"circle-color":"#00ff00","circle-radius":5}}]})";
         renderer.load_style(style);
         // More frames than ring slots verifies that consumed surfaces are returned.
         for (int index = 0; index < 6; ++index) {
@@ -140,6 +148,29 @@ int main(int argc, char** argv) {
         const auto edited = await_preview(preview.submit({.003, 0, 8, 0, 0}, R"({"type":"FeatureCollection","features":[]})"));
         if (edited == advanced || center_pixel(device.Get(), context.Get(), edited->frame)[2] < 240)
             throw std::runtime_error("Preview annotations did not invalidate the reused map");
+        const InteractiveMapRenderer::Camera origin{0, 0, 8, 0, 0};
+        const auto submit_overlays = [&](std::map<std::string, std::string> overlays) {
+            return interactive.submit(origin, {}, {}, {}, {}, false, {}, false, false, std::move(overlays));
+        };
+        current = await_frame(submit_overlays({
+            {"replaymod-flights", R"({"type":"LineString","coordinates":[[-1,0],[1,0]]})"},
+            {"replaymod-cursor", R"({"type":"Point","coordinates":[0,0]})"},
+        }));
+        const auto cursor = center_pixel(device.Get(), context.Get(), current->frame);
+        if (cursor[1] < 240 || cursor[0] > 15) throw std::runtime_error("Native cursor pixel was missing");
+        current = await_frame(submit_overlays({{"replaymod-cursor", R"({"type":"FeatureCollection","features":[]})"}}));
+        const auto flight = center_pixel(device.Get(), context.Get(), current->frame);
+        if (flight[0] < 240 || flight[1] < 240 || flight[2] > 15)
+            throw std::runtime_error("Clearing the native cursor unexpectedly changed the flight source");
+        current = await_frame(interactive.submit({0, 0, 12, 0, 0}, {}, {}, {}, {}, false, {}, false, false, {
+            {"replaymod-airports", R"({"type":"Point","coordinates":[0,0]})"},
+        }));
+        bool airport_visible = false;
+        for (const int x : {-4, 0, 4}) for (const int y : {-4, 0, 4}) {
+            const auto pixel = center_pixel(device.Get(), context.Get(), current->frame, x, y);
+            airport_visible |= pixel[0] > 140 && pixel[1] > 180 && pixel[2] > 180;
+        }
+        if (!airport_visible) throw std::runtime_error("Offline map did not render the airport symbol from system fonts");
         std::cout << "Native map verified reusable DXGI textures, latest-camera frames, annotations, source queries and viewport projection.\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

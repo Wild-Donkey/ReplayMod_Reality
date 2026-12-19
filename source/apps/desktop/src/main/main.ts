@@ -36,11 +36,11 @@ import { sortedBound } from "../renderer/shared/sortedBounds";
 import { defaultLayerVisibility } from "../renderer/render-engine/LayerVisibility";
 import { annotationVisualGeometry, compileAnnotationGeometry } from "../renderer/render-engine/AnnotationGeometry";
 import { nativeViewportBasemapStyle, offlineNativeBasemapStyle, styleWithAnnotations, styleWithNativeFootprints,
-  styleWithNativeTransit, type NativeBasemapLayerGroup, type NativeBasemapVisibility } from "../shared/nativeMapStyle";
+  styleWithNativeTransit, styleWithNativeViewportOverlays, type InteractiveMapOverlay, type NativeBasemapLayerGroup, type NativeBasemapVisibility } from "../shared/nativeMapStyle";
 import { mapStyleWithLanguage } from "../shared/mapLanguage";
 import { loadNativeExportMapStyle } from "./nativeExportMapStyle";
 import { openInteractiveMapTexture, openInteractiveTexture } from "./interactiveMapTexture";
-import type {InteractiveMapCamera} from "./interactiveMapTexture";
+import type {InteractiveMapCamera} from "../shared/interactiveFrame";
 import type {FeatureCollection, Geometry} from "geojson";
 import { parseAnnotationProject } from "../renderer/features/annotations/annotations";
 import { ALIGN_MEDIA_CHANNEL, alignedMediaStart, splitAlignmentOffset, validAlignmentOffset, type MediaAlignmentRequest, type MediaAlignmentResult } from "../shared/mediaAlignment";
@@ -154,7 +154,7 @@ async function runGpuExport(sender: WebContents | undefined, id: string, options
   const runtime = nativeMapRuntime(useAmf);
   const key = diagnostic?.omitBasemap ? "" : userArchive.settings.maptilerApiKey;
   const nativeMapReady = Boolean(snapshot?.showMap && snapshot.movement && runtime);
-  if ((diagnostic?.nativeMap === true || ((hdr10 || software) && snapshot?.showMap)) && !nativeMapReady) {
+  if ((diagnostic?.nativeMap === true || (snapshot?.showMap && (sender || hdr10 || software))) && !nativeMapReady) {
     throw new Error("原生地图导出需要已构建的原生地图编码器、地图 SDK 和轨迹。");
   }
   const movement = snapshot?.movement;
@@ -647,11 +647,19 @@ ipcMain.on("storage:bootstrap", event => {
   const viewProbe = process.env.REPLAYMOD_GPU_EXPORT_PROBE;
   const tab = viewProbe === "interactive-main-map" || viewProbe === "interactive-main-map-offline" ? "annotations" : viewProbe === "interactive-astronomy" ? "astronomy" :
     viewProbe?.startsWith("interactive-video") ? "sources" : undefined;
-  const state = offscreen ? {} : tab ? {...userArchive.workspace, "workspace-tab": tab} : userArchive.workspace;
+  const range = userArchive.workspace.exportRange;
+  const shortExport = viewProbe === "interactive-video-route-only" && process.env.REPLAYMOD_GPU_PROBE_UI_EXPORT === "1" &&
+    Array.isArray(range) && range.length === 2 && range.every(Number.isFinite);
+  const state = offscreen ? {} : tab ? {...userArchive.workspace, "workspace-tab": tab,
+    ...(shortExport ? {exportRange: [range[0], Math.min(range[1], range[0] + 500)]} : {}),
+    ...(viewProbe === "interactive-astronomy" ? {"map-camera": {center: [122.15, 31.25], zoom: 7, bearing: 0, pitch: 0}} : {})
+  } : userArchive.workspace;
   event.returnValue = { state, directory: storage.paths.cache,
     settings: launchGpuProbe && viewProbe === "interactive-main-map-offline"
       ? {...userArchive.settings, maptilerApiKey: ""} : userArchive.settings,
     gpuExportAvailable: !offscreen && gpuExportAvailable(),
+    nativeRenderingRequired: !offscreen && process.platform === "win32",
+    nativeMainMapRequired: !offscreen && process.platform === "win32" && process.env.REPLAYMOD_NATIVE_MAIN_MAP !== "0",
     nativeMainMap: !offscreen && process.env.REPLAYMOD_NATIVE_MAIN_MAP !== "0" && Boolean(nativeMapRuntime()),
     nativeMapExportAvailable: !offscreen && Boolean(nativeMapRuntime(process.env.REPLAYMOD_GPU_ENCODER === "amf")),
     softwareNativeMapExportAvailable: !offscreen && Boolean(nativeMapRuntime()),
@@ -665,6 +673,7 @@ const interactiveMaps = new Map<string, {close(): void; submit(camera: Interacti
   selectTransit(): void;
   meterTerrain(): void;
   setHdrHeadroom(headroom: number): void;
+  updateOverlay(layer: InteractiveMapOverlay, features: FeatureCollection<Geometry>): void;
   updateAnnotations(annotations: FeatureCollection<Geometry>): void; updateFootprints(coordinates: Float64Array | readonly (readonly (readonly [number, number])[])[], coarse: boolean): void}>();
 ipcMain.handle("native-map:open", async (event, id: string, width: number, height: number, visibility: NativeBasemapVisibility,
   annotations: FeatureCollection<Geometry>, preview = false) => {
@@ -698,6 +707,9 @@ ipcMain.handle("native-map:open", async (event, id: string, width: number, heigh
     },
     updateAnnotations(annotations: FeatureCollection<Geometry>) {
       if (texture) texture.updateAnnotations(JSON.stringify(annotationVisualGeometry(annotations)));
+    },
+    updateOverlay(layer: InteractiveMapOverlay, features: FeatureCollection<Geometry>) {
+      if (!preview) texture?.updateOverlay(layer, JSON.stringify(features));
     },
     updateTransit(stations: FeatureCollection<Geometry>) {
       if (apiKey) texture?.updateTransit(JSON.stringify(stations));
@@ -749,7 +761,7 @@ ipcMain.handle("native-map:open", async (event, id: string, width: number, heigh
     const basemap = base ? (preview ? base.style : styleWithNativeTransit(base.style, apiKey, visibility.transit !== false))
       : preview ? provider : offlineNativeBasemapStyle;
     const withAnnotations = styleWithAnnotations(basemap, annotationVisualGeometry(annotations));
-    const style = preview ? withAnnotations : styleWithNativeFootprints(withAnnotations);
+    const style = preview ? withAnnotations : styleWithNativeViewportOverlays(styleWithNativeFootprints(withAnnotations));
     texture = openInteractiveMapTexture({executable, libraries, width, height, scale: 1, preview,
       style: JSON.stringify(style), cachePath: nativeMapCachePath, target: frame, displayPid: sender.getOSProcessId(), canvasId: id,
       onError: error => {
@@ -797,6 +809,12 @@ ipcMain.on("native-map:stations", (event, id: string, stations: FeatureCollectio
 ipcMain.on("native-map:annotations", (event, id: string, annotations: FeatureCollection<Geometry>) => {
   if (annotations?.type === "FeatureCollection" && Array.isArray(annotations.features)) {
     interactiveMaps.get(`${event.sender.id}:${id}`)?.updateAnnotations(annotations);
+  }
+});
+ipcMain.on("native-map:overlay", (event, id: string, layer: InteractiveMapOverlay, features: FeatureCollection<Geometry>) => {
+  if ((layer === "cursor" || layer === "flights" || layer === "airports") &&
+      features?.type === "FeatureCollection" && Array.isArray(features.features)) {
+    interactiveMaps.get(`${event.sender.id}:${id}`)?.updateOverlay(layer, features);
   }
 });
 ipcMain.on("native-map:footprints", (event, id: string, coordinates: Float64Array | readonly (readonly (readonly [number, number])[])[], coarse = true) => {
@@ -2314,6 +2332,67 @@ async function runInteractiveMapProbe() {
   }
 }
 
+async function runAstronomyPixelProbe(window: BrowserWindow) {
+  const coastal = Boolean(userArchive.settings.maptilerApiKey);
+  const point = await window.webContents.executeJavaScript(`(async () => {
+    const pause = () => new Promise(resolve => setTimeout(resolve, 45));
+    const canvas = document.querySelector('canvas.native-astronomy-canvas');
+    const date = document.querySelector('.astronomy-controls input[type="date"]');
+    const zone = document.querySelector('.astronomy-controls select');
+    const clock = document.querySelector('.astronomy-time-range');
+    if (!canvas || !date || !zone || !clock || document.querySelector('.astronomy-map-overlay'))
+      throw new Error('C++ astronomy canvas and timeline are required');
+    const setInput = (element, value) => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(element, value);
+      element.dispatchEvent(new Event('input', {bubbles: true}));
+      element.dispatchEvent(new Event('change', {bubbles: true}));
+    };
+    zone.value = '480';
+    zone.dispatchEvent(new Event('change', {bubbles: true}));
+    setInput(date, '2026-03-20');
+    const brightness = () => [0.3, 0.5, 0.7].map(fraction => {
+      const [gray, , , alpha] = canvas.getContext('2d').getImageData(canvas.width * fraction, canvas.height / 2, 1, 1).data;
+      return gray * alpha / 255;
+    });
+    const waitTime = async (minute, label, matches) => {
+      setInput(clock, minute);
+      const until = performance.now() + 20000;
+      for (;;) {
+        const samples = brightness();
+        const actual = clock.getAttribute('aria-valuetext');
+        if (actual === label && matches(samples)) return samples;
+        if (performance.now() > until) {
+          throw new Error('C++ astronomy at ' + label + ' shows ' + actual + ', brightness ' + samples +
+            ', atlas ' + canvas.dataset.atlasReady + ', water ' + canvas.dataset.waterPresent);
+        }
+        await pause();
+      }
+    };
+    const day = await waitTime('720', '12:00', samples =>
+      samples.every(value => value >= 80) && (!${coastal} || canvas.dataset.waterPresent === 'true'));
+    await waitTime('0', '00:00', samples => samples.some((value, index) => value < day[index] * .7));
+    const area = document.querySelector('.map-interaction-area').getBoundingClientRect();
+    return {x: Math.round((area.left + area.right) / 2), y: Math.round((area.top + area.bottom) / 2)};
+  })()`);
+  window.webContents.sendInputEvent({type: "mouseDown", button: "left", clickCount: 1, ...point});
+  window.webContents.sendInputEvent({type: "mouseUp", button: "left", clickCount: 1, ...point});
+  await window.webContents.executeJavaScript(`(async () => {
+    const canvas = document.querySelector('canvas.native-astronomy-canvas');
+    const bounds = canvas.getBoundingClientRect();
+    const x = Math.floor((${point.x} - bounds.left) * canvas.width / bounds.width);
+    const y = Math.floor((${point.y} - bounds.top) * canvas.height / bounds.height);
+    const until = performance.now() + 10000;
+    for (;;) {
+      const {data} = canvas.getContext('2d').getImageData(x - 4, y - 4, 9, 9);
+      let white = 0;
+      for (let i = 0; i < data.length; i += 4) if (data[i] > 245 && data[i+1] > 245 && data[i+2] > 245 && data[i+3] > 245) white++;
+      if (white >= 10 && document.querySelector('.astronomy-chart polyline')) return;
+      if (performance.now() > until) throw new Error('C++ observation point did not render after clicking the map');
+      await new Promise(resolve => setTimeout(resolve, 45));
+    }
+  })()`);
+}
+
 async function runMainMapProbe() {
   const window = createWindow(false);
   if (!window) throw new Error("主窗口未打开");
@@ -2335,6 +2414,7 @@ async function runMainMapProbe() {
         return alpha > 0 ? canvas.width + 'x' + canvas.height : null;
       })()`);
       if (dimensions) {
+        if (probeMode === "interactive-astronomy") await runAstronomyPixelProbe(window);
         await window.webContents.executeJavaScript(`(async () => {
           const canvas = document.querySelector('.native-map-canvas');
           const zoom = document.querySelector('.maplibregl-ctrl-zoom-in');
@@ -2347,7 +2427,9 @@ async function runMainMapProbe() {
             });
           }
         })()`);
-        return `Main map displayed a native texture (${dimensions}) and updated after three zoom inputs`;
+        return probeMode === "interactive-astronomy"
+          ? `C++ astronomy painted daylight, night and observation directions on the Windows map (${dimensions})`
+          : `Main map displayed a native texture (${dimensions}) and updated after three zoom inputs`;
       }
       await new Promise(resolve => setTimeout(resolve, 80));
     }
@@ -2375,7 +2457,7 @@ async function runVideoHudProbe() {
           const fallback = document.querySelector('.video-preview-overlay canvas[aria-label="仪表与小地图预览"]');
           if (!canvas || canvas.style.visibility !== 'visible' || !canvas.width || !canvas.height ||
               !map || map.style.visibility !== 'visible' || fallback?.style.visibility !== 'hidden' ||
-              !map.clientWidth || !map.clientHeight || getComputedStyle(map).maskImage === 'none' ||
+              !map.clientWidth || !map.clientHeight ||
               document.querySelector('.navigation-map-renderer .maplibregl-canvas')) return false;
           const top = Math.floor(canvas.height * 860 / 1080);
           const context = canvas.getContext('2d');
@@ -2386,6 +2468,45 @@ async function runVideoHudProbe() {
             arrow.some((value,index) => index % 4 === 1 && value > arrow[index-1] + 40 && value > arrow[index+1] + 20);
         })()`);
         if (painted) {
+          if (process.env.REPLAYMOD_GPU_PROBE_UI_EXPORT === "1") {
+            const directory = await mkdtemp(path.join(tmpdir(), "replay-export-ui-"));
+            const destination = path.join(directory, "overlay.webm");
+            const save = dialog.showSaveDialog;
+            dialog.showSaveDialog = async () => ({canceled: false, filePath: destination});
+            try {
+              await window.webContents.executeJavaScript(`(async () => {
+                document.querySelector('.overlay-export button').click();
+                const until = performance.now() + 30000;
+                const pause = () => new Promise(resolve => setTimeout(resolve, 40));
+                let settings;
+                while (!(settings = document.querySelector('[aria-label="导出设置"]'))) {
+                  if (performance.now() > until) throw new Error('Export settings did not open');
+                  await pause();
+                }
+                const format = [...settings.querySelectorAll('label')].find(label => label.textContent.startsWith('导出格式')).querySelector('select');
+                format.value = 'transparent';
+                format.dispatchEvent(new Event('change', {bubbles:true}));
+                for (;;) {
+                  const trigger = [...settings.querySelectorAll('button')].find(button => button.textContent.trim() === '导出');
+                  if (trigger && !trigger.disabled) { trigger.click(); break; }
+                  if (performance.now() > until) throw new Error('Native export UI did not enable the export button');
+                  await pause();
+                }
+                while (performance.now() < until) {
+                  const status = document.querySelector('.overlay-export > p[role=status]')?.textContent ?? '';
+                  if (status.includes('已保存') && status.includes('D3D11 原生导出')) return;
+                  await pause();
+                }
+                throw new Error('Native export UI did not publish the overlay: ' +
+                  document.querySelector('.overlay-export > p[role=status]')?.textContent);
+              })()`);
+              return `Windows export UI published a C++ transparent overlay (${(await stat(destination)).size} bytes)`;
+            } finally {
+              dialog.showSaveDialog = save;
+              await rm(destination, {force: true});
+              await rmdir(directory);
+            }
+          }
           if (process.env.REPLAYMOD_NATIVE_HDR_PROBE === "1") {
             await window.webContents.executeJavaScript(`(async () => {
               const map = document.querySelector('.video-preview-overlay canvas[data-native-minimap="ready"]');

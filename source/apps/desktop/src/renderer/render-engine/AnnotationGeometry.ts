@@ -8,16 +8,6 @@ export function committedAnnotationGeometry(geometry: FeatureCollection<Geometry
     : geometry;
 }
 
-const drafts = new WeakMap<FeatureCollection<Geometry>, FeatureCollection<Geometry>>();
-export function draftAnnotationGeometry(geometry: FeatureCollection<Geometry>): FeatureCollection<Geometry> {
-  let draft = drafts.get(geometry);
-  if (!draft) {
-    draft = {type: "FeatureCollection", features: geometry.features.filter(feature => feature.id === "draft")};
-    drafts.set(geometry, draft);
-  }
-  return draft;
-}
-
 export function compileAnnotationGeometry(
   project: AnnotationProject,
   selectedId: string | null,

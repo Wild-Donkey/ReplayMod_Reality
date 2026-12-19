@@ -1,20 +1,18 @@
 import { addProtocol, MercatorCoordinate, type ExpressionSpecification, type Map as GLMap } from "maplibre-gl";
 import { measureLightPollutionExposure, prepareLightPollutionTile } from "../map/terrainTileClient";
 import { daylightDisplayZones, type ObservationPoint } from "./astronomy";
+import {lightPollutionAtlas as atlas, lightPollutionCoverage as coverage, lightPollutionMaxZoom as maxTileZoom,
+  lightPollutionRasterTiles as rasterTiles} from "../../../shared/lightPollutionAtlas";
 
-const atlas = "https://djlorenz.github.io/astronomy";
 export const lightPollutionSource = "astronomy-light-pollution";
 export const lightPollutionColorKey = `${atlas}/lp/colors.html`;
 const classTileProtocol = "light-pollution-class-tile";
-const coverage = [-180, -65, 180, 75] as const;
 const cellsPerTile = 600;
-const maxTileZoom = 6;
 const meterSize = 64;
 const meterTarget = 0.7;
 export const defaultLightPollutionExposure = meterTarget;
 const encodedPeak = 224;
 const meterTiles = new Map<string, Uint8Array>();
-const rasterTiles = `${atlas}/image_tiles/tiles2025`;
 
 addProtocol(classTileProtocol, async ({url}, {signal}) => {
   const tile = url.slice(url.lastIndexOf("/") + 1);
@@ -45,7 +43,7 @@ const atlasZones = [
 ] as const;
 
 const grayForZone = (index: number) => Math.round(index * encodedPeak / (atlasZones.length - 1));
-const tilePalette = Float64Array.from(atlasZones.flatMap(([, hex], index) => [Number.parseInt(hex.slice(1), 16), grayForZone(index)]));
+export const tilePalette = Float64Array.from(atlasZones.flatMap(([, hex], index) => [Number.parseInt(hex.slice(1), 16), grayForZone(index)]));
 export const lightPollutionZones = atlasZones.map(([zone, , upper], index) =>
   [zone, lightPollutionGray(index, defaultLightPollutionExposure), upper] as const
 );
@@ -82,6 +80,20 @@ export function lightPollutionZoneGray(zone: typeof atlasZones[number][0], expos
 
 export function lightPollutionZoneCode(zone: typeof atlasZones[number][0]) {
   return grayForZone(atlasZones.findIndex(([id]) => id === zone));
+}
+
+export function lightPollutionGrayRamp(exposure: number) {
+  const ramp = new Float64Array(256);
+  const last = atlasZones.length - 1;
+  const levels = atlasZones.map((_, index) => grayLevel(index, exposure));
+  for (let zone = 0; zone < last; zone++) {
+    const start = grayForZone(zone), end = grayForZone(zone + 1);
+    for (let code = start; code < end; code++) {
+      ramp[code] = levels[zone] + (levels[zone + 1] - levels[zone]) * (code - start) / (end - start);
+    }
+  }
+  ramp.fill(levels[last], encodedPeak);
+  return ramp;
 }
 
 export const lightPollutionMeterGrid = { width: 32, height: 24 };

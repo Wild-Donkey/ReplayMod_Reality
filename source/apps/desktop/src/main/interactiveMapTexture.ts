@@ -3,9 +3,10 @@ import {delimiter} from "node:path";
 import {createInterface} from "node:readline";
 import {MessageChannelMain, type WebFrameMain} from "electron";
 import {assertCanStartChild, trackChild} from "../../../../packages/media/src/childProcesses";
+import type {InteractiveMapOverlay} from "../shared/nativeMapStyle";
+import type {InteractiveMapCamera, WindowsSharedFrame} from "../shared/interactiveFrame";
 
-export type InteractiveMapCamera = readonly [longitude: number, latitude: number, zoom: number, bearing: number, pitch: number];
-type TextureMessage = ({frame: null} | {frame: number; handle: string; width: number; height: number; format: number}) &
+type TextureMessage = ({frame: null} | (Omit<WindowsSharedFrame, "pixelFormat"> & {format: number})) &
   {completed?: number};
 
 type TextureTarget = {
@@ -26,6 +27,7 @@ export function openInteractiveMapTexture(options: TextureTarget & MapTextureInp
       return true;
     },
     updateAnnotations(json: string) { stream.updateFeatures("annotations", json, lastCamera); },
+    updateOverlay(layer: InteractiveMapOverlay, json: string) { stream.updateFeatures(layer, json, lastCamera); },
     updateFootprints(json: string) { stream.updateFeatures("footprints", json, lastCamera); },
     updateTransit(json: string) { stream.updateFeatures("stations", json, lastCamera); },
     setTransitVisible(visible: boolean) { stream.updateFeatures("transit-visibility", visible ? "1" : "0", lastCamera); },
@@ -50,7 +52,7 @@ export function openInteractiveTexture(options: TextureTarget, map?: MapTextureI
       REPLAYMOD_NATIVE_MAP_CACHE: map.cachePath ?? process.env.REPLAYMOD_NATIVE_MAP_CACHE} : undefined,
   }));
   let pending: string | undefined;
-  type Update = "annotations" | "footprints" | "stations" | "transit-visibility" | "basemap-visibility" | "select-transit" | "meter-terrain" | "hdr-headroom";
+  type Update = InteractiveMapOverlay | "annotations" | "footprints" | "stations" | "transit-visibility" | "basemap-visibility" | "select-transit" | "meter-terrain" | "hdr-headroom";
   const pendingFeatures = new Map<Update, string>();
   let submitted = 0;
   let completed = 0;
@@ -146,7 +148,8 @@ export function openInteractiveTexture(options: TextureTarget, map?: MapTextureI
       const pixelFormat = message.format === 87 ? "bgra" : message.format === 28 ? "rgba"
         : message.format === 10 ? "rgbaf16" : undefined;
       if (!pixelFormat) throw new Error(`不支持的原生地图纹理格式 ${message.format}`);
-      port1.postMessage({...message, pixelFormat});
+      const shared: WindowsSharedFrame = {...message, pixelFormat};
+      port1.postMessage(shared);
       if (leased.size >= maxLeases && submitted > completed) {
         acknowledge = setTimeout(() => fail(new Error("地图纹理未收到 GPU 释放确认")), 8000);
       } else schedule();

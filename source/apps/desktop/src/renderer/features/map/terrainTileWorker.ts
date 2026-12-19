@@ -63,6 +63,18 @@ async function terrainPng(image: Uint8Array) {
 }
 
 function queryTerrain(query: TerrainTileQuery, exchange: (payload: TerrainPayload) => Uint8Array<ArrayBuffer>, profile?: TerrainPreparationProfile): PreparedTerrainTile | Float64Array | Uint8Array<ArrayBuffer> {
+  if (query.kind === "astronomy-tile") {
+    const {image, palette, tile: {z, x, y}} = query;
+    checkImage(image);
+    return exchange([Float64Array.of(8, image.length, palette.length / 2, z, x, y, 0), image, palette]).slice();
+  }
+  if (query.kind === "astronomy-frame") {
+    const {width, height, columns, rows, zoom, layout, ramp, zones, grid, twilight, water, rays} = query;
+    const response = exchange([Float64Array.of(9, width, height, columns, rows, zoom, rays.length / 4),
+      layout, ramp, zones, grid, twilight, water, rays]);
+    if (response.length !== 8 + width * height * 4) throw new Error("天文叠层尺寸无效");
+    return response.slice();
+  }
   if (query.kind === "astronomy-water") {
     const {width, height, viewWidth, viewHeight, rings} = query;
     const payload: (Float64Array | Uint8Array)[] = [Float64Array.of(7, width, height, viewWidth, viewHeight, rings.length, 0)];

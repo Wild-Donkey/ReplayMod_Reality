@@ -502,7 +502,8 @@ button:focus-visible {
 }
 
 .native-map-canvas,
-.native-map-hdr {
+.native-map-hdr,
+.native-astronomy-canvas {
   pointer-events: none;
 }
 
@@ -1568,7 +1569,6 @@ h2.section-label { margin: 0; }
 .native-minimap-frame {position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);}
 .video-preview-overlay .native-minimap-layer {
   inset:auto;left:3.125%;top:61.296296%;width:18.75%;height:33.333333%;object-fit:fill;
-  mask-image:radial-gradient(ellipse closest-side,#000 86.667%,rgba(0,0,0,.85) 91.333%,rgba(0,0,0,.35) 96%,transparent 100%);
 }
 .video-preview-overlay .native-minimap-layer[hidden] {display:none;}
 .video-preview-status {position:absolute;top:12px;left:16px;color:#ddd;background:#222;padding:8px;pointer-events:none;}

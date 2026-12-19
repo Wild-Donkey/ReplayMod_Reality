@@ -82,8 +82,7 @@ bool decode_tile(std::istream& input, double size, Tile& tile) {
     return lodepng::decode(tile.rgba, tile.width, tile.height, state, png) == 0;
 }
 
-bool encode_light_pollution(std::istream& input, std::ostream& output, Tile& tile, double size, double classes) {
-    constexpr unsigned meter_edge = 64;
+bool classify_light_pollution(std::istream& input, Tile& tile, double size, double classes) {
     constexpr unsigned maximum_code = 224;
     if (!valid_count(classes, 256) || !decode_tile(input, size, tile)) return false;
     std::vector<std::array<double, 2>> palette(static_cast<std::size_t>(classes));
@@ -97,6 +96,12 @@ bool encode_light_pollution(std::istream& input, std::ostream& output, Tile& til
         tile.rgba[i] = tile.rgba[i + 1] = 0;
         tile.rgba[i + 2] = static_cast<unsigned char>(code);
     }
+    return true;
+}
+
+bool encode_light_pollution(std::istream& input, std::ostream& output, Tile& tile, double size, double classes) {
+    constexpr unsigned meter_edge = 64;
+    if (!classify_light_pollution(input, tile, size, classes)) return false;
     std::vector<unsigned char> png;
     if (lodepng::encode(png, tile.rgba, tile.width, tile.height)) return false;
     std::array<unsigned char, meter_edge * meter_edge> samples;
@@ -112,21 +117,209 @@ bool encode_light_pollution(std::istream& input, std::ostream& output, Tile& til
     return bool(output);
 }
 
+double pollution_exposure(const std::vector<unsigned char>& samples, double target, double peak) {
+    std::array<unsigned, 256> histogram{};
+    for (const auto sample : samples) ++histogram[sample];
+    const auto rank = static_cast<unsigned>(std::ceil(samples.size() * 0.99));
+    for (unsigned code = 0, accumulated = 0; rank && code < histogram.size(); ++code) {
+        accumulated += histogram[code];
+        if (accumulated < rank) continue;
+        return code ? target * peak / code : 0;
+    }
+    return 0;
+}
+
 bool measure_light_pollution(std::istream& input, std::ostream& output, double count, double target, double peak) {
     if (!valid_count(count, 4096) || !(target > 0 && target <= 1) || !valid_count(peak, 255) || peak == 0) return false;
     std::vector<unsigned char> samples(static_cast<std::size_t>(count));
     if (!read(input, samples)) return false;
-    std::array<unsigned, 256> histogram{};
-    for (const auto sample : samples) ++histogram[sample];
-    const auto rank = static_cast<unsigned>(std::ceil(count * 0.99));
-    double exposure = 0;
-    for (unsigned code = 0, accumulated = 0; rank && code < histogram.size(); ++code) {
-        accumulated += histogram[code];
-        if (accumulated < rank) continue;
-        if (code) exposure = target * peak / code;
-        break;
+    write(output, std::array{pollution_exposure(samples, target, peak)});
+    return bool(output);
+}
+
+struct AtlasTile {
+    unsigned width, height;
+    std::vector<unsigned char> codes;
+    std::uint64_t last_used;
+};
+
+struct AstronomyAtlas {
+    std::unordered_map<unsigned, AtlasTile> tiles;
+    std::uint64_t frame = 0;
+
+    static unsigned key(unsigned z, unsigned x, unsigned y) {
+        return (z << 12) | (y << 6) | x;
     }
-    write(output, std::array{exposure});
+
+    bool load(std::istream& input, const std::array<double, 7>& query) {
+        const auto [operation, size, classes, z, x, y, reserved] = query;
+        if (!valid_count(z, 6) || !valid_count(x, std::exp2(z) - 1) || !valid_count(y, std::exp2(z) - 1)) return false;
+        Tile image;
+        if (!classify_light_pollution(input, image, size, classes)) return false;
+        AtlasTile tile{image.width, image.height, {}, ++frame};
+        tile.codes.resize(std::size_t(image.width) * image.height);
+        for (std::size_t i = 0; i < tile.codes.size(); ++i) tile.codes[i] = image.rgba[i * 4 + 2];
+        const auto id = key(unsigned(z), unsigned(x), unsigned(y));
+        if (tiles.size() >= 96 && tiles.find(id) == tiles.end()) {
+            const auto oldest = std::min_element(tiles.begin(), tiles.end(), [](const auto& a, const auto& b) {
+                return a.second.last_used < b.second.last_used;
+            });
+            tiles.erase(oldest);
+        }
+        tiles.insert_or_assign(id, std::move(tile));
+        return true;
+    }
+};
+
+void over_pixel(unsigned char* pixel, const std::array<double, 3>& color, double alpha) {
+    if (alpha <= 0) return;
+    const double behind = pixel[3] / 255. * (1 - alpha);
+    const double result = behind + alpha;
+    for (int channel = 0; channel < 3; ++channel)
+        pixel[channel] = static_cast<unsigned char>(std::lround((color[channel] * alpha + pixel[channel] * behind) / result));
+    pixel[3] = static_cast<unsigned char>(std::lround(result * 255));
+}
+
+bool render_astronomy(std::istream& input, std::ostream& output, AstronomyAtlas& atlas, const std::array<double, 7>& query) {
+    const auto [operation, w, h, cols, rows, zoom, ray_count] = query;
+    if (!valid_count(w, 4096) || !valid_count(h, 4096) || w == 0 || h == 0 ||
+        !valid_count(cols, 1024) || !valid_count(rows, 1024) || cols == 0 || rows == 0 ||
+        !valid_count(zoom, 6) || !valid_count(ray_count, 32)) return false;
+    const unsigned width = unsigned(w), height = unsigned(h), columns = unsigned(cols), row_count = unsigned(rows);
+    const unsigned stride = columns + 1, map_scale = 1u << unsigned(zoom);
+    std::array<double, 5> layout; // tile opacity, source viewport scale, observation origin
+    std::array<double, 256> ramp;
+    std::array<double, 6> zones; // four twilight bands, daylight land and daylight water
+    std::vector<Coordinate> grid(std::size_t(stride) * (row_count + 1));
+    const std::size_t pixels = std::size_t(width) * height;
+    std::vector<unsigned char> twilight(pixels * 4), water(pixels), frame(pixels * 4);
+    std::vector<std::array<double, 4>> rays(static_cast<std::size_t>(ray_count));
+    if (!read(input, layout) || !read(input, ramp) || !read(input, zones) || !read(input, grid) ||
+        !read(input, twilight) || !read(input, water) || !read(input, rays)) return false;
+    if (!std::all_of(layout.begin(), layout.end(), [](double value) { return std::isfinite(value); }) ||
+        layout[0] < 0 || layout[0] > 1 || layout[1] <= 0 || layout[2] <= 0 ||
+        !std::all_of(ramp.begin(), ramp.end(), [](double value) { return value >= 0 && value <= 1; }) ||
+        !std::all_of(zones.begin(), zones.end(), [](double value) { return valid_count(value, 255); }) ||
+        !std::all_of(grid.begin(), grid.end(), [](const auto& point) {
+            return std::isfinite(point[0]) && std::isfinite(point[1]);
+        })) return false;
+    const auto mercator_y = [](double latitude) { return (1 - std::asinh(std::tan(latitude * pi / 180)) / pi) / 2; };
+    const double north = mercator_y(75), south = mercator_y(-65);
+    struct TileSample { const AtlasTile* tile = nullptr; unsigned scale = 0; };
+    std::vector<TileSample> tile_index(map_scale * map_scale);
+    ++atlas.frame;
+    for (unsigned y = 0; y < map_scale; ++y) for (unsigned x = 0; x < map_scale; ++x) {
+        for (int z = int(zoom); z >= 0; --z) {
+            const auto shift = unsigned(zoom) - unsigned(z);
+            const auto tile = atlas.tiles.find(AstronomyAtlas::key(unsigned(z), x >> shift, y >> shift));
+            if (tile == atlas.tiles.end()) continue;
+            tile->second.last_used = atlas.frame;
+            tile_index[y * map_scale + x] = {&tile->second, 1u << unsigned(z)};
+            break;
+        }
+    }
+    const auto pollution = [&](double x, double y) -> int {
+        if (y < north || y >= south) return -2;
+        x -= std::floor(x);
+        const auto col = std::min(map_scale - 1, unsigned(x * map_scale));
+        const auto row = std::min(map_scale - 1, unsigned(y * map_scale));
+        const auto& sample = tile_index[row * map_scale + col];
+        if (!sample.tile) return -1;
+        const auto u = x * sample.scale, v = y * sample.scale;
+        const auto& tile = *sample.tile;
+        const auto tx = std::min(tile.width - 1, unsigned((u - std::floor(u)) * tile.width));
+        const auto ty = std::min(tile.height - 1, unsigned((v - std::floor(v)) * tile.height));
+        return tile.codes[ty * tile.width + tx];
+    };
+    const auto interpolate = [](double a, double b, double weight) { return a + (b - a) * weight; };
+    const auto locate = [&](unsigned x, unsigned y) {
+        const double gx = (x + .5) * columns / width, gy = (y + .5) * row_count / height;
+        const unsigned col = unsigned(gx), row = unsigned(gy);
+        const auto* a = &grid[row * stride + col];
+        const auto* b = a + stride;
+        return Coordinate{
+            interpolate(interpolate(a[0][0], a[1][0], gx - col), interpolate(b[0][0], b[1][0], gx - col), gy - row),
+            interpolate(interpolate(a[0][1], a[1][1], gx - col), interpolate(b[0][1], b[1][1], gx - col), gy - row),
+        };
+    };
+    const double daylight = std::max(.001, ramp[unsigned(zones[0])]);
+    double weights[4];
+    for (unsigned band = 0; band < 4; ++band)
+        weights[band] = ramp[unsigned(zones[band])] - (band < 3 ? ramp[unsigned(zones[band + 1])] : 0);
+    const double land = ramp[unsigned(zones[4])], sea = ramp[unsigned(zones[5])];
+    for (unsigned y = 0; y < height; ++y) for (unsigned x = 0; x < width; ++x) {
+        const auto [u, v] = locate(x, y);
+        const int code = pollution(u, v);
+        const auto index = std::size_t(y) * width + x;
+        const auto* bands = &twilight[index * 4];
+        double sky = 0;
+        for (unsigned band = 0; band < 4; ++band) sky += weights[band] * bands[band] / 255.;
+        const double tile_alpha = code >= 0 ? layout[0] : 0;
+        const double alpha = std::max(tile_alpha, std::clamp(sky / daylight, 0., 1.));
+        const double sun = bands[0] / 255.;
+        const double opacity = sun + alpha * (1 - sun);
+        if (opacity == 0) continue;
+        const double gray = sun * interpolate(land, sea, water[index] / 255.) +
+            std::max(sky, code >= 0 ? ramp[unsigned(code)] * tile_alpha : 0.) * (1 - sun);
+        auto* rgba = &frame[index * 4];
+        rgba[0] = rgba[1] = rgba[2] = static_cast<unsigned char>(std::lround(std::clamp(gray / opacity, 0., 1.) * 255));
+        rgba[3] = static_cast<unsigned char>(std::lround(opacity * 255));
+    }
+    std::vector<unsigned char> samples;
+    for (unsigned j = 0; j < 24; ++j) for (unsigned i = 0; i < 32; ++i) {
+        const unsigned x = (2 * i + 1) * width / 64, y = (2 * j + 1) * height / 48;
+        const auto index = std::size_t(y) * width + x;
+        const auto* bands = &twilight[index * 4];
+        unsigned band = 0;
+        while (band < 4 && bands[band] < 128) ++band;
+        const auto ambient = band == 0 ? zones[water[index] >= 128 ? 5 : 4] : band < 4 ? zones[band] : 0;
+        const auto [u, v] = locate(x, y);
+        const int code = ambient >= zones[5] ? -2 : pollution(u, v);
+        if (code != -1 || ambient > 0) samples.push_back(static_cast<unsigned char>(std::max(double(code), ambient)));
+    }
+
+    const double origin_x = layout[3], origin_y = layout[4];
+    if (origin_x >= 0 && origin_y >= 0 && origin_x <= 2 * w && origin_y <= 2 * h) {
+        const double sx = layout[1], sy = layout[2];
+        for (const auto& [end_x, end_y, rgb, opacity] : rays) {
+            if (!std::isfinite(end_x) || !std::isfinite(end_y) || !valid_count(rgb, 0xffffff) ||
+                opacity < 0 || opacity > 1 || !std::isfinite(opacity)) return false;
+            const double dx = (end_x - origin_x) * sx, dy = (end_y - origin_y) * sy;
+            const double squared = dx * dx + dy * dy;
+            if (squared < 1e-9) continue;
+            const auto color = unsigned(rgb);
+            const std::array<double, 3> channels{double(color >> 16), double((color >> 8) & 255), double(color & 255)};
+            const double reach = 1.5;
+            const auto first_row = unsigned(std::clamp(std::floor(std::min(origin_y, end_y) - reach / sy), 0., h));
+            const auto last_row = unsigned(std::clamp(std::ceil(std::max(origin_y, end_y) + reach / sy), 0., h));
+            for (unsigned y = first_row; y < last_row; ++y) {
+                const double py = (y + .5 - origin_y) * sy;
+                auto along = [&](double offset) { return std::abs(dy) < 1e-9 ? offset > 0 ? 1. : 0.
+                    : std::clamp((py + offset) / dy, 0., 1.); };
+                const double a = origin_x + along(-reach) * dx / sx, b = origin_x + along(reach) * dx / sx;
+                const auto first_col = unsigned(std::clamp(std::floor(std::min(a, b) - reach / sx), 0., w));
+                const auto last_col = unsigned(std::clamp(std::ceil(std::max(a, b) + reach / sx), 0., w));
+                for (unsigned x = first_col; x < last_col; ++x) {
+                    const double px = (x + .5 - origin_x) * sx;
+                    const double t = std::clamp((px * dx + py * dy) / squared, 0., 1.);
+                    const double distance = std::hypot(px - t * dx, py - t * dy);
+                    over_pixel(&frame[(std::size_t(y) * width + x) * 4], channels, std::clamp(1.25 - distance, 0., 1.) * opacity);
+                }
+            }
+        }
+        const auto first_x = unsigned(std::clamp(std::floor(origin_x - 5 / sx), 0., w));
+        const auto first_y = unsigned(std::clamp(std::floor(origin_y - 5 / sy), 0., h));
+        const auto end_x = unsigned(std::clamp(std::ceil(origin_x + 5 / sx), 0., w));
+        const auto end_y = unsigned(std::clamp(std::ceil(origin_y + 5 / sy), 0., h));
+        for (unsigned y = first_y; y < end_y; ++y) for (unsigned x = first_x; x < end_x; ++x) {
+            const double distance = std::hypot((x + .5 - origin_x) * sx, (y + .5 - origin_y) * sy);
+            auto* pixel = &frame[(std::size_t(y) * width + x) * 4];
+            over_pixel(pixel, {18, 18, 18}, std::clamp(5 - distance, 0., 1.));
+            over_pixel(pixel, {255, 255, 255}, std::clamp(4 - distance, 0., 1.));
+        }
+    }
+    write(output, std::array{pollution_exposure(samples, .7, 224)});
+    write(output, frame);
     return bool(output);
 }
 
@@ -468,6 +661,7 @@ bool sample_terrain(std::istream& input, double png_size, const std::vector<std:
 
 struct TerrainTiles::State {
     std::vector<WaterShape> water;
+    AstronomyAtlas astronomy;
 };
 
 TerrainTiles::TerrainTiles() : state(std::make_unique<State>()) {}
@@ -485,5 +679,7 @@ bool TerrainTiles::evaluate(std::istream& input, std::ostream& output) {
     if (query[0] == 5) return measure_light_pollution(input, output, query[1], query[2], query[3]);
     if (query[0] == 6) return twilight_contours(input, output, query[1], query[2], query[3], query[4], query[5]);
     if (query[0] == 7) return render_water_mask(input, output, query);
+    if (query[0] == 8) return state->astronomy.load(input, query);
+    if (query[0] == 9) return render_astronomy(input, output, state->astronomy, query);
     return false;
 }

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { isTransitTileUrl } from "../shared/transitTiles";
 import type { ResourceCache } from "./storage/resourceCache";
+import { isLightPollutionRaster, lightPollutionRasterTiles } from "../shared/lightPollutionAtlas";
 
 type CachedResource = { at: number; data: Uint8Array };
 type FetchResource = (url: string, options: RequestInit) => Promise<Response>;
@@ -65,7 +66,8 @@ export class MapResources {
   async load(rawUrl: string, direct = false, signal?: AbortSignal): Promise<Uint8Array> {
     const url = new URL(rawUrl);
     const transit = !direct && isTransitTileUrl(url);
-    if (!transit && (url.protocol !== "https:" || url.hostname !== "api.maptiler.com" || url.port || url.username || url.password)) {
+    if (!transit && !(!direct && isLightPollutionRaster(url)) &&
+        (url.protocol !== "https:" || url.hostname !== "api.maptiler.com" || url.port || url.username || url.password)) {
       throw new Error("不支持的地图资源地址");
     }
     signal?.throwIfAborted();
@@ -167,10 +169,16 @@ export class MapResources {
     let startedAt: number | undefined, headersAt: number | undefined, status: number | undefined;
     const download = queue.run(signal, url.pathname.endsWith(".json"), async () => {
       startedAt = performance.now();
-      const response = await this.fetchResource(url.href, {
+      const atlas = isLightPollutionRaster(url);
+      const options: RequestInit = {
         signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
-        redirect: transit ? "error" : "follow",
-      });
+        redirect: transit || atlas ? "error" : "follow",
+      };
+      let response = await this.fetchResource(url.href, options);
+      if (atlas && response.status === 404 && !url.pathname.endsWith("/black.png")) {
+        await response.body?.cancel();
+        response = await this.fetchResource(`${lightPollutionRasterTiles}/black.png`, options);
+      }
       headersAt = performance.now();
       status = response.status;
       // LOOM omits tiles with no transit service; cache those empty tiles too.

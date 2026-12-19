@@ -87,6 +87,8 @@ public:
                 check(mln_runtime_create(nullptr, &runtime, &diagnostic), "Create map runtime", diagnostic.message);
             }
             mln_map_options options{sizeof(mln_map_options)};
+            options.fields = MLN_MAP_OPTION_SYSTEM_FONTS_ENABLED;
+            options.system_fonts_enabled = true;
             options.initial_extent = {width, height, scale};
             options.map_mode = MLN_MAP_MODE_STATIC;
             wait("Create native map", [&](auto completion, auto error) {

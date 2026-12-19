@@ -1,6 +1,7 @@
 import type {Map as GLMap} from "maplibre-gl";
 import type {ReplayScene} from "../../render-engine/ReplayScene";
-import {committedAnnotationGeometry, legacyMapAnnotationGeometry} from "../../render-engine/AnnotationGeometry";
+import {legacyMapAnnotationGeometry} from "../../render-engine/AnnotationGeometry";
+import {synchronizedPoint} from "../../render-engine/SynchronizedPoint";
 import type {Feature, Geometry} from "geojson";
 import type {PhotoPoints} from "../../render-engine/PhotoPoints";
 import {nativeFootprintGeometry} from "../../render-engine/FootprintDensityPass";
@@ -8,6 +9,8 @@ import {getHDRState, watchDisplayHDR} from "../../shared/displayHDR";
 
 const emptyAnnotations = {type: "FeatureCollection" as const, features: []};
 const emptyCoordinates = new Float64Array();
+const useCoarseFootprint = (footprint: ReplayScene["current"]["footprint"]) =>
+  Boolean(footprint?.coarse || footprint?.mode === "line" && !footprint.nativePaths);
 const basemapChanged = (before: ReplayScene["current"]["visibility"], after: ReplayScene["current"]["visibility"]) =>
   before.roads !== after.roads || before.buildings !== after.buildings || before.elevation !== after.elevation;
 const photoGeometry = new WeakMap<PhotoPoints, Feature<Geometry>>();
@@ -16,7 +19,7 @@ const featuresChanged = (before: ReplayScene["current"], after: ReplayScene["cur
   before.visibility.annotations !== after.visibility.annotations || before.visibility.trajectory !== after.visibility.trajectory;
 
 function featureGeometry({visibility, annotationGeometry, photos}: ReplayScene["current"]) {
-  const routes = visibility.annotations ? committedAnnotationGeometry(legacyMapAnnotationGeometry(annotationGeometry)) : emptyAnnotations;
+  const routes = visibility.annotations ? legacyMapAnnotationGeometry(annotationGeometry) : emptyAnnotations;
   if (!visibility.trajectory || !photos?.length) return routes;
   let feature = photoGeometry.get(photos);
   if (!feature) {
@@ -39,6 +42,16 @@ export function attachNativeViewport(map: GLMap, canvas: HTMLCanvasElement, scen
   let timeout: ReturnType<typeof setTimeout> | undefined;
   let resize: ReturnType<typeof setTimeout> | undefined;
   let previous = scene.current;
+  let lastCursor: readonly [number, number] | null = null;
+  const syncCursor = () => {
+    if (!opened || !id) return;
+    const point = synchronizedPoint(scene.current, scene.clock.current);
+    if (point?.[0] === lastCursor?.[0] && point?.[1] === lastCursor?.[1]) return;
+    lastCursor = point ? [point[0], point[1]] : null;
+    bridge.updateNativeMapOverlay(id, "cursor", lastCursor ? {type: "FeatureCollection", features: [{
+      type: "Feature", properties: {}, geometry: {type: "Point", coordinates: [...lastCursor]},
+    }]} : emptyAnnotations);
+  };
   let lastHeadroom: number | undefined;
   const syncHDR = () => {
     if (!opened || !id) return;
@@ -66,7 +79,6 @@ export function attachNativeViewport(map: GLMap, canvas: HTMLCanvasElement, scen
   const received = () => {
     clearTimeout(timeout);
     canvas.dataset.nativeFrame = "ready";
-    scene.setNativeMapFeatures(true);
   };
   const start = () => {
     const {clientWidth: width, clientHeight: height} = map.getContainer();
@@ -75,6 +87,8 @@ export function attachNativeViewport(map: GLMap, canvas: HTMLCanvasElement, scen
     clearTimeout(timeout);
     opened = false;
     lastHeadroom = undefined;
+    lastCursor = null;
+    delete canvas.dataset.nativeFrame;
     const next = `replay-map-${crypto.randomUUID()}`;
     id = canvas.id = next;
     const snapshot = scene.current;
@@ -92,13 +106,14 @@ export function attachNativeViewport(map: GLMap, canvas: HTMLCanvasElement, scen
       }
       if (scene.current.visibility.trajectory) {
         const coordinates = nativeFootprintGeometry(scene.current.footprint);
-        if (coordinates) bridge.updateNativeMapFootprints(next, coordinates, scene.current.footprint?.coarse);
+        if (coordinates) bridge.updateNativeMapFootprints(next, coordinates, useCoarseFootprint(scene.current.footprint));
       }
       if (featuresChanged(snapshot, scene.current)) {
         bridge.updateNativeMapAnnotations(next, featureGeometry(scene.current));
       }
       move();
       syncHDR();
+      syncCursor();
     }).catch(error => {
       if (id !== next) return;
       console.warn("Native main map unavailable", error);
@@ -116,10 +131,12 @@ export function attachNativeViewport(map: GLMap, canvas: HTMLCanvasElement, scen
   map.on("moveend", refreshViewport);
   map.on("resize", scheduleResize);
   const stopWatchingHDR = watchDisplayHDR(syncHDR);
+  const unsubscribeClock = scene.clock.subscribe(syncCursor);
   const unsubscribe = scene.subscribe(snapshot => {
     const before = previous;
     previous = snapshot;
     const {visibility} = snapshot;
+    syncCursor();
     if (before.visibility.transit !== visibility.transit) {
       if (opened && id) bridge.setNativeMapTransitVisible(id, visibility.transit);
       if (visibility.transit) refreshViewport();
@@ -132,14 +149,16 @@ export function attachNativeViewport(map: GLMap, canvas: HTMLCanvasElement, scen
       if (featuresChanged(before, snapshot)) bridge.updateNativeMapAnnotations(id, featureGeometry(snapshot));
       const shown = visibility.trajectory ? nativeFootprintGeometry(snapshot.footprint) : undefined;
       const prior = before.visibility.trajectory ? nativeFootprintGeometry(before.footprint) : undefined;
-      if (shown !== prior || shown && snapshot.footprint?.coarse !== before.footprint?.coarse) {
-        bridge.updateNativeMapFootprints(id, shown ?? emptyCoordinates, snapshot.footprint?.coarse);
+      const coarse = useCoarseFootprint(snapshot.footprint);
+      if (shown !== prior || shown && coarse !== useCoarseFootprint(before.footprint)) {
+        bridge.updateNativeMapFootprints(id, shown ?? emptyCoordinates, coarse);
       }
     }
   });
   start();
   return () => {
     unsubscribe();
+    unsubscribeClock();
     stopWatchingHDR();
     clearTimeout(resize);
     clearTimeout(timeout);
@@ -151,6 +170,5 @@ export function attachNativeViewport(map: GLMap, canvas: HTMLCanvasElement, scen
     canvas.removeEventListener("native-map-failed", onFailure);
     if (id) bridge.closeNativeMap(id);
     id = undefined;
-    scene.setNativeMapFeatures(false);
   };
 }

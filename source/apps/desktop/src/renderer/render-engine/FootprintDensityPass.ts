@@ -65,11 +65,28 @@ export interface FootprintDensityData {
   readonly nativePaths?: FootprintPaths;
 }
 
+const nativeFootprintPointLimit = 80_000;
+const boundedNativePoints = new WeakMap<ArrayLike<number>, Float64Array>();
+
 export function nativeFootprintGeometry(footprint: FootprintDensityData | null) {
-  if (footprint?.mode === "line") return footprint.nativePaths;
-  const coordinates = footprint?.coordinates;
-  return footprint?.mode === "points" && coordinates instanceof Float64Array && coordinates.length > 0 && coordinates.length <= 160000
-    ? coordinates : undefined;
+  if (!footprint) return undefined;
+  if (footprint.mode === "line" && footprint.nativePaths) return footprint.nativePaths;
+  // A viewport that exceeds the path budget stays visible as sampled points.
+  const {coordinates} = footprint;
+  const count = Math.floor(coordinates.length / 2);
+  if (coordinates instanceof Float64Array && count <= nativeFootprintPointLimit) return coordinates;
+  let points = boundedNativePoints.get(coordinates);
+  if (!points) {
+    const length = Math.min(count, nativeFootprintPointLimit);
+    points = new Float64Array(length * 2);
+    for (let index = 0; index < length; index++) {
+      const source = Math.floor(index * count / length) * 2;
+      points[index * 2] = coordinates[source];
+      points[index * 2 + 1] = coordinates[source + 1];
+    }
+    boundedNativePoints.set(coordinates, points);
+  }
+  return points;
 }
 
 export interface FootprintDensityFrame {

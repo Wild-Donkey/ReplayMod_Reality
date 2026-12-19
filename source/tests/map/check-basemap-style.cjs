@@ -36,6 +36,12 @@ assert.equal(offline.layers[0].type, 'background');
 assert.equal(offline.sources['replaymod-footprints'].type, 'geojson');
 assert.equal(offline.sources['replaymod-annotations'].type, 'geojson');
 assert.equal(Object.keys(offline.sources).length, 2);
+const viewport = native.exports.styleWithNativeViewportOverlays(offline);
+for (const id of ['replaymod-cursor', 'replaymod-flights', 'replaymod-airports']) {
+  assert.equal(viewport.sources[id].type, 'geojson');
+  assert(viewport.layers.some(layer => layer.source === id));
+}
+assert.equal(viewport.layers.find(layer => layer.id === 'replaymod-airports-icon').minzoom, native.exports.AIRPORT_MIN_ZOOM);
 const provider={version:8,sources:{planet:{type:'vector',tiles:[]}},layers};
 const localization={exports:{}};
 vm.runInNewContext(ts.transpileModule(fs.readFileSync('apps/desktop/src/shared/mapLanguage.ts','utf8'),{

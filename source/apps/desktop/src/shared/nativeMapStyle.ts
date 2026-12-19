@@ -9,6 +9,36 @@ import {ENTRANCE_ZOOM} from "./transitEntrances";
 import {CURRENT_TRANSIT_SOURCE, currentTransitLineLayers} from "./currentTransitStyle";
 
 export interface NativeBasemapVisibility {roads: boolean; buildings: boolean; elevation: boolean; transit?: boolean}
+export type InteractiveMapOverlay = "cursor" | "flights" | "airports";
+export const AIRPORT_MIN_ZOOM = 10;
+
+export function styleWithNativeViewportOverlays(style: StyleSpecification): StyleSpecification {
+  const cursor = "replaymod-cursor";
+  const flights = "replaymod-flights";
+  const airports = "replaymod-airports";
+  const empty = {type: "geojson" as const, data: {type: "FeatureCollection" as const, features: []}};
+  return {...style, sources: {...style.sources, [cursor]: empty, [flights]: empty, [airports]: empty}, layers: [
+    ...style.layers,
+    {id: flights, type: "line", source: flights, filter: ["==", ["geometry-type"], "LineString"],
+      layout: {"line-cap": "round", "line-join": "round"}, paint: {"line-color": "#22ebff",
+        "line-width": ["interpolate", ["linear"], ["zoom"], 5, .625, 14, 2.4]}},
+    {id: `${flights}-arrows`, type: "fill", source: flights, filter: ["==", ["geometry-type"], "Polygon"],
+      paint: {"fill-color": "#a8f7ff"}},
+    {id: `${flights}-glow`, type: "circle", source: flights, filter: ["==", ["geometry-type"], "Point"],
+      paint: {"circle-color": "#22ebff", "circle-radius": ["get", "bloom"], "circle-opacity": ["get", "opacity"], "circle-blur": 1}},
+    {id: `${flights}-core`, type: "circle", source: flights, filter: ["==", ["geometry-type"], "Point"],
+      paint: {"circle-color": "#e2fcff", "circle-radius": ["get", "core"], "circle-blur": .35}},
+    {id: `${airports}-icon`, type: "symbol", source: airports, minzoom: AIRPORT_MIN_ZOOM,
+      layout: {"text-field": "✈︎", "text-font": ["Segoe UI Symbol"], "text-size": 22, "text-allow-overlap": true},
+      paint: {"text-color": "#c9f7ff", "text-halo-color": "#08111c", "text-halo-width": 1}},
+    {id: `${airports}-label`, type: "symbol", source: airports, minzoom: AIRPORT_MIN_ZOOM,
+      layout: {"text-field": ["get", "name"], "text-font": ["Segoe UI Semibold"], "text-size": 12,
+        "text-anchor": "top", "text-offset": [0, 1], "text-allow-overlap": true},
+      paint: {"text-color": "#e9f4ff", "text-halo-color": "#08111c", "text-halo-width": 1}},
+    {id: cursor, type: "circle", source: cursor, paint: {"circle-radius": 5, "circle-color": "#ff958c",
+      "circle-stroke-color": "#fff", "circle-stroke-width": 2}},
+  ]};
+}
 
 export const offlineNativeBasemapStyle: StyleSpecification = {
   version: 8,

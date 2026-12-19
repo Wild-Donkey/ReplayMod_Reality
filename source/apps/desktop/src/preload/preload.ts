@@ -8,9 +8,9 @@ import type { CompositeExportRequest, OfflineExportOptions, OfflineExportSession
 import type {GpuExportResult, GpuOverlayRequest, GpuOverlayStart, NativeGpuOverlayRequest, NativeTrailInput, PreviewHudFrame} from "../shared/gpuOverlay";
 import type { DisplayHDRInfo } from "../shared/display";
 import { contextBridge, ipcRenderer, sharedTexture } from "electron";
-import type {InteractiveMapCamera} from "../main/interactiveMapTexture";
+import type {InteractiveMapCamera, WindowsSharedFrame} from "../shared/interactiveFrame";
 import type {FeatureCollection, Geometry} from "geojson";
-import type {NativeBasemapVisibility} from "../shared/nativeMapStyle";
+import type {InteractiveMapOverlay, NativeBasemapVisibility} from "../shared/nativeMapStyle";
 import {requestGPUDevice, type GPU} from "../renderer/shared/gpu";
 
 const hdrSurfaces = new WeakMap<HTMLCanvasElement, Promise<{device: GPU; context: GPU; width: number; height: number}>>();
@@ -57,7 +57,7 @@ ipcRenderer.on("native-map:textures", (event, canvasId: string) => {
     const port = event.ports[0];
     if (!port) return;
     let latestFrame = 0;
-    port.onmessage = async ({data}) => {
+  port.onmessage = async ({data}: MessageEvent<WindowsSharedFrame>) => {
       let imported: Electron.SharedTextureImportedSubtle | undefined;
       let failure: string | undefined;
       const release = () => port.postMessage({frame: data.frame, error: failure});
@@ -91,10 +91,11 @@ ipcRenderer.on("native-map:textures", (event, canvasId: string) => {
             if (canvas.hasAttribute("data-native-hud")) {
               const x = canvas.width / 1920, y = canvas.height / 1080;
               context.clearRect(0, 0, canvas.width, canvas.height);
-              context.drawImage(frame, data.left * x, data.top * y, frame.displayWidth * x, frame.displayHeight * y);
+              context.drawImage(frame, (data.left ?? 0) * x, (data.top ?? 0) * y, frame.displayWidth * x, frame.displayHeight * y);
             } else {
               if (canvas.width !== frame.displayWidth) canvas.width = frame.displayWidth;
               if (canvas.height !== frame.displayHeight) canvas.height = frame.displayHeight;
+              context.clearRect(0, 0, canvas.width, canvas.height);
               context.drawImage(frame, 0, 0);
             }
             if (hdrOutput) {
@@ -151,6 +152,8 @@ export interface DesktopBridge {
   beginExportEstimate(options: OfflineExportOptions, composite?: CompositeExportRequest): Promise<OfflineExportSession | null>;
   writeOfflineExportFrame(id: string, segment: number, frame: number, rgba: Uint8Array): Promise<void>;
   gpuExportAvailable: boolean;
+  nativeRenderingRequired: boolean;
+  nativeMainMapRequired: boolean;
   nativeMainMap: boolean;
   nativeMapExportAvailable: boolean;
   softwareNativeMapExportAvailable: boolean;
@@ -159,6 +162,7 @@ export interface DesktopBridge {
     annotations: FeatureCollection<Geometry>, preview?: boolean): Promise<boolean>;
   moveNativeMap(id: string, camera: InteractiveMapCamera): void;
   updateNativeMapAnnotations(id: string, annotations: FeatureCollection<Geometry>): void;
+  updateNativeMapOverlay(id: string, layer: InteractiveMapOverlay, features: FeatureCollection<Geometry>): void;
   updateNativeMapTransit(id: string, stations: FeatureCollection<Geometry>): void;
   setNativeMapTransitVisible(id: string, visible: boolean): void;
   setNativeMapBasemapVisibility(id: string, visibility: NativeBasemapVisibility): void;
@@ -260,6 +264,8 @@ const bridge: DesktopBridge = Object.freeze({
   beginExportEstimate: (options: OfflineExportOptions, composite?: CompositeExportRequest) => ipcRenderer.invoke("export:estimate-begin", options, composite),
   writeOfflineExportFrame: (id: string, segment: number, frame: number, rgba: Uint8Array) => ipcRenderer.invoke("export:offline-frame", id, segment, frame, rgba),
   gpuExportAvailable: bootstrap.gpuExportAvailable === true,
+  nativeRenderingRequired: bootstrap.nativeRenderingRequired === true,
+  nativeMainMapRequired: bootstrap.nativeMainMapRequired === true,
   nativeMainMap: bootstrap.nativeMainMap === true,
   nativeMapExportAvailable: bootstrap.nativeMapExportAvailable === true,
   softwareNativeMapExportAvailable: bootstrap.softwareNativeMapExportAvailable === true,
@@ -269,6 +275,8 @@ const bridge: DesktopBridge = Object.freeze({
     ipcRenderer.invoke("native-map:open", id, width, height, visibility, annotations, preview),
   moveNativeMap: (id: string, camera: InteractiveMapCamera) => ipcRenderer.send("native-map:camera", id, camera),
   updateNativeMapAnnotations: (id: string, annotations: FeatureCollection<Geometry>) => ipcRenderer.send("native-map:annotations", id, annotations),
+  updateNativeMapOverlay: (id: string, layer: InteractiveMapOverlay, features: FeatureCollection<Geometry>) =>
+    ipcRenderer.send("native-map:overlay", id, layer, features),
   updateNativeMapTransit: (id: string, stations: FeatureCollection<Geometry>) => ipcRenderer.send("native-map:stations", id, stations),
   setNativeMapTransitVisible: (id: string, visible: boolean) => ipcRenderer.send("native-map:transit-visibility", id, visible),
   setNativeMapBasemapVisibility: (id: string, visibility: NativeBasemapVisibility) => ipcRenderer.send("native-map:basemap-visibility", id, visibility),

@@ -306,13 +306,13 @@ Com<ID3DBlob> shader(const char* source, const char* profile) {
 
 #include "hdr10-overlay-win.h"
 
-class MapHdrTonePass {
+class MapDisplayPass {
 public:
-    explicit MapHdrTonePass(ID3D11Device1* device) : gpu(device) {
+    explicit MapDisplayPass(ID3D11Device1* device) : gpu(device) {
         const auto code = shader(R"(
             Texture2D<float4> source : register(t0);
             RWTexture2D<float4> destination : register(u0);
-            cbuffer Display : register(b0) { float headroom; };
+            cbuffer Display : register(b0) { float headroom; float minimap; };
             float linearize(float channel) {
                 return channel <= .04045 ? channel / 12.92 : pow((channel + .055) / 1.055, 2.4);
             }
@@ -322,19 +322,32 @@ public:
                 destination.GetDimensions(width, height);
                 if (id.x >= width || id.y >= height) return;
                 float4 pixel = source.Load(int3(id.xy, 0));
+                if (minimap > 0) {
+                    float radius = length((float2(id.xy) + .5) / float2(width, height) * 2 - 1);
+                    float alpha = radius < .91333
+                        ? lerp(1., .85, saturate((radius - .86667) / (.91333 - .86667)))
+                        : radius < .96
+                        ? lerp(.85, .35, (radius - .91333) / (.96 - .91333))
+                        : lerp(.35, 0., saturate((radius - .96) / .04));
+                    pixel *= alpha;
+                }
+                if (headroom <= 1) {
+                    destination[id.xy] = pixel;
+                    return;
+                }
                 float3 rgb = pixel.rgb / max(pixel.a, .00001);
                 float3 rgb_linear = float3(linearize(rgb.r), linearize(rgb.g), linearize(rgb.b));
                 float peak = max(max(rgb_linear.r, rgb_linear.g), rgb_linear.b);
                 destination[id.xy] = float4(rgb_linear * (1 + (headroom - 1) * peak * peak) * pixel.a, pixel.a);
             })", "cs_5_0");
         ID3D11ComputeShader* raw_shader = nullptr;
-        check(gpu->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &raw_shader), "Create native HDR shader");
+        check(gpu->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &raw_shader), "Create native map display shader");
         compute.reset(raw_shader);
         D3D11_BUFFER_DESC description{};
         description.ByteWidth = 16;
         description.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
         ID3D11Buffer* raw_buffer = nullptr;
-        check(gpu->CreateBuffer(&description, nullptr, &raw_buffer), "Create native HDR parameters");
+        check(gpu->CreateBuffer(&description, nullptr, &raw_buffer), "Create native map display parameters");
         constants.reset(raw_buffer);
         ID3D11DeviceContext* raw_context = nullptr;
         gpu->GetImmediateContext(&raw_context);
@@ -346,41 +359,42 @@ public:
         Com<ID3D11UnorderedAccessView> view;
         Handle shared;
         UINT width, height;
+        DXGI_FORMAT format;
     };
 
-    Surface make_surface(UINT width, UINT height) {
+    Surface make_surface(UINT width, UINT height, DXGI_FORMAT format = DXGI_FORMAT_R16G16B16A16_FLOAT) {
         D3D11_TEXTURE2D_DESC desc{};
         desc.Width = width;
         desc.Height = height;
         desc.ArraySize = desc.MipLevels = desc.SampleDesc.Count = 1;
-        desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        desc.Format = format;
         desc.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
         desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
         ID3D11Texture2D* raw_texture = nullptr;
-        check(gpu->CreateTexture2D(&desc, nullptr, &raw_texture), "Create native HDR texture");
+        check(gpu->CreateTexture2D(&desc, nullptr, &raw_texture), "Create native map display texture");
         Com<ID3D11Texture2D> texture(raw_texture);
         ID3D11UnorderedAccessView* raw_view = nullptr;
-        check(gpu->CreateUnorderedAccessView(texture.get(), nullptr, &raw_view), "Create native HDR texture view");
+        check(gpu->CreateUnorderedAccessView(texture.get(), nullptr, &raw_view), "Create native map display texture view");
         Com<ID3D11UnorderedAccessView> view(raw_view);
         IDXGIResource1* resource = nullptr;
-        check(texture->QueryInterface(IID_PPV_ARGS(&resource)), "Open native HDR sharing interface");
+        check(texture->QueryInterface(IID_PPV_ARGS(&resource)), "Open native map display sharing interface");
         Com<IDXGIResource1> shared(resource);
         HANDLE handle = nullptr;
-        check(shared->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ, nullptr, &handle), "Share native HDR texture");
-        return {std::move(texture), std::move(view), Handle(handle), width, height};
+        check(shared->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ, nullptr, &handle), "Share native map display texture");
+        return {std::move(texture), std::move(view), Handle(handle), width, height, format};
     }
 
-    void draw(ID3D11Texture2D* source, const Surface& target, float headroom) {
+    void draw(ID3D11Texture2D* source, const Surface& target, float headroom, bool minimap = false) {
         ID3D11ShaderResourceView* raw_source = nullptr;
-        check(gpu->CreateShaderResourceView(source, nullptr, &raw_source), "Create native HDR source view");
+        check(gpu->CreateShaderResourceView(source, nullptr, &raw_source), "Create native map display source view");
         const Com<ID3D11ShaderResourceView> source_view(raw_source);
         IDXGIKeyedMutex* raw_mutex = nullptr;
-        check(target.texture->QueryInterface(IID_PPV_ARGS(&raw_mutex)), "Get native HDR texture mutex");
+        check(target.texture->QueryInterface(IID_PPV_ARGS(&raw_mutex)), "Get native map display texture mutex");
         const Com<IDXGIKeyedMutex> mutex(raw_mutex);
         if (mutex->AcquireSync(0, 1000) != S_OK) throw std::runtime_error("Native HDR texture is still in use");
         auto* output = target.view.get();
         auto* params = constants.get();
-        const float values[]{std::clamp(headroom, 1.f, 16.f), 0, 0, 0};
+        const float values[]{std::clamp(headroom, 1.f, 16.f), minimap ? 1.f : 0.f, 0, 0};
         context->UpdateSubresource(params, 0, nullptr, values, 0, 0);
         context->CSSetShader(compute.get(), nullptr, 0);
         context->CSSetShaderResources(0, 1, &raw_source);
@@ -392,7 +406,7 @@ public:
         context->CSSetShaderResources(0, 1, &raw_source);
         context->CSSetUnorderedAccessViews(0, 1, &output, nullptr);
         context->Flush();
-        check(mutex->ReleaseSync(0), "Release native HDR texture");
+        check(mutex->ReleaseSync(0), "Release native map display texture");
     }
 
 private:
@@ -2223,6 +2237,7 @@ void interactive_map(UINT width, UINT height, double scale, DWORD display_pid, b
     }
     InteractiveMapRenderer renderer(width, height, scale, std::move(line), reuse_camera);
     std::optional<std::string> annotations;
+    std::map<std::string, std::string> overlays;
     std::optional<std::string> footprints;
     std::optional<std::string> stations;
     std::optional<bool> transit_visible;
@@ -2233,11 +2248,11 @@ void interactive_map(UINT width, UINT height, double scale, DWORD display_pid, b
     struct Lease {
         std::shared_ptr<const InteractiveMapRenderer::PresentedFrame> frame;
         HANDLE remote = nullptr;
-        std::optional<MapHdrTonePass::Surface> hdr;
+        std::optional<MapDisplayPass::Surface> output;
     };
     std::array<Lease, 2> leases;
-    Com<ID3D11Device1> hdr_gpu;
-    std::optional<MapHdrTonePass> hdr_tone;
+    Com<ID3D11Device1> display_gpu;
+    std::optional<MapDisplayPass> display_pass;
     const auto release = [&](Lease& lease) {
         if (lease.remote) {
             HANDLE local = nullptr;
@@ -2266,20 +2281,21 @@ void interactive_map(UINT width, UINT height, double scale, DWORD display_pid, b
                 const auto& image = frame->frame.dxgi();
                 HANDLE handle = image.handle;
                 UINT format = image.format;
-                if (hdr_headroom > 1) {
-                    if (!hdr_tone) {
-                        hdr_gpu = device();
-                        hdr_tone.emplace(hdr_gpu.get());
+                if (hdr_headroom > 1 || reuse_camera) {
+                    if (!display_pass) {
+                        display_gpu = device();
+                        display_pass.emplace(display_gpu.get());
                     }
                     const auto sync = frame->frame.producer_sync();
                     if (sync.kind != MLN_GPU_SYNC_CPU_COMPLETE)
-                        throw std::runtime_error("Unsupported native HDR producer synchronization");
-                    if (!slot->hdr || slot->hdr->width != image.width || slot->hdr->height != image.height)
-                        slot->hdr.emplace(hdr_tone->make_surface(image.width, image.height));
-                    const auto input = open_texture(hdr_gpu.get(), image.handle);
-                    hdr_tone->draw(input.get(), *slot->hdr, hdr_headroom);
-                    handle = slot->hdr->shared.get();
-                    format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                        throw std::runtime_error("Unsupported native map producer synchronization");
+                    const auto output_format = hdr_headroom > 1 ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
+                    if (!slot->output || slot->output->width != image.width || slot->output->height != image.height || slot->output->format != output_format)
+                        slot->output.emplace(display_pass->make_surface(image.width, image.height, output_format));
+                    const auto input = open_texture(display_gpu.get(), image.handle);
+                    display_pass->draw(input.get(), *slot->output, hdr_headroom, reuse_camera);
+                    handle = slot->output->shared.get();
+                    format = output_format;
                 }
                 if (!DuplicateHandle(GetCurrentProcess(), handle, display.get(), &slot->remote, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
                     throw std::runtime_error("Could not share interactive map texture");
@@ -2298,6 +2314,10 @@ void interactive_map(UINT width, UINT height, double scale, DWORD display_pid, b
             } else if (line.rfind("stations ", 0) == 0) {
                 if (line.size() > 8 * 1024 * 1024) throw std::runtime_error("Too much interactive station data");
                 stations = line.substr(9);
+            } else if (line.rfind("cursor ", 0) == 0 || line.rfind("flights ", 0) == 0 || line.rfind("airports ", 0) == 0) {
+                if (line.size() > 8 * 1024 * 1024) throw std::runtime_error("Too much interactive overlay data");
+                const auto separator = line.find(' ');
+                overlays.insert_or_assign("replaymod-" + line.substr(0, separator), line.substr(separator + 1));
             } else if (line == "transit-visibility 0" || line == "transit-visibility 1") {
                 transit_visible = line.back() == '1';
             } else if (line == "select-transit 1") {
@@ -2331,7 +2351,7 @@ void interactive_map(UINT width, UINT height, double scale, DWORD display_pid, b
                 renderer.submit(pose, std::exchange(annotations, std::nullopt), std::exchange(footprints, std::nullopt),
                     std::exchange(stations, std::nullopt), std::exchange(transit_visible, std::nullopt),
                     std::exchange(select_transit, false), std::exchange(basemap_visibility, std::nullopt),
-                    std::exchange(meter_terrain, false), std::exchange(refresh_output, false));
+                    std::exchange(meter_terrain, false), std::exchange(refresh_output, false), std::exchange(overlays, {}));
             }
         }
     } catch (...) {
@@ -2502,7 +2522,7 @@ void interactive_hud(DWORD display_pid) {
 
 void self_test_map_hdr() {
     const auto producer = device(), consumer = device();
-    MapHdrTonePass tone(producer.get());
+    MapDisplayPass tone(producer.get());
     auto output = tone.make_surface(3, 1);
     D3D11_TEXTURE2D_DESC desc{};
     desc.Width = 3;
@@ -2545,7 +2565,43 @@ void self_test_map_hdr() {
     check(mutex->ReleaseSync(0), "Release HDR probe consumer texture");
     check(status, "Read HDR probe");
     if (!valid) throw std::runtime_error("Native HDR output clipped highlights or changed alpha");
+    constexpr UINT size = 33;
+    auto minimap = tone.make_surface(size, size, DXGI_FORMAT_R8G8B8A8_UNORM);
+    const std::vector<uint32_t> white(size * size, 0xffffffffu);
+    const D3D11_SUBRESOURCE_DATA map_data{white.data(), size * sizeof(uint32_t), 0};
+    desc.Width = desc.Height = size;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.Usage = D3D11_USAGE_IMMUTABLE;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    desc.CPUAccessFlags = 0;
+    check(producer->CreateTexture2D(&desc, &map_data, &raw), "Create minimap mask probe source");
+    const Com<ID3D11Texture2D> map_input(raw);
+    tone.draw(map_input.get(), minimap, 1, true);
+    const auto map_shared = open_texture(consumer.get(), minimap.shared.get());
+    IDXGIKeyedMutex* raw_map_mutex = nullptr;
+    check(map_shared->QueryInterface(IID_PPV_ARGS(&raw_map_mutex)), "Get minimap mask consumer mutex");
+    const Com<IDXGIKeyedMutex> map_mutex(raw_map_mutex);
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    check(consumer->CreateTexture2D(&desc, nullptr, &raw), "Create minimap mask readback");
+    const Com<ID3D11Texture2D> map_readback(raw);
+    if (map_mutex->AcquireSync(0, 1000) != S_OK) throw std::runtime_error("Could not acquire the minimap mask probe texture");
+    context->CopyResource(map_readback.get(), map_shared.get());
+    const auto map_status = context->Map(map_readback.get(), 0, D3D11_MAP_READ, 0, &mapped);
+    valid = false;
+    if (SUCCEEDED(map_status)) {
+        const auto* corner = static_cast<const uint32_t*>(mapped.pData);
+        const auto* middle = reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(mapped.pData) + mapped.RowPitch * (size / 2));
+        const auto edge = middle[0] >> 24;
+        valid = corner[0] == 0 && middle[size / 2] == 0xffffffffu && edge > 0 && edge < 255 && (middle[0] & 0xff) == edge;
+        context->Unmap(map_readback.get(), 0);
+    }
+    check(map_mutex->ReleaseSync(0), "Release minimap mask probe texture");
+    check(map_status, "Read minimap mask probe");
+    if (!valid) throw std::runtime_error("Native minimap mask lost its circular feather");
     std::cout << "Native HDR shared FP16 texture preserves 3x highlights, midtones and transparency.\n";
+    std::cout << "Native SDR minimap is opaque in the center, feathered at the edge and transparent at the corners.\n";
 }
 
 void self_test_hdr10_encoder(const wchar_t* filename) {
