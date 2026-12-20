@@ -34,7 +34,7 @@ export function sampleAstronomyViewport(map: MapLibreMap, width: number, height:
       }
     }
   }
-  return {columns, rows, dx, dy, vectors, mercator};
+  return { columns, rows, dx, dy, vectors, mercator };
 }
 
 export const twilightThresholds = Float64Array.from(twilightBands.slice(0, -1), band => Math.sin(band.minAltitude * radians));
@@ -43,7 +43,7 @@ export function projectWaterRings(map: MapLibreMap, sources: ReadonlySet<string>
   const rings: Float64Array[] = [];
   const bounds = map.getBounds();
   for (const source of sources) {
-    for (const { geometry } of map.querySourceFeatures(source, {sourceLayer: "water"})) {
+    for (const { geometry } of map.querySourceFeatures(source, { sourceLayer: "water" })) {
       const polygons = geometry.type === "Polygon" ? [geometry.coordinates]
         : geometry.type === "MultiPolygon" ? geometry.coordinates : [];
       for (const polygon of polygons) {
@@ -58,7 +58,7 @@ export function projectWaterRings(map: MapLibreMap, sources: ReadonlySet<string>
             if (ring.length < 3) continue;
             const projected = new Float64Array(ring.length * 2);
             ring.forEach(([longitude, latitude], index) => {
-              const {x, y} = map.project([longitude + wrap * 360, latitude]);
+              const { x, y } = map.project([longitude + wrap * 360, latitude]);
               projected[index * 2] = x;
               projected[index * 2 + 1] = y;
             });
@@ -79,11 +79,11 @@ function createDaylightLayer(map: MapLibreMap, getSun: () => AstronomyMapState["
   let waterGray: WebGLUniformLocation | null;
   let daylightGray: WebGLUniformLocation | null;
   let landGray: WebGLUniformLocation | null;
-  let mask: {pixels: Uint8Array<ArrayBuffer>; width: number; height: number} | undefined;
+  let mask: { pixels: Uint8Array<ArrayBuffer>; width: number; height: number } | undefined;
   let maskChanged = false;
   let tracing = false;
   const controller = new AbortController();
-  let waterMask: {pixels: Uint8Array<ArrayBuffer>; width: number; height: number} | undefined;
+  let waterMask: { pixels: Uint8Array<ArrayBuffer>; width: number; height: number } | undefined;
   let waterChanged = false;
   let waterPending = false;
   let waterRevision = 0;
@@ -96,7 +96,7 @@ function createDaylightLayer(map: MapLibreMap, getSun: () => AstronomyMapState["
   let requestedSun: AstronomyMapState["sun"] | undefined;
   let cameraChanged = true;
   const invalidateCamera = () => { cameraChanged = true; waterRevision++; };
-  const updateWater = (event: {sourceId?: string}) => {
+  const updateWater = (event: { sourceId?: string }) => {
     if (event.sourceId && waterSources().has(event.sourceId)) waterRevision++;
   };
 
@@ -185,12 +185,14 @@ function createDaylightLayer(map: MapLibreMap, getSun: () => AstronomyMapState["
         const scale = Math.min(1, 4096 / Math.max(width, height));
         const maskWidth = Math.max(1, Math.floor(width * scale));
         const maskHeight = Math.max(1, Math.floor(height * scale));
-        void renderTwilightMask({kind: "twilight", columns: sampled.columns, rows: sampled.rows,
+        void renderTwilightMask({
+          kind: "twilight", columns: sampled.columns, rows: sampled.rows,
           width: maskWidth, height: maskHeight,
-          vectors: sampled.vectors, sun: Float64Array.from(sun), thresholds: twilightThresholds}, controller.signal)
+          vectors: sampled.vectors, sun: Float64Array.from(sun), thresholds: twilightThresholds
+        }, controller.signal)
           .then(pixels => {
             if (controller.signal.aborted || cameraChanged || getSun() !== sun) return;
-            mask = {pixels, width: maskWidth, height: maskHeight};
+            mask = { pixels, width: maskWidth, height: maskHeight };
             maskChanged = true;
             map.getContainer().dataset.twilightReady = "true";
           }).catch(error => {
@@ -208,11 +210,13 @@ function createDaylightLayer(map: MapLibreMap, getSun: () => AstronomyMapState["
         const scale = Math.min(1, 4096 / Math.max(width, height));
         const maskWidth = Math.max(1, Math.floor(width * scale));
         const maskHeight = Math.max(1, Math.floor(height * scale));
-        void renderAstronomyWaterMask({kind: "astronomy-water", width: maskWidth, height: maskHeight,
-          viewWidth: width, viewHeight: height, rings}, controller.signal)
+        void renderAstronomyWaterMask({
+          kind: "astronomy-water", width: maskWidth, height: maskHeight,
+          viewWidth: width, viewHeight: height, rings
+        }, controller.signal)
           .then(pixels => {
             if (controller.signal.aborted || revision !== waterRevision) return;
-            waterMask = {pixels, width: maskWidth, height: maskHeight};
+            waterMask = { pixels, width: maskWidth, height: maskHeight };
             waterChanged = true;
             map.getContainer().dataset.astronomyWaterReady = "true";
           }).catch(error => {
@@ -235,7 +239,7 @@ function createDaylightLayer(map: MapLibreMap, getSun: () => AstronomyMapState["
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, mask.width, mask.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, mask.pixels);
       }
       if (mask && (waterChanged || maskChanged)) {
-        const {width: columns, height: rows} = lightPollutionMeterGrid;
+        const { width: columns, height: rows } = lightPollutionMeterGrid;
         const pixels = new Uint8ClampedArray(rows * columns * 4);
         const bands = [
           lightPollutionZoneCode(daylightDisplayZones.land),
@@ -306,7 +310,7 @@ export function projectAstronomyDirections(map: MapLibreMap, state: AstronomyMap
   const north = map.project([wrappedLongitude, latitude + northStep]).sub(origin).mult(step / northStep);
   const east = map.project([wrappedLongitude + step / Math.cos(latitude * radians), latitude]).sub(origin);
 
-  const rays: {x: number; y: number; color: string; opacity: number}[] = [];
+  const rays: { x: number; y: number; color: string; opacity: number }[] = [];
   const ray = (azimuth: number, color: string, opacity: number) => {
     const angle = azimuth * radians;
     const dx = Math.sin(angle) * east.x + Math.cos(angle) * north.x;
@@ -315,22 +319,22 @@ export function projectAstronomyDirections(map: MapLibreMap, state: AstronomyMap
     const xLimit = dx === 0 ? Infinity : ((dx > 0 ? right : left) - origin.x) / dx;
     const yLimit = dy === 0 ? Infinity : ((dy > 0 ? bottom : top) - origin.y) / dy;
     const limit = Math.min(xLimit, yLimit);
-    if (Number.isFinite(limit)) rays.push({x: origin.x + dx * limit, y: origin.y + dy * limit, color, opacity});
+    if (Number.isFinite(limit)) rays.push({ x: origin.x + dx * limit, y: origin.y + dy * limit, color, opacity });
   };
 
   for (const { color, value } of events) {
     if (value) ray(value.azimuth, color, .82);
   }
   for (const { id, color } of skyObjects) ray(directions[id].azimuth, color, 1);
-  return {origin, rays};
+  return { origin, rays };
 }
 
 function drawDirections(context: CanvasRenderingContext2D, map: MapLibreMap, state: AstronomyMapState, viewport: HTMLElement | null) {
   const projected = projectAstronomyDirections(map, state, viewport);
   if (!projected) return;
-  const {origin, rays} = projected;
+  const { origin, rays } = projected;
   context.lineWidth = 1.5;
-  for (const {x, y, color, opacity} of rays) {
+  for (const { x, y, color, opacity } of rays) {
     context.strokeStyle = color;
     context.globalAlpha = opacity;
     context.beginPath();
@@ -415,5 +419,5 @@ export function AstronomyOverlay({ map, state, exposure, meter }: { map: MapLibr
     map.triggerRepaint();
   }, [map, state, exposure]);
 
-  return <canvas className="astronomy-map-overlay" ref={overlay} aria-hidden="true"/>;
+  return <canvas className="astronomy-map-overlay" ref={overlay} aria-hidden="true" />;
 }

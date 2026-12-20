@@ -263,7 +263,8 @@ bool render_astronomy(std::istream& input, std::ostream& output, AstronomyAtlas&
             std::max(sky, code >= 0 ? ramp[unsigned(code)] * tile_alpha : 0.) * (1 - sun);
         auto* rgba = &frame[index * 4];
         rgba[0] = rgba[1] = rgba[2] = static_cast<unsigned char>(std::lround(std::clamp(gray / opacity, 0., 1.) * 255));
-        rgba[3] = static_cast<unsigned char>(std::lround(opacity * 255));
+        // Keep the enabled map layers visible through daylight and twilight as well as the atlas.
+        rgba[3] = static_cast<unsigned char>(std::lround(std::min(opacity, layout[0]) * 255));
     }
     std::vector<unsigned char> samples;
     for (unsigned j = 0; j < 24; ++j) for (unsigned i = 0; i < 32; ++i) {

@@ -3,6 +3,7 @@ import type {Map as GLMap} from "maplibre-gl";
 import {lightPollutionCoverage, lightPollutionMaxZoom, lightPollutionRasterTiles} from "../../../shared/lightPollutionAtlas";
 import type {TerrainTilePosition} from "../../../shared/terrainTiles";
 import type {ReplayScene} from "../../render-engine/ReplayScene";
+import type {LayerVisibility} from "../../render-engine/LayerVisibility";
 import {loadMapBytes} from "../../shared/mapResource";
 import {cacheAstronomyTile, renderAstronomyFrame, renderAstronomyWaterMask, renderTwilightMask} from "../map/terrainTileClient";
 import {daylightDisplayZones, twilightBands, type AstronomyMapState} from "./astronomy";
@@ -14,6 +15,8 @@ const zones = Float64Array.from([
   lightPollutionZoneCode(daylightDisplayZones.land),
   lightPollutionZoneCode(daylightDisplayZones.water),
 ]);
+
+const skyOpacity = (visibility: LayerVisibility) => Object.values(visibility).some(Boolean) ? .65 : 1;
 
 function atlasTiles(map: GLMap) {
   const tiles = new Map<string, TerrainTilePosition>([["0/0/0", {z: 0, x: 0, y: 0}]]);
@@ -59,7 +62,7 @@ export function NativeAstronomyOverlay({map, state, scene, onExposure}: {
     let target = exposure;
     let presented = exposure;
     let lastAnimation = performance.now();
-    let elevation = scene.current.visibility.elevation;
+    let opacity = skyOpacity(scene.current.visibility);
     onExposure(exposure);
 
     const schedule = () => {
@@ -110,8 +113,9 @@ export function NativeAstronomyOverlay({map, state, scene, onExposure}: {
       invalidate();
     };
     const releaseScene = scene.subscribe(({visibility}) => {
-      if (visibility.elevation === elevation) return;
-      elevation = visibility.elevation;
+      const next = skyOpacity(visibility);
+      if (next === opacity) return;
+      opacity = next;
       invalidate();
     });
 
@@ -140,7 +144,7 @@ export function NativeAstronomyOverlay({map, state, scene, onExposure}: {
       twilight = {revision, sun: state.sun, pixels: twilightPixels};
       if (water?.pixels !== waterPixels)
         water = {revision: waterAt, pixels: waterPixels, present: waterPixels.some(value => value >= 128)};
-      const layout = Float64Array.of(elevation ? .65 : 1, viewWidth / width, viewHeight / height,
+      const layout = Float64Array.of(opacity, viewWidth / width, viewHeight / height,
         projection ? projection.origin.x * width / viewWidth : -1,
         projection ? projection.origin.y * height / viewHeight : -1);
       const result = await renderAstronomyFrame({kind: "astronomy-frame", width, height, columns, rows, zoom, layout,

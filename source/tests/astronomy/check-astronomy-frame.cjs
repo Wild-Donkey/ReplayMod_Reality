@@ -41,7 +41,7 @@ async function main() {
   const header = double(9, 2, 2, 1, 1, 0, 0);
   const sky = Uint8Array.of(255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255, 0, 0, 0, 0);
   const water = Uint8Array.of(0, 255, 0, 0);
-  const frame = () => run(header, double(1, 1, 1, -1, -1), ramp, zones, mercator, sky, water);
+  const frame = (opacity = 1) => run(header, double(opacity, 1, 1, -1, -1), ramp, zones, mercator, sky, water);
   const offline = frame();
   assert.deepEqual([...offline.subarray(8, 16)], [150, 150, 150, 255, 120, 120, 120, 255]);
   assert.deepEqual([...offline.subarray(20)], [0, 0, 0, 0], "offline night preserves the basemap");
@@ -52,6 +52,9 @@ async function main() {
   assert.deepEqual([...online.subarray(16)], [15, 15, 15, 255, 224, 224, 224, 255],
     "twilight lights darker rural pixels, and city brightness remains visible at night");
   assert(Math.abs(online.readDoubleLE() - .7) < 1e-10, "the P99 exposure includes the city");
+  const blended = frame(.65);
+  assert.deepEqual([11, 15, 19, 23].map(offset => blended[offset]), [166, 166, 166, 166],
+    "daylight, twilight, and atlas pixels leave the enabled map layers visible");
 
   const rays = run(double(9, 20, 20, 1, 1, 0, 1), double(.65, 1, 1, 5.5, 10.5),
     ramp, zones, mercator, new Uint8Array(1600), new Uint8Array(400), double(19.5, 10.5, 0xffca6a, 1));
