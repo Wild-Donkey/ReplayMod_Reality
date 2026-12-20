@@ -35,8 +35,9 @@ export class NativeDatasets {
 
   constructor(private readonly executable: string) {}
 
-  async ping() {
-    await this.request(Operation.Ping, 1, []);
+  async ping(signal?: AbortSignal) {
+    const reply = await this.request(Operation.Ping, 1, [], signal);
+    if (reply.length !== 0) throw new Error("Invalid C++ dataset service ping response");
   }
 
   async import(filename: string, photoFilename: string | null, snapshot = "", sourceName?: string): Promise<PointDataset> {

@@ -673,10 +673,11 @@ function nativeMapRuntime(amf = false) {
     ? {libraries, executable} : null;
 }
 
+let frontendReady = false;
 app.on("second-instance", () => {
   const window = BrowserWindow.getAllWindows()[0];
   if (!window) {
-    if (app.isReady()) createWindow();
+    if (frontendReady) createWindow();
     return;
   }
   if (window.isMinimized()) window.restore();
@@ -2470,8 +2471,8 @@ async function runMainMapProbe() {
           const zoom = document.querySelector('.maplibregl-ctrl-zoom-in');
           if (!zoom) throw new Error('Main map controls unavailable');
           for (let index = 0; index < 3; index++) {
-            await new Promise((resolve, reject) => {
             const before = canvas.dataset.frameCamera;
+            await new Promise((resolve, reject) => {
               const finish = error => {
                 clearTimeout(timeout);
                 canvas.removeEventListener('native-map-frame', onFrame);
@@ -2488,7 +2489,6 @@ async function runMainMapProbe() {
               zoom.click();
             });
           }
-        })()`);
           if (${probeMode === "interactive-main-map-offline"}) {
             const target = document.querySelector('.maplibregl-canvas');
             const bounds = target.getBoundingClientRect();
@@ -2518,6 +2518,7 @@ async function runMainMapProbe() {
             await until(() => canvas.dataset.nativeCameraMoving !== 'true' && canvas.dataset.frameCamera !== before,
               'Native map did not reach the final drag position');
           }
+        })()`);
         return probeMode === "interactive-astronomy"
           ? `C++ astronomy painted daylight, night and observation directions on the Windows map (${dimensions})`
           : `Main map displayed a native texture (${dimensions}) and updated after three zoom inputs`;
@@ -2624,7 +2625,7 @@ async function runVideoHudProbe() {
   } finally { window.destroy(); }
 }
 
-void app.whenReady().then(() => {
+void app.whenReady().then(async () => {
   if (shutdown.isQuitting()) return;
   try { storage.settings.read(); }
   catch {
@@ -2632,6 +2633,17 @@ void app.whenReady().then(() => {
     app.quit();
     return;
   }
+  try {
+    await nativeDatasets.ping(AbortSignal.timeout(10_000));
+  } catch (error) {
+    if (shutdown.isQuitting()) return;
+    console.error("C++ 数据后端启动失败。", error);
+    nativeDatasets.close();
+    killChildren();
+    app.exit(1);
+    return;
+  }
+  if (shutdown.isQuitting()) return;
   installMediaPreviewProtocol(openedMediaPaths);
   installDisplayHDR();
   installDesktopMenu();
@@ -2648,6 +2660,7 @@ void app.whenReady().then(() => {
     );
     return;
   }
+  frontendReady = true;
   createWindow();
   if (process.env.REPLAYMOD_PERFORMANCE_DEBUG === "1") {
     console.log("Performance debug enabled. Open View → Developer Tools to record rendering.");
@@ -2660,10 +2673,6 @@ void app.whenReady().then(() => {
     }, 2000);
     app.once("before-quit", () => clearInterval(sample));
   }
-  void nativeDatasets.ping().catch(error => {
-    if (!shutdown.isQuitting()) console.warn("Native core probe failed", error);
-  });
-
   app.on("activate", () => {
     if (BrowserWindow.getAllWindows().length === 0) {
       createWindow();

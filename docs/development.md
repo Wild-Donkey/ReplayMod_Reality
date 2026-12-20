@@ -108,7 +108,7 @@ npm.cmd --prefix source run package
 npm.cmd --prefix source run make
 ```
 
-Windows 开启「使用 HDR」后，源码版会根据窗口所在屏幕的 DXGI 峰值亮度和系统 SDR 白亮度计算 HDR 余量。编译 HDR 和触控板组件需要 PATH 中的 MinGW-w64 `gcc.exe` 和 `g++.exe`。普通启动时，已有 C++ 核心即可继续运行，即使这两个可选组件编译失败。强制重编时，编译失败会结束启动并报告错误。
+Windows 开启「使用 HDR」后，源码版会根据窗口所在屏幕的 DXGI 峰值亮度和系统 SDR 白亮度计算 HDR 余量。编译 HDR 和触控板组件需要 PATH 中的 MinGW-w64 `gcc.exe` 和 `g++.exe`。启动器会先检查 C++ 数据服务握手，并在启用 Windows 原生主地图时验证其能输出 DXGI 共享纹理。编译或后端检查失败时，启动器会报告错误并退出，界面不会启动。
 
 Windows x64 已使用测试窗口的实际句柄运行打包的 DXGI 和触控板组件。DXGI 读到了当前显示器的 HDR 状态与亮度余量。触控板组件已验证挂接 Chromium 子窗口、轮询和释放。Windows 接受了双指模拟输入，但测试窗口没有收到对应的平移或缩放事件。物理手势仍需设备实测。
 

@@ -17,8 +17,7 @@ const windowsExifToolResources = ["../.tools/exiftool/exiftool.exe", "../.tools/
 const buildExportTexture = requireFromSource("./scripts/native/build-export-texture.cjs") as
   { (amf?: boolean, nativeMap?: boolean): string; configureMapSdk(): string | undefined };
 
-function buildWindowsExporters() {
-  const sdk = buildExportTexture.configureMapSdk();
+function buildWindowsExporters(sdk = buildExportTexture.configureMapSdk()) {
   const amf = Boolean(process.env.REPLAYMOD_AMF_SDK_INCLUDE);
   const resources = [buildExportTexture()];
   if (amf) resources.push(buildExportTexture(true));
@@ -54,11 +53,14 @@ const config: ForgeConfig = {
   hooks: {
     preStart: async () => {
       const rebuild = process.env.REPLAYMOD_REBUILD_NATIVE === "1";
+      const core = buildCore(rebuild);
+      const sdk = process.platform === "win32" ? buildExportTexture.configureMapSdk() : undefined;
       if (process.platform === "win32") {
-        try { buildWindowsExporters(); }
-        catch (error) { console.warn("Windows GPU export helper could not be built", error); }
+        if (!sdk) {
+          throw new Error("The Windows C++ map backend requires MapLibre Native. Set REPLAYMOD_MAPLIBRE_NATIVE_SDK to the extracted SDK.");
+        }
+        buildWindowsExporters(sdk);
       }
-      buildCore(rebuild);
       const helpers = process.platform === "win32"
         ? [["hdr-display.exe", "build-hdr.cjs"], ["scroll-input-win.node", "build-scroll-input.cjs"]]
         : process.platform === "darwin"
@@ -66,14 +68,30 @@ const config: ForgeConfig = {
           : [];
       for (const [output, script] of helpers) {
         if (!rebuild && existsSync(path.join("native/build", output))) continue;
-        try {
-          console.log(`Building ${output}...`);
-          requireFromSource(`./scripts/native/${script}`)(rebuild);
-          console.log(`${output} ready.`);
-        } catch (error) {
-          if (rebuild || process.platform !== "win32") throw error;
-          console.warn(`Windows native helper ${output} could not be built`, error);
+        console.log(`Building ${output}...`);
+        requireFromSource(`./scripts/native/${script}`)(rebuild);
+        console.log(`${output} ready.`);
+      }
+      console.log("Checking C++ dataset service...");
+      const ping = Buffer.alloc(32);
+      ping.writeDoubleLE(1, 0);  // Request ID
+      ping.writeDoubleLE(10, 8); // Dataset service ping command
+      ping.writeDoubleLE(1, 16); // Dataset ID required by the frame format
+      const reply = execFileSync(core, ["--datasets"], { input: ping, windowsHide: true, timeout: 10_000 });
+      if (reply.length !== 24 || reply.readDoubleLE(0) !== 1 || reply.readDoubleLE(8) !== 0 || reply.readDoubleLE(16) !== 0) {
+        throw new Error("The C++ dataset service failed its startup handshake.");
+      }
+      if (sdk) {
+        console.log("Checking C++ map renderer...");
+        const report = execFileSync(path.resolve("native/build/export-texture-map-win.exe"), ["--check-interactive-map"], {
+          stdio: ["ignore", "pipe", "inherit"], windowsHide: true, timeout: 15_000, encoding: "utf8",
+          env: {...process.env, PATH: `${path.join(sdk, "bin")}${path.delimiter}${process.env.PATH ?? ""}`,
+            REPLAYMOD_NATIVE_MAP_CACHE: ""},
+        });
+        if (report.trim() !== "C++ map renderer produced a shared texture.") {
+          throw new Error("The C++ map renderer did not confirm that its shared texture was ready.");
         }
+        console.log(report.trim());
       }
     },
     postStart: async (_config, child) => {
