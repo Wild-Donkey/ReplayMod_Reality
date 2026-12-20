@@ -55,7 +55,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
 import { access, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { app, BrowserWindow, dialog, ipcMain, shell, net, Menu, screen, type OpenDialogOptions, type WebContents } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, shell, net, Menu, screen, powerSaveBlocker, type OpenDialogOptions, type WebContents } from "electron";
 import { installScrollInput } from "./scrollInput";
 import { MENU_ACTION_CHANNEL, MENU_STATE_CHANNEL, type MenuAction, type MenuState } from "../shared/menu";
 import { buildAirportNameZhQueryUrl, pickChineseNameFromCsv } from "../shared/airportNameZh";
@@ -571,6 +571,25 @@ ipcMain.handle("export:offline-cancel", async (event, id: string) => {
   try { await offlineExports.cancel(owner, id); }
   finally { restoreExportScheduling(owner, id); }
 });
+const exportPowerBlockers = new Map<number, number>();
+
+function releaseExportPower(owner: number) {
+  const blocker = exportPowerBlockers.get(owner);
+  if (blocker === undefined) return;
+  exportPowerBlockers.delete(owner);
+  powerSaveBlocker.stop(blocker);
+}
+
+ipcMain.on("export:set-active", (event, active: boolean) => {
+  if (event.sender.isDestroyed() || event.senderFrame !== event.sender.mainFrame) return;
+  const owner = event.sender.id;
+  if (active === true && !exportPowerBlockers.has(owner)) {
+    exportPowerBlockers.set(owner, powerSaveBlocker.start("prevent-app-suspension"));
+  } else if (active === false) {
+    releaseExportPower(owner);
+  }
+});
+
 app.on("web-contents-created", (_event, contents) => {
   const owner = contents.id;
   const cancel = () => {
@@ -580,6 +599,7 @@ app.on("web-contents-created", (_event, contents) => {
     gpuExports.get(owner)?.controller.abort();
     void offlineExports.cancelOwner(owner);
     restoreExportScheduling(owner);
+    releaseExportPower(owner);
   };
   contents.once("destroyed", cancel);
   contents.on("console-message", ({message}) => {

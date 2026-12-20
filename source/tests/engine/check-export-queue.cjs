@@ -34,16 +34,18 @@ app.whenReady().then(async () => {
           [...parent.querySelectorAll('button')].find(el => el.textContent === label && !el.disabled);
         const rows = () => [...document.querySelectorAll('.export-queue li')];
         const click = async (label, parent) => (await wait(() => button(label, parent))).click();
-        const requests = [], releases = [], discarded = [];
+        const requests = [], releases = [], discarded = [], powerRequests = [];
         let finish, activeId, saveCount = 0;
         window.replaymod = {
           gpuExportAvailable: true, platform: 'win32', settings: {}, saveWorkspaceState: async () => {},
+          setExportActive: active => powerRequests.push(active),
           selectExportDestination: async name => ({id: String(++saveCount), path: 'Output/' + name}),
           discardExportDestination: id => discarded.push(id),
           releaseNativeDataset: id => releases.push(id),
           onGpuExportProgress: () => () => {},
           runGpuExport: async (id, options, request, snapshot, estimate, destinationId) => {
             assert(!activeId, 'Export jobs overlapped');
+            assert(powerRequests.length === 1 && powerRequests[0] === true, 'Sleep protection dropped during the queue');
             activeId = id;
             requests.push({options, request, snapshot, destinationId});
             try {
@@ -83,7 +85,8 @@ app.whenReady().then(async () => {
         await enqueue('first.mp4', 10, [1200, 2200], true);
         await enqueue('second.mp4', 20, [2500, 3800], false);
         releaseExportableDataset(10);
-        assert(releases.length === 0 && requests.length === 0, 'Waiting job lost its trajectory or ran early');
+        assert(releases.length === 0 && requests.length === 0 && powerRequests.length === 0,
+          'Waiting job lost its trajectory, ran early or blocked sleep');
         await click('开始队列');
         await wait(() => requests.length === 1);
         await enqueue('third.mp4', 30, [4000, 5800], true);
@@ -98,7 +101,8 @@ app.whenReady().then(async () => {
         await wait(() => requests.length === 3);
         assert(rows()[1].textContent.includes('已取消'), 'Cancellation missing');
         finish('success');
-        await wait(() => rows()[2].textContent.includes('已完成'));
+        await wait(() => rows()[2].textContent.includes('已完成') && powerRequests.length === 2);
+        assert(powerRequests[1] === false, 'Sleep protection was not released after the queue');
         for (const [index, name, start] of [[0, 'first.mp4', 1200], [1, 'second.mp4', 2500], [2, 'third.mp4', 4000]]) {
           const item = requests[index];
           assert(item.request.sourcePath === name && item.options.start === start &&

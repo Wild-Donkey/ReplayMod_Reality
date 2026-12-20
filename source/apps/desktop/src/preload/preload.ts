@@ -186,6 +186,7 @@ export interface DesktopBridge {
   splitAudioEdit(sourcePath: string, block: AudioBlock): Promise<AudioBlock[]>;
   exportAudioEdit(sourcePath: string, blocks: AudioBlock[]): Promise<string | null>;
   alignMediaTime(request: MediaAlignmentRequest): Promise<MediaAlignmentResult>;
+  setExportActive(active: boolean): void;
   selectExportDestination(sourceName: string, transparent: boolean): Promise<{id: string; path: string} | null>;
   discardExportDestination(id: string): void;
   beginOfflineExport(options: OfflineExportOptions, composite?: CompositeExportRequest, destinationId?: string): Promise<OfflineExportSession | null>;
@@ -300,6 +301,7 @@ const bridge: DesktopBridge = Object.freeze({
   splitAudioEdit: (sourcePath: string, block: AudioBlock) => ipcRenderer.invoke("audio-edit:split", sourcePath, block),
   exportAudioEdit: (sourcePath: string, blocks: AudioBlock[]) => ipcRenderer.invoke("audio-edit:export", sourcePath, blocks),
   alignMediaTime: (request: MediaAlignmentRequest) => ipcRenderer.invoke(ALIGN_MEDIA_CHANNEL, request),
+  setExportActive: (active: boolean) => ipcRenderer.send("export:set-active", active),
   selectExportDestination: (sourceName: string, transparent: boolean) => ipcRenderer.invoke("export:select-destination", sourceName, transparent),
   discardExportDestination: (id: string) => ipcRenderer.send("export:discard-destination", id),
   beginOfflineExport: (options: OfflineExportOptions, composite?: CompositeExportRequest, destinationId?: string) =>

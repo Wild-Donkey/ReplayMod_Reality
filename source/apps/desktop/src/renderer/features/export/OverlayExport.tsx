@@ -85,6 +85,14 @@ export function ExportWorkspace({current}: {current: OverlayExportProps | null})
   const [progress, setProgress] = useState<number | null>(null);
   const activeEntry = running ? entries.find(entry => entry.job) : undefined;
   const activeJob = activeEntry?.job;
+  const exportActive = running || interactiveBusy;
+
+  useEffect(() => {
+    const bridge = window.replaymod;
+    if (!exportActive || !bridge) return;
+    bridge.setExportActive(true);
+    return () => bridge.setExportActive(false);
+  }, [exportActive]);
 
   useEffect(() => {
     if (running && !activeJob) setRunning(false);
