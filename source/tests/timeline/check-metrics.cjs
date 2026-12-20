@@ -44,6 +44,18 @@ async function checkNativeMetrics() {
       assert.ok(Number.isNaN(await speed(job,-1)));
     } finally {job.close();}
   }
+  const stop = session([0,1000,2000,3000],[0,0,.001,0,.001,0,.002,0]);
+  try {
+    const frames = await stop.query({operation:'mapFrameMetrics',start:0,end:0,count:6,
+      times:Float64Array.of(875,999.999,1000,1999.999,2000,2000.001)});
+    assert.equal(frames.length,24);
+    assert.ok(frames[3]>0);
+    assert.ok(frames[7]>0 && frames[7]<.01);
+    assert.equal(frames[11],0);
+    assert.ok(Math.abs(frames[19]-frames[15])<.01);
+    assert.ok(Math.abs(frames[23]-frames[19])<.01);
+  } finally {stop.close();}
+
   const crossing = session([0,1000],[179.999,0,-179.999,0]);
   try { assert.ok(Math.abs(await speed(crossing,500)-800.6034)<.02); }
   finally {crossing.close();}

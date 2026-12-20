@@ -194,7 +194,7 @@ async function checkTimelineMetrics(executable) {
     const courses = async times => {
       const result = await map.query({operation: 'mapFrameMetrics', start: 0, end: 0,
         count: times.length, times: Float64Array.from(times)});
-      return Array.from(result.filter((_, i) => i % 3 === 2));
+      return Array.from(result.filter((_, i) => i % 4 === 2));
     };
     const order = [2999, 3000, 3001, 3500, 6000, 9000, 15000, 20000, 20500];
     const forward = await courses(order);
@@ -210,7 +210,7 @@ async function checkTimelineMetrics(executable) {
     const grid = fps => map.query({operation: 'mapFrameMetrics', start: 3000, end: 3000,
       count: fps + 1, frameGrid: {firstIndex: 0, fps}});
     const slow = await grid(30), fast = await grid(60);
-    for (let i = 0; i <= 30; ++i) assert.equal(slow[i * 3 + 2], fast[i * 6 + 2]);
+    for (let i = 0; i <= 30; ++i) assert.equal(slow[i * 4 + 2], fast[i * 8 + 2]);
   } finally {
     map.close();
   }
@@ -220,8 +220,8 @@ async function checkTimelineMetrics(executable) {
   try {
     const values = await north.query({operation: 'mapFrameMetrics', start: 0, end: 0, count: 4,
       times: Float64Array.of(3000, 3500, 6000, 7000)});
-    assert(values[2] > 358 && values[5] < 1, 'Use the short path across north');
-    assert.equal(values[8], values[11], 'Sub-threshold drift must hold the course');
+    assert(values[2] > 358 && values[6] < 1, 'Use the short path across north');
+    assert.equal(values[10], values[14], 'Sub-threshold drift must hold the course');
   } finally {
     north.close();
   }

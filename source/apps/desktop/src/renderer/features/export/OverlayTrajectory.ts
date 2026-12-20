@@ -3,7 +3,7 @@ import {exportSliceBounds, sampleInstruments, trailStart, trailStride} from "../
 import {sortedBound} from "../../shared/sortedBounds";
 import {TrajectoryBuffer} from "../../render-engine/buffers/TrajectoryBuffer";
 
-export const sample = (dataset: PointDataset, timestamp: number, speed = NaN) => {
+export const sample = (dataset: PointDataset, timestamp: number, speed = NaN, mapSpeed = 0) => {
   const trajectory = TrajectoryBuffer.fromPointDataset(dataset);
   const shared = trajectory.sample(timestamp);
   if (dataset.timelineTimestamps.length === 1) {
@@ -11,6 +11,7 @@ export const sample = (dataset: PointDataset, timestamp: number, speed = NaN) =>
       longitude: dataset.timelineCoordinates[0],
       latitude: dataset.timelineCoordinates[1],
       speed: 0,
+      mapSpeed: 0,
       altitude: dataset.timelineAltitudes[0],
       grade: Number.NaN,
       bearing: 0,
@@ -28,6 +29,7 @@ export const sample = (dataset: PointDataset, timestamp: number, speed = NaN) =>
     longitude: shared?.position[0] ?? dataset.timelineCoordinates[before * 2],
     latitude: shared?.position[1] ?? dataset.timelineCoordinates[before * 2 + 1],
     ...instruments,
+    mapSpeed,
     bearing: 0,
     course: 0,
   };

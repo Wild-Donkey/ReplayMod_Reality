@@ -41,5 +41,5 @@ export function frameMetricQuery(start: number, firstIndex: number, fps: number,
 }
 
 export function frameMetricStride(operation: TimelineMetricQuery["operation"]) {
-  return operation === "mapFrameMetrics" ? 3 : operation === "frameMetrics" ? 2 : 0;
+  return operation === "mapFrameMetrics" ? 4 : operation === "frameMetrics" ? 2 : 0;
 }

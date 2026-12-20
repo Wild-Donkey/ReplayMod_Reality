@@ -16,7 +16,7 @@ import { registerMapStyleChannels } from "../../render-engine/MapRenderChannels"
 interface SurfaceFrame {
   index?: number;
   timestamp: number;
-  value: OverlayValue;
+  value: OverlayValue & {mapSpeed: number};
   covered: boolean;
   trail: readonly {longitude: number; latitude: number; time: number}[];
 }
@@ -159,7 +159,7 @@ export function mountGpuOverlaySurface(root: HTMLElement) {
       if (settings.showMap && covered) {
         const mapStarted = performance.now();
         const center: [number, number] = [value.longitude, value.latitude];
-        const zoom = 16.8 - Math.min(value.speed, 140) / 42;
+        const zoom = 16.8 - Math.min(value.mapSpeed, 140) / 42;
         const initializing = previousView === undefined;
         const map = await prepareMap(center, zoom, value.course);
         if (initializing) recordMapStage("map-init", performance.now() - mapStarted);
@@ -305,7 +305,7 @@ export function mountGpuOverlaySurface(root: HTMLElement) {
         return false;
       }
       const timestamp = job.start + index * 1000 / job.fps;
-      const value = sample(trajectory, timestamp, metricBatch[offset]);
+      const value = sample(trajectory, timestamp, metricBatch[offset], job.snapshot.showMap ? metricBatch[offset + 3] : 0);
       if (job.snapshot.showMap) {
         value.course = metricBatch[offset + 2];
         value.bearing = (heading ? headingAt?.(timestamp - heading.start) : null) ?? value.course;
@@ -327,7 +327,7 @@ export function mountGpuOverlaySurface(root: HTMLElement) {
         );
         const sameMap = !showMap || (
           value.longitude === old.longitude && value.latitude === old.latitude &&
-          Math.min(value.speed, 140) === Math.min(old.speed, 140) &&
+          Math.min(value.mapSpeed, 140) === Math.min(old.mapSpeed, 140) &&
           value.bearing === old.bearing && value.course === old.course &&
           trail.length === previous.trail.length && trail.every((point, i) => {
             const before = previous.trail[i];

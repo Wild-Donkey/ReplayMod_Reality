@@ -1670,7 +1670,8 @@ void stream_composite(const wchar_t* source, const wchar_t* output, const wchar_
         const auto position = map_trail.position(map_timestamp);
         const double course = course_track.course(map_timestamp);
         compass = CompassFrame{ attitude.bearing(map_timestamp, course), course };
-        map_camera = { position.x, position.y, 16.8 - std::min(speed, 140.) / 42., course, 0. };
+        const double map_speed = map_trail.timeline.size() == 1 ? 0. : speed_metrics->map_speed(map_timestamp);
+        map_camera = { position.x, position.y, 16.8 - std::min(map_speed, 140.) / 42., course, 0. };
       }
       if (grid_stats) {
         const __time64_t timestamp = static_cast<__time64_t>(std::floor(map_timestamp / 1000.));
@@ -1799,7 +1800,9 @@ void stream_composite(const wchar_t* source, const wchar_t* output, const wchar_
         if (!std::isfinite(course) || !std::isfinite(heading))
           throw std::runtime_error("Invalid sampled map frame");
         const auto position = map_trail.position(map_timestamp);
-        map_camera = { position.x, position.y, 16.8 - std::min(speed, 140.) / 42., course, 0. };
+        const double map_speed = longitude == "pose" && speed_metrics
+            ? (map_trail.timeline.size() == 1 ? 0. : speed_metrics->map_speed(map_timestamp)) : speed;
+        map_camera = { position.x, position.y, 16.8 - std::min(map_speed, 140.) / 42., course, 0. };
         compass = CompassFrame{ heading, course };
         if (longitude == "pose" && map_altitudes) {
           std::string clock, extra;

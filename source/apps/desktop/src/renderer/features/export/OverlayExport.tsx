@@ -333,7 +333,7 @@ function OverlayExport({dataset, movementDataset, range, apiKey, mapLanguage, sc
 
   const updateNavigationMap = (dataset: PointDataset, timestamp: number, value: ReturnType<typeof sample>, useBasemap = true, moveCamera = true, renderTrail = true) => {
     const map = useBasemap ? navigationMapRef.current : null;
-    const zoom = 16.8 - Math.min(value.speed, 140) / 42;
+    const zoom = 16.8 - Math.min(value.mapSpeed, 140) / 42;
     if (moveCamera) {
       map?.jumpTo({center: [value.longitude, value.latitude], bearing: value.course, zoom});
       map?.triggerRepaint();
@@ -408,7 +408,7 @@ function OverlayExport({dataset, movementDataset, range, apiKey, mapLanguage, sc
       }
       const hud = nativeHudRef.current;
       const showTrail = scene.current.visibility.trajectory;
-      const zoom = 16.8 - Math.min(value.speed, 140) / 42;
+      const zoom = 16.8 - Math.min(value.mapSpeed, 140) / 42;
       if (hud && hudCanvasRef.current) {
         const {speed, altitude, grade, bearing, course} = value;
         hudCanvasRef.current.style.visibility = covered && hud.ready ? "visible" : "hidden";
@@ -853,7 +853,7 @@ function OverlayExport({dataset, movementDataset, range, apiKey, mapLanguage, sc
           if (!metricBatch) throw new Error("导出指标计算中断。");
         }
         const offset = (index - batchStart) * stride;
-        return {speed: metricBatch[offset], covered: metricBatch[offset + 1] === 1, course: settings.showMap ? metricBatch[offset + 2] : 0};
+        return {speed: metricBatch[offset], covered: metricBatch[offset + 1] === 1, course: settings.showMap ? metricBatch[offset + 2] : 0, mapSpeed: settings.showMap ? metricBatch[offset + 3] : 0};
       };
       try {
         if (!context || (atlas && !atlasContext)) throw new Error("无法创建导出画布。");
@@ -875,15 +875,15 @@ function OverlayExport({dataset, movementDataset, range, apiKey, mapLanguage, sc
           render: async work => {
             frameIndex = work.frame;
             const started = performance.now();
-            const {speed, covered, course} = await frameMetrics(work.frame);
-            const value = sample(exportDataset, work.timestamp, speed);
+            const {speed, covered, course, mapSpeed} = await frameMetrics(work.frame);
+            const value = sample(exportDataset, work.timestamp, speed, mapSpeed);
             let navigation = null, annotations = null;
             if (settings.showMap && covered) {
               value.course = course;
               value.bearing = headingAt(work.timestamp) ?? value.course;
               const map = navigationMapRef.current;
               if (!map) throw new Error("地图尚未就绪。");
-              const zoomSpeed = Math.min(value.speed, 140);
+              const zoomSpeed = Math.min(value.mapSpeed, 140);
               const sameView = capturedMap?.longitude === value.longitude && capturedMap.latitude === value.latitude
                 && capturedMap.course === value.course && capturedMap.zoomSpeed === zoomSpeed;
               updateNavigationMap(exportDataset, work.timestamp, value, true, !sameView);

@@ -18,6 +18,7 @@ public:
                     const TimelineMetrics* raw_cache = nullptr);
     ~TimelineMetrics();
     std::pair<double, bool> frame(double time);
+    double map_speed(double time);
     bool evaluate(std::istream& input, std::ostream& output, const LocationColumns* trajectory = nullptr);
 
 private:

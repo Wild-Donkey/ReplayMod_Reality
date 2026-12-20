@@ -40,7 +40,7 @@ async function probeStream(executable: string, source: string, overlay: ProbeOve
     const [longitude, latitude] = overlay.center;
     const renderFrame = (frame: number) => {
       const timestamp = 1000 * frame / 60;
-      const value = {longitude, latitude, bearing: frame * 3, course: 0, speed: 20, altitude: 40, grade: 0};
+      const value = {longitude, latitude, bearing: frame * 3, course: 0, speed: 20, mapSpeed: 20, altitude: 40, grade: 0};
       const trail = [{longitude, latitude: latitude - 0.0005, time: timestamp - 500}, {longitude, latitude, time: timestamp}];
       const data = {index: frame, timestamp, value, covered: true, trail};
       return `await window.replayGpuOverlay.draw(${JSON.stringify(data)})`;

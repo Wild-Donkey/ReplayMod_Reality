@@ -154,6 +154,19 @@ TimelineMetrics::TimelineMetrics(const LocationColumns& footprint, const std::ve
 
 TimelineMetrics::~TimelineMetrics() = default;
 
+double TimelineMetrics::map_speed(double time) {
+    if (!std::isfinite(time)) return 0;
+    const auto [start, end] = state->processed_bounds;
+    const auto grid_speed = [&](double tick) {
+        auto& samples = tick >= start && tick <= end ? state->processed : *state->raw;
+        const auto speed = samples.grid_speed(tick);
+        return std::isfinite(speed) ? speed : 0.;
+    };
+    const auto lower = std::floor(time / speed_sample_ms) * speed_sample_ms;
+    const auto from = grid_speed(lower), to = grid_speed(lower + speed_sample_ms);
+    return from + (to - from) * (time - lower) / speed_sample_ms;
+}
+
 std::pair<double, bool> TimelineMetrics::frame(double time) {
     const auto [start, end] = state->processed_bounds;
     const bool active = std::isfinite(start) && time >= start && time <= end;
@@ -179,7 +192,7 @@ bool TimelineMetrics::evaluate(std::istream& input, std::ostream& output, const 
         std::vector<double> times(static_cast<std::size_t>(count));
         if (!read(input, times)) return false;
         std::vector<double> result;
-        // Opcode 7 appends the map course without changing the existing pair protocol.
+        // Map frames append course and continuous camera speed.
         if (operation == 7 && !state->rotation) {
             if (!trajectory) return false;
             state->rotation.emplace(trajectory->timestamps.size(), [trajectory](std::size_t i) {
@@ -187,13 +200,16 @@ bool TimelineMetrics::evaluate(std::istream& input, std::ostream& output, const 
                 return Point{trajectory->coordinates[2 * i], trajectory->coordinates[2 * i + 1], trajectory->timestamps[i]};
             }, raw.times);
         }
-        result.reserve(times.size() * static_cast<std::size_t>(operation - 4));
+        result.reserve(times.size() * static_cast<std::size_t>(operation == 7 ? 4 : operation - 4));
         for (const auto time : times) {
             if (operation >= 6) {
                 const auto [speed, covered] = frame(time);
                 result.push_back(speed);
                 result.push_back(covered);
-                if (operation == 7) result.push_back(state->rotation->at(time));
+                if (operation == 7) {
+                    result.push_back(state->rotation->at(time));
+                    result.push_back(map_speed(time));
+                }
             } else {
                 const auto in_processed = std::isfinite(processed_start) && time >= processed_start && time <= processed_end;
                 result.push_back(!in_processed || processed.has_coverage(time));
