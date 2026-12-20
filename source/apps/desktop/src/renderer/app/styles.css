@@ -2128,11 +2128,6 @@ h2.section-label {
   outline-offset: 2px;
 }
 
-.elevation-range-empty {
-  color: #888;
-  font-size: 9px;
-}
-
 .flight-panel .flight-hint {
   margin: 4px 0 8px;
   color: var(--gray);

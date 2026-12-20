@@ -18,5 +18,6 @@ for(const text of ['123','1,494 m','120','830 m'])assert(html.includes(text));
 assert(!html.includes('9,000 m')&&!html.includes('11,000 m'),'fixed global ticks are gone');
 assert.equal((html.match(/<canvas/g)||[]).length,2,'both legends use floating-point colour canvases');
 const landOnly=renderToStaticMarkup(React.createElement(legend.exports.TerrainLegend,{appearance:{land:[4500,4500],depth:null,black:4300,white:4700,headroom:1}}));
-assert(landOnly.includes('4,500 m')&&landOnly.includes('当前视野无水域'));
-console.log('Display UI passed: disabled HDR switch, checked state, dynamic land/depth ticks, floating-point legends and absent-water indication.');
+assert(landOnly.includes('4,500 m')&&!landOnly.includes('<span>海深</span>'));
+assert.equal(renderToStaticMarkup(React.createElement(legend.exports.TerrainLegend,{appearance:null})), '');
+console.log('Display UI passed: disabled HDR switch, checked state, dynamic land/depth ticks, floating-point legends and hidden empty rows.');
