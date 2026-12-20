@@ -6,14 +6,17 @@ import type { OrientationSample } from "./types";
 export const extractDjiOrientation = async (
   inputPath: string,
   exiftoolPath = "exiftool",
+  durationSeconds: number | null = null,
 ): Promise<OrientationSample[]> => {
   const windows = process.platform === "win32";
+  // ExifTool scans the full telemetry track before writing JSON.
+  const timeout = Math.max(120_000, Math.ceil((durationSeconds ?? 0) * 100));
   const job = runChild(exiftoolPath, [
-    "-ee", "-j", "-G3:1", "-n", "-api", "LargeFileSupport=1",
+    "-ee", "-j", "-G3:1", "-n", "-api", "LargeFileSupport=1", "-api", "IgnoreTags=all",
     "-Quaternion1", "-Quaternion2", "-Quaternion3", "-Quaternion4",
     "-SampleTime", "-SampleDuration",
     ...(windows ? ["-charset", "filename=UTF8", "-@", "-"] : [inputPath]),
-  ], { maxBuffer: 64 * 1024 * 1024, timeout: 120_000 });
+  ], { maxBuffer: 128 * 1024 * 1024, timeout });
   if (windows && job.child.stdin) {
     // ExifTool's Windows launcher accepts Unicode filenames via a UTF-8 argfile.
     job.child.stdin.on("error", () => { /* The tracked process reports launch and exit errors. */ });

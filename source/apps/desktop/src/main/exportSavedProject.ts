@@ -93,7 +93,7 @@ export async function exportSavedProject(sourceRoot: string, destination: string
     const orientationKey = createHash("sha256").update(`dji-orientation-v1:${revision}`).digest("hex");
     const orientation = source && (source.isLikelyDji || source.djiMetadataTrackIndexes.length)
       ? await cache.read<OrientationSample[]>("snapshots", orientationKey).catch(() => null)
-        ?? await extractDjiOrientation(source.sourcePath, exiftool) : [];
+        ?? await extractDjiOrientation(source.sourcePath, exiftool, source.durationSeconds) : [];
     const columns = orientationHeadingColumns(orientation);
     let fitted = dataset;
     const fitDuration = source?.durationSeconds;

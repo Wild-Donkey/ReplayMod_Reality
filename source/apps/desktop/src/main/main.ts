@@ -1464,14 +1464,21 @@ function getMediaOrientation(source: MediaSource, revision: string): Promise<Ori
       ...roots.map(root => path.join(root, ".tools", "exiftool", name)),
     ]);
     if (shutdown.isQuitting()) return [];
-    const samples = await extractDjiOrientation(source.sourcePath, executable ?? name);
+    const samples = await extractDjiOrientation(source.sourcePath, executable ?? name, source.durationSeconds);
     if (!shutdown.isQuitting()) await resources.write("snapshots", key, samples).catch(console.warn);
     return samples;
-  })();
+  })().catch((error: unknown) => {
+    if (!shutdown.isQuitting()) {
+      const failure = error as NodeJS.ErrnoException & {signal?: NodeJS.Signals};
+      console.warn(`[media] DJI orientation unavailable for ${source.sourceName}`,
+        failure?.signal ?? failure?.code ?? failure?.message ?? String(error));
+    }
+    return [];
+  });
   mediaOrientation.set(revision, pending);
-  void pending.finally(() => {
+  void pending.then(() => {
     if (mediaOrientation.get(revision) === pending) mediaOrientation.delete(revision);
-  }).catch(() => {});
+  });
   return pending;
 }
 
@@ -1480,7 +1487,7 @@ async function waitMediaOrientation(source: MediaSource, revision: string, signa
   let cancel: () => void = () => {};
   const aborted = new Promise<OrientationSample[]>(resolve => { cancel = () => resolve([]); });
   signal.addEventListener("abort", cancel, {once: true});
-  try { return await Promise.race([getMediaOrientation(source, revision).catch(() => []), aborted]); }
+  try { return await Promise.race([getMediaOrientation(source, revision), aborted]); }
   finally { signal.removeEventListener("abort", cancel); }
 }
 
@@ -1519,7 +1526,7 @@ ipcMain.handle("cache:media", async () => {
   const restored = await probeAlignedMedia(source.sourcePath);
   source = restored.source;
   openedMediaPaths.add(source.sourcePath);
-  void getMediaOrientation(source, restored.revision).catch(console.warn);
+  void getMediaOrientation(source, restored.revision);
   return source;
 });
 
@@ -1534,7 +1541,7 @@ ipcMain.handle(OPEN_MEDIA_CHANNEL, async (): Promise<MediaSource | null> => {
   if (result.canceled || !selectedFilePath) return null;
   openedMediaPaths.add(selectedFilePath);
   const {source, revision} = await probeAlignedMedia(selectedFilePath);
-  void getMediaOrientation(source, revision).catch(console.warn);
+  void getMediaOrientation(source, revision);
   updateUserArchive(current=>({...current,lastMedia:source}));
   return source;
 });
@@ -1628,7 +1635,7 @@ const gpsJobs = new LatestJobQueue<GpsJob>(async (
           Number.isFinite(point.timeSeconds) ? Math.max(latest, point.timeSeconds) : latest, start)
       : start + source.durationSeconds;
     const key = "points" in request && request.offsetSeconds === 0
-      ? createHash("sha256").update(JSON.stringify(["motion-gps-native-v8", rate, revision, start, end, request.points])).digest("hex")
+      ? createHash("sha256").update(JSON.stringify(["motion-gps-native-v9", rate, revision, start, end, request.points])).digest("hex")
       : null;
     if (key) {
       const cached = await resources.read<PackedMotionGpsResult>("snapshots", key);
