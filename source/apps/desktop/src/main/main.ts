@@ -2442,6 +2442,31 @@ async function runAstronomyPixelProbe(window: BrowserWindow) {
       await new Promise(resolve => setTimeout(resolve, 45));
     }
   })()`);
+  await window.webContents.executeJavaScript(`(async () => {
+    const canvas = document.querySelector('canvas.native-astronomy-canvas');
+    const target = document.querySelector('.astronomy-basemap .maplibregl-canvas');
+    const mouse = (type, dx, buttons) => target.dispatchEvent(new MouseEvent(type, {
+      bubbles: true, button: 0, buttons, clientX: ${point.x} + dx, clientY: ${point.y},
+    }));
+    const until = async (ready, message) => {
+      const deadline = performance.now() + 10000;
+      while (!ready()) {
+        if (performance.now() >= deadline) throw new Error(message);
+        await new Promise(resolve => requestAnimationFrame(resolve));
+      }
+    };
+    const offset = () => new DOMMatrix(canvas.style.transform || undefined).transformPoint({x: ${point.x}, y: ${point.y}}).x;
+    const before = offset();
+    mouse('mousedown', 0, 1);
+    try {
+      mouse('mousemove', 60, 1);
+      await until(() => offset() - before > 30,
+        'Astronomy canvas did not follow the drag');
+    } finally {
+      mouse('mouseup', 60, 0);
+    }
+    await until(() => canvas.style.transform === '', 'Astronomy canvas did not repaint at the final camera');
+  })()`);
 }
 
 async function runMainMapProbe() {

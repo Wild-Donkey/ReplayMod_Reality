@@ -6,6 +6,7 @@ import type {ReplayScene} from "../../render-engine/ReplayScene";
 import type {LayerVisibility} from "../../render-engine/LayerVisibility";
 import {loadMapBytes} from "../../shared/mapResource";
 import {cacheAstronomyTile, renderAstronomyFrame, renderAstronomyWaterMask, renderTwilightMask} from "../map/terrainTileClient";
+import {captureViewport, reprojectViewport} from "../map/ViewportReprojection";
 import {daylightDisplayZones, twilightBands, type AstronomyMapState} from "./astronomy";
 import {projectAstronomyDirections, projectWaterRings, sampleAstronomyViewport, twilightThresholds} from "./AstronomyOverlay";
 import {defaultLightPollutionExposure, lightPollutionGrayRamp, lightPollutionZoneCode, tilePalette} from "./lightPollution";
@@ -49,6 +50,7 @@ export function NativeAstronomyOverlay({map, state, scene, onExposure}: {
     let pending = false;
     let dirty = true;
     let cameraRevision = 0;
+    let presentedViewport: ReturnType<typeof captureViewport> | undefined;
     let waterRevision = 0;
     let grid: {revision: number; value: ReturnType<typeof sampleAstronomyViewport>} | undefined;
     let water: {revision: number; pixels: Uint8Array<ArrayBuffer>; present: boolean} | undefined;
@@ -66,7 +68,7 @@ export function NativeAstronomyOverlay({map, state, scene, onExposure}: {
     onExposure(exposure);
 
     const schedule = () => {
-      if (!animation && !signal.aborted) animation = requestAnimationFrame(update);
+      if (!animation && !signal.aborted && (!presentedViewport || !map.isMoving())) animation = requestAnimationFrame(update);
     };
     const invalidate = () => { dirty = true; schedule(); };
 
@@ -102,9 +104,17 @@ export function NativeAstronomyOverlay({map, state, scene, onExposure}: {
       for (const key of wanted.keys()) if (loaded.delete(key)) loaded.add(key);
       fetchNextTiles();
     };
+    const paintCamera = () => {
+      if (presentedViewport) canvas.style.transform = reprojectViewport(map.transform, presentedViewport);
+    };
     const invalidateCamera = () => {
+      paintCamera();
       cameraRevision++;
       waterRevision++;
+      invalidate();
+    };
+    const settleCamera = () => {
+      updateTiles();
       invalidate();
     };
     const updateWater = (event: {sourceId?: string}) => {
@@ -125,6 +135,7 @@ export function NativeAstronomyOverlay({map, state, scene, onExposure}: {
       const scale = Math.min(1, 4096 / Math.max(viewWidth, viewHeight));
       const width = Math.max(1, Math.floor(viewWidth * scale)), height = Math.max(1, Math.floor(viewHeight * scale));
       const revision = cameraRevision, waterAt = waterRevision;
+      const frameViewport = captureViewport(map.transform);
       const state = latest.current;
       const zoom = Math.min(lightPollutionMaxZoom, Math.max(0, Math.round(map.getZoom() - 1)));
       if (grid?.revision !== revision) grid = {revision, value: sampleAstronomyViewport(map, viewWidth, viewHeight, true)};
@@ -149,10 +160,15 @@ export function NativeAstronomyOverlay({map, state, scene, onExposure}: {
         projection ? projection.origin.y * height / viewHeight : -1);
       const result = await renderAstronomyFrame({kind: "astronomy-frame", width, height, columns, rows, zoom, layout,
         grid: mercator!, ramp: lightPollutionGrayRamp(presented), zones, twilight: twilightPixels, water: waterPixels, rays}, signal);
+      if (presentedViewport && (revision !== cameraRevision || map.isMoving())) return;
       if (signal.aborted || width !== Math.floor(container.clientWidth * scale) || height !== Math.floor(container.clientHeight * scale)) return;
       if (canvas!.width !== width) canvas!.width = width;
       if (canvas!.height !== height) canvas!.height = height;
       context!.putImageData(new ImageData(result.pixels, width, height), 0, 0);
+      presentedViewport = frameViewport;
+      canvas!.style.width = `${viewWidth}px`;
+      canvas!.style.height = `${viewHeight}px`;
+      canvas!.style.transform = revision === cameraRevision ? "" : reprojectViewport(map.transform, frameViewport);
       setFailed(false);
       canvas!.dataset.astronomyFrame = "ready";
       canvas!.dataset.atlasReady = String(loaded.size !== 0);
@@ -164,7 +180,7 @@ export function NativeAstronomyOverlay({map, state, scene, onExposure}: {
 
     function update(now: number) {
       animation = 0;
-      if (signal.aborted || pending) return;
+      if (signal.aborted || pending || (presentedViewport && map.isMoving())) return;
       exposure += (target - exposure) * (1 - Math.exp(-Math.min(50, Math.max(0, now - lastAnimation)) / 350));
       lastAnimation = now;
       if (Math.abs(target - exposure) < .01) exposure = target;
@@ -192,7 +208,7 @@ export function NativeAstronomyOverlay({map, state, scene, onExposure}: {
     }
     repaint.current = invalidate;
     map.on("move", invalidateCamera);
-    map.on("moveend", updateTiles);
+    map.on("moveend", settleCamera);
     map.on("resize", invalidateCamera);
     map.on("resize", updateTiles);
     map.on("sourcedata", updateWater);
@@ -208,10 +224,11 @@ export function NativeAstronomyOverlay({map, state, scene, onExposure}: {
       releaseScene();
       resize.disconnect();
       map.off("move", invalidateCamera);
-      map.off("moveend", updateTiles);
+      map.off("moveend", settleCamera);
       map.off("resize", invalidateCamera);
       map.off("resize", updateTiles);
       map.off("sourcedata", updateWater);
+      canvas.style.transform = canvas.style.width = canvas.style.height = "";
       delete container.dataset.twilightReady;
       delete container.dataset.astronomyWaterReady;
     };
@@ -223,7 +240,7 @@ export function NativeAstronomyOverlay({map, state, scene, onExposure}: {
   }, [state]);
 
   return <>
-    <canvas className="map-container native-astronomy-canvas" ref={surface} aria-hidden="true"/>
+    <canvas className="map-container native-astronomy-canvas" ref={surface} style={{transformOrigin: "0 0"}} aria-hidden="true"/>
     {failed && <div className="map-message map-error" role="status">C++ 天文叠层暂不可用。</div>}
   </>;
 }

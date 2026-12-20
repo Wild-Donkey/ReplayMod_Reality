@@ -9,6 +9,8 @@ import {getHDRState, watchDisplayHDR} from "../../shared/displayHDR";
 import {nativeTerrainDefaults} from "../../../shared/nativeMapStyle";
 import type {InteractiveMapCamera, NativeTerrainLegendData, NativeTerrainPaint, NativeTerrainRamp} from "../../../shared/interactiveFrame";
 
+import {captureViewport, reprojectViewport} from "./ViewportReprojection";
+
 const emptyAnnotations = {type: "FeatureCollection" as const, features: []};
 const emptyCoordinates = new Float64Array();
 const useCoarseFootprint = (footprint: ReplayScene["current"]["footprint"]) =>
@@ -16,18 +18,6 @@ const useCoarseFootprint = (footprint: ReplayScene["current"]["footprint"]) =>
 const basemapChanged = (before: ReplayScene["current"]["visibility"], after: ReplayScene["current"]["visibility"]) =>
   before.roads !== after.roads || before.buildings !== after.buildings || before.elevation !== after.elevation;
 const photoGeometry = new WeakMap<PhotoPoints, Feature<Geometry>>();
-// Project the flat Mercator plane into CSS pixels, retaining the perspective divide.
-function mercatorToPixels(transform: GLMap["transform"]) {
-  const m = transform.getProjectionDataForCustomLayer(false).mainMatrix;
-  const pixelX = transform.width / 2, pixelY = transform.height / 2;
-  return new DOMMatrix([
-    pixelX * (m[0] + m[3]), pixelY * (m[3] - m[1]), 0, m[3],
-    pixelX * (m[4] + m[7]), pixelY * (m[7] - m[5]), 0, m[7],
-    0, 0, 1, 0,
-    pixelX * (m[12] + m[15]), pixelY * (m[15] - m[13]), 0, m[15],
-  ]);
-}
-
 const featuresChanged = (before: ReplayScene["current"], after: ReplayScene["current"]) =>
   before.annotationGeometry !== after.annotationGeometry || before.photos !== after.photos ||
   before.visibility.annotations !== after.visibility.annotations || before.visibility.trajectory !== after.visibility.trajectory;
@@ -68,13 +58,10 @@ export function attachNativeViewport(map: GLMap, canvas: HTMLCanvasElement, scen
   let timeout: ReturnType<typeof setTimeout> | undefined;
   let resize: ReturnType<typeof setTimeout> | undefined;
   const hdrCanvas = canvas.nextElementSibling as HTMLCanvasElement | null;
-  let presented: {longitude: number; projection: DOMMatrix} | undefined;
+  let presented: ReturnType<typeof captureViewport> | undefined;
   const paintCamera = () => {
     if (!presented) return;
-    // Use the nearest wrapped world when the input camera crosses the antimeridian.
-    const worldOffset = Math.round((map.getCenter().lng - presented.longitude) / 360);
-    const matrix = mercatorToPixels(map.transform).translateSelf(worldOffset, 0).multiplySelf(presented.projection);
-    canvas.style.transform = matrix.toString();
+    canvas.style.transform = reprojectViewport(map.transform, presented);
     if (hdrCanvas) hdrCanvas.style.transform = canvas.style.transform;
   };
   let previous = scene.current;
@@ -151,7 +138,7 @@ export function attachNativeViewport(map: GLMap, canvas: HTMLCanvasElement, scen
     transform.setBearing(bearing);
     transform.setPitch(pitch);
     // Always reproject from the delivered frame's camera to avoid accumulating drift.
-    presented = {longitude: lng, projection: mercatorToPixels(transform).inverse()};
+    presented = captureViewport(transform);
     for (const surface of hdrCanvas ? [canvas, hdrCanvas] : [canvas]) {
       surface.style.width = `${width}px`;
       surface.style.height = `${height}px`;
