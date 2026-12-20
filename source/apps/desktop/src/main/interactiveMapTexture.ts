@@ -35,7 +35,9 @@ export function openInteractiveMapTexture(options: TextureTarget & MapTextureInp
     setBasemapVisibility(layers: string) { stream.updateFeatures("basemap-visibility", layers, lastCamera); },
     selectTransit() { stream.updateFeatures("select-transit", "1", lastCamera); },
     meterTerrain() { stream.updateFeatures("meter-terrain", "1", lastCamera); },
-    setHdrHeadroom(headroom: number) { stream.updateFeatures("hdr-headroom", String(headroom), lastCamera); },
+    setHdrHeadroom(headroom: number) {
+      if (process.platform === "win32") stream.updateFeatures("hdr-headroom", String(headroom), lastCamera);
+    },
     close: stream.close,
   };
 }
@@ -46,7 +48,8 @@ export function openInteractiveTexture(options: TextureTarget, map?: MapTextureI
   const {port1, port2} = new MessageChannelMain();
   target.postMessage("native-map:textures", canvasId, [port2]);
   const macPixels = process.platform === "darwin" && Boolean(map);
-  const args = macPixels && map ? ["--interactive-map", String(map.width), String(map.height), String(map.scale), String(displayPid)]
+  const args = macPixels && map ? ["--interactive-map", String(map.width), String(map.height), String(map.scale),
+    ...(map.preview ? ["preview"] : [])]
     : map ? ["--interactive-map", String(map.width), String(map.height), String(map.scale), String(displayPid),
     ...(map.hdrHeadroom ? ["hdr", String(map.hdrHeadroom)] : map.preview ? ["preview"] : [])]
     : ["--interactive-hud", String(displayPid)];
@@ -105,7 +108,7 @@ export function openInteractiveTexture(options: TextureTarget, map?: MapTextureI
     clearTimeout(acknowledge);
     acknowledge = undefined;
     leased.delete(frame);
-    child.stdin.write(`release ${frame}\n`);
+    if (!macPixels) child.stdin.write(`release ${frame}\n`);
     if (closed && !leased.size && !polling) closeTransport();
     else schedule();
   };

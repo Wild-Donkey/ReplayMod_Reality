@@ -18,9 +18,11 @@ export interface FootprintLodView {
   east: number;
   south: number;
   north: number;
+  nativePaths?: boolean;
 }
 
 export interface FootprintLodResult {
   lod: FootprintLod;
   coordinates?: Float64Array;
+  paths?: [number, number][][];
 }

@@ -280,6 +280,18 @@ async function checkDatasetService(executable) {
     assert.deepEqual(range, [0,21]);
     assert.deepEqual(Array.from(counts), [10,11]);
     assert.ok(['points','line','coarse'].includes(lod.lod));
+    const pathView = {previous: 'points', zoom: 20, latitude: 30, diameter: 4,
+      west: 119, east: 121, south: 29, north: 31, nativePaths: true};
+    const excluded = [[start * 1000, (start + 1) * 1000]];
+    const nativePath = await service.footprint(id, pathView, excluded);
+    assert.equal(nativePath.lod, 'line');
+    assert.equal(nativePath.paths.length, 1);
+    assert.equal(nativePath.paths[0].length, 19);
+    assert.deepEqual(nativePath.paths[0][0], [120.0002, 30]);
+    assert.deepEqual(await service.footprint(id, pathView, excluded), nativePath);
+    const changedPath = await service.footprint(id, pathView, [[start * 1000, (start + 2) * 1000]]);
+    assert.equal(changedPath.paths[0].length, 18);
+
 
     const progress = [];
     const motion = await service.fit(id, start + 3, start + 7, 5, [], new AbortController().signal,

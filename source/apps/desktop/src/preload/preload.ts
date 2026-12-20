@@ -208,6 +208,7 @@ export interface DesktopBridge {
   nativeRenderingRequired: boolean;
   nativeMainMapRequired: boolean;
   nativeMainMap: boolean;
+  nativePreviewMap: boolean;
   nativeMapExportAvailable: boolean;
   softwareNativeMapExportAvailable: boolean;
   amfNativeMapExportAvailable: boolean;
@@ -324,6 +325,7 @@ const bridge: DesktopBridge = Object.freeze({
   nativeRenderingRequired: bootstrap.nativeRenderingRequired === true,
   nativeMainMapRequired: bootstrap.nativeMainMapRequired === true,
   nativeMainMap: bootstrap.nativeMainMap === true,
+  nativePreviewMap: bootstrap.nativePreviewMap === true,
   nativeMapExportAvailable: bootstrap.nativeMapExportAvailable === true,
   softwareNativeMapExportAvailable: bootstrap.softwareNativeMapExportAvailable === true,
   amfNativeMapExportAvailable: bootstrap.amfNativeMapExportAvailable === true,

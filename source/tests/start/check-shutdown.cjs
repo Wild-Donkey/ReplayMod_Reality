@@ -361,6 +361,29 @@ async function check(mode) {
         `), 20000);
         assert(tree(processes(), npm.pid).some(row => row.command.includes('interactive-map-mac --interactive-map')),
           'Expected the C++ map subprocess');
+        const preview = `(async () => {
+          const bridge = window.replaymod;
+          const canvas = document.createElement('canvas');
+          canvas.id = 'replay-map-preview-fixture';
+          document.body.append(canvas);
+          try {
+            if (!bridge.nativePreviewMap || !await bridge.openNativeMap(canvas.id, 64, 64,
+              {roads: false, buildings: false, elevation: false}, {type: 'FeatureCollection', features: []}, true)) return false;
+            const frame = new Promise((resolve, reject) => {
+              canvas.addEventListener('native-map-frame', resolve, {once: true});
+              canvas.addEventListener('native-map-failed', () => reject(new Error('Native preview map failed')), {once: true});
+            });
+            bridge.moveNativeMap(canvas.id, [121, 31, 14, 0, 0]);
+            await frame;
+            return canvas.width === 64 && canvas.height === 64 && canvas.dataset.frameCamera?.startsWith('121 31 ');
+          } finally {
+            bridge.closeNativeMap(canvas.id);
+            canvas.remove();
+          }
+        })()`;
+        assert.equal(await evaluate(url, `
+          ${electron}.BrowserWindow.getAllWindows()[0].webContents.executeJavaScript(${JSON.stringify(preview)})
+        `, 15000), true, 'Expected C++ preview map pixels in Electron');
       }
       const imported = await evaluate(url, `
         ${electron}.BrowserWindow.getAllWindows()[0].webContents.executeJavaScript(

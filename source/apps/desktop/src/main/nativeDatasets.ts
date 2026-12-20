@@ -121,16 +121,35 @@ export class NativeDatasets {
   }
 
   async footprint(id: number, view: FootprintLodView, excluded: readonly (readonly [number, number])[] = []): Promise<FootprintLodResult> {
-    const {previous, zoom, latitude, diameter, west, east, south, north} = view;
+    const {previous, zoom, latitude, diameter, west, east, south, north, nativePaths} = view;
     const values = this.columns(await this.request(Operation.Footprint, id, [
       Float64Array.of(footprintLodModes.indexOf(previous), zoom, latitude, diameter, west, east, south, north, excluded.length),
       Float64Array.from(excluded.flat()),
+      Float64Array.of(nativePaths ? 1 : 0),
     ]), 2);
     const lod = footprintLodModes[values[0]];
-    if (!lod || values[1] !== values.length - 2 || values[1] % 2 !== 0 || (lod === "line" && values[1] !== 0)) {
-      throw new Error("Invalid native footprint result");
+    const invalid = () => new Error("Invalid native footprint result");
+    if (!lod || values[1] !== values.length - 2) throw invalid();
+    if (lod !== "line") {
+      if (values[1] % 2 !== 0) throw invalid();
+      return {lod, coordinates: values.subarray(2)};
     }
-    return lod !== "line" ? {lod, coordinates: values.subarray(2)} : {lod};
+    if (!nativePaths) {
+      if (values[1] !== 0) throw invalid();
+      return {lod};
+    }
+    const paths: [number, number][][] = [];
+    for (let offset = 2; offset < values.length;) {
+      const count = values[offset++];
+      if (!Number.isSafeInteger(count) || count < 2 || offset + count * 2 > values.length) throw invalid();
+      const path: [number, number][] = [];
+      for (let i = 0; i < count; i++) {
+        path.push([values[offset], values[offset + 1]]);
+        offset += 2;
+      }
+      paths.push(path);
+    }
+    return {lod, paths};
   }
 
   hasOrientation(revision: string) {

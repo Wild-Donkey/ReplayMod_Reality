@@ -55,6 +55,54 @@ void visit_anchors(const std::vector<double>& coordinates, const std::vector<dou
     }
 }
 
+constexpr std::size_t native_point_limit = 80'000;
+
+// Each visible path is stored as its point count followed by longitude/latitude pairs.
+bool viewport_paths(std::vector<double>& packed, const std::vector<double>& coordinates,
+                    const std::vector<double>& times, double west, double east, double south, double north) {
+    const auto span = east - west;
+    const auto center = west + span / 2;
+    const auto half_width = span * .7;
+    const auto latitude_margin = (north - south) * .2;
+    const auto adjacent = [&](std::size_t i) { return times[i] - times[i - 1] <= recording_gap; };
+    const auto point = [&](std::size_t index) {
+        auto lng = coordinates[index * 2], lat = coordinates[index * 2 + 1];
+        if (index > 0 && index + 1 < times.size() && adjacent(index) && adjacent(index + 1)) {
+            lng = coordinates[2 * (index - 1)] * .25 + lng * .5 + coordinates[2 * (index + 1)] * .25;
+            lat = coordinates[2 * (index - 1) + 1] * .25 + lat * .5 + coordinates[2 * (index + 1) + 1] * .25;
+        }
+        return std::array<double, 2>{lng, lat};
+    };
+    if (times.empty()) return true;
+    auto left = point(0);
+    std::size_t path_header = 0, count = 0;
+    bool continuing = false;
+    double previous_shift = 0;
+    for (std::size_t i = 1; i < times.size(); ++i) {
+        const auto right = point(i);
+        const auto shift = 360 * std::floor((center - (left[0] + right[0]) / 2) / 360 + .5);
+        if (!adjacent(i) || std::max(left[1], right[1]) < south - latitude_margin ||
+            std::min(left[1], right[1]) > north + latitude_margin ||
+            (half_width < 180 && (std::max(left[0], right[0]) + shift < center - half_width ||
+                                 std::min(left[0], right[0]) + shift > center + half_width))) {
+            continuing = false;
+        } else {
+            if (!continuing || shift != previous_shift) {
+                path_header = packed.size();
+                packed.insert(packed.end(), {1, left[0] + shift, left[1]});
+                ++count;
+            }
+            packed.insert(packed.end(), {right[0] + shift, right[1]});
+            ++packed[path_header];
+            if (++count > native_point_limit) return false;
+            continuing = true;
+            previous_shift = shift;
+        }
+        left = right;
+    }
+    return true;
+}
+
 Lod select_lod(Lod current, double median, double diameter) {
     if (median >= diameter) return line;
     if (median <= 0.45 * diameter) return coarse;
@@ -66,7 +114,7 @@ Lod select_lod(Lod current, double median, double diameter) {
 }
 
 bool evaluate_footprint_lod(std::ostream& output, const std::vector<double>& coordinates, const std::vector<double>& times,
-              const std::array<double, 8>& query) {
+              const std::array<double, 8>& query, bool include_paths) {
     const double current = query[0], zoom = query[1], latitude = query[2], diameter = query[3];
     const double west = query[4], east = query[5], south = query[6], north = query[7];
     if (!std::all_of(query.begin(), query.end(), [](double value) { return std::isfinite(value); })
@@ -101,6 +149,14 @@ bool evaluate_footprint_lod(std::ostream& output, const std::vector<double>& coo
         lod = select_lod(lod, median, diameter);
     }
     std::vector<double> kept;
+    if (lod == line && include_paths) {
+        if (viewport_paths(kept, coordinates, times, west, wrapped_east, south, north)) {
+            const double response[] = {static_cast<double>(lod), static_cast<double>(kept.size())};
+            return write_doubles(output, response, 2) && write_doubles(output, kept.data(), kept.size());
+        }
+        kept.clear();
+        lod = points;
+    }
     if (lod == coarse) {
         visit_anchors(coordinates, times, std::max(1.2, diameter * 0.75) * metres_per_pixel,
                       [&](std::size_t index, std::size_t) {
@@ -118,6 +174,15 @@ bool evaluate_footprint_lod(std::ostream& output, const std::vector<double>& coo
             kept.push_back(longitude);
             kept.push_back(latitude);
         }
+    }
+    const auto count = kept.size() / 2;
+    if (include_paths && count > native_point_limit) {
+        for (std::size_t i = 0; i < native_point_limit; ++i) {
+            const auto source = i * count / native_point_limit;
+            kept[i * 2] = kept[source * 2];
+            kept[i * 2 + 1] = kept[source * 2 + 1];
+        }
+        kept.resize(native_point_limit * 2);
     }
     const double response[] = {static_cast<double>(lod), static_cast<double>(kept.size())};
     return write_doubles(output, response, 2) && write_doubles(output, kept.data(), kept.size());

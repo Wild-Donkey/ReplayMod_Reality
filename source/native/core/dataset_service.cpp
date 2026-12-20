@@ -58,6 +58,9 @@ struct Dataset {
     mutable std::unique_ptr<TimelineMetrics> metrics;
     mutable FlightGround ground;
     std::shared_ptr<RawTimelineCache> raw_timeline;
+    // Only the footprint worker reads and updates this view of the raw columns.
+    mutable std::vector<std::array<double, 2>> footprint_exclusions;
+    mutable LocationColumns filtered_footprint;
 };
 
 bool write_export_slice(const Dataset& dataset, std::istream& input, std::ostream& output) {
@@ -256,22 +259,32 @@ private:
                 if (!read(input, range) || !std::isfinite(range[0]) || !std::isfinite(range[1]) ||
                     range[1] < range[0]) return "Invalid footprint interval";
             }
-            if (excluded.empty()) return evaluate_footprint_lod(output, raw.coordinates, raw.timestamps, query)
-                ? nullptr : "Invalid footprint viewport";
-            std::sort(excluded.begin(), excluded.end());
-            LocationColumns filtered;
-            filtered.timestamps.reserve(raw.timestamps.size());
-            filtered.coordinates.reserve(raw.coordinates.size());
-            auto interval = excluded.begin();
-            for (std::size_t i = 0; i < raw.timestamps.size(); ++i) {
-                const auto time = raw.timestamps[i];
-                while (interval != excluded.end() && time > (*interval)[1]) ++interval;
-                if (interval != excluded.end() && time >= (*interval)[0] && time <= (*interval)[1]) continue;
-                filtered.timestamps.push_back(time);
-                filtered.coordinates.push_back(raw.coordinates[2 * i]);
-                filtered.coordinates.push_back(raw.coordinates[2 * i + 1]);
+            std::array<double, 1> paths{};
+            if (input.peek() != std::char_traits<char>::eof() &&
+                (!read(input, paths) || (paths[0] != 0 && paths[0] != 1))) return "Invalid footprint geometry flag";
+            const auto* columns = &raw;
+            if (!excluded.empty()) {
+                if (excluded != source->footprint_exclusions) {
+                    const auto original = excluded;
+                    std::sort(excluded.begin(), excluded.end());
+                    LocationColumns filtered;
+                    filtered.timestamps.reserve(raw.timestamps.size());
+                    filtered.coordinates.reserve(raw.coordinates.size());
+                    auto interval = excluded.begin();
+                    for (std::size_t i = 0; i < raw.timestamps.size(); ++i) {
+                        const auto time = raw.timestamps[i];
+                        while (interval != excluded.end() && time > (*interval)[1]) ++interval;
+                        if (interval != excluded.end() && time >= (*interval)[0] && time <= (*interval)[1]) continue;
+                        filtered.timestamps.push_back(time);
+                        filtered.coordinates.push_back(raw.coordinates[2 * i]);
+                        filtered.coordinates.push_back(raw.coordinates[2 * i + 1]);
+                    }
+                    source->filtered_footprint = std::move(filtered);
+                    source->footprint_exclusions = original;
+                }
+                columns = &source->filtered_footprint;
             }
-            return evaluate_footprint_lod(output, filtered.coordinates, filtered.timestamps, query)
+            return evaluate_footprint_lod(output, columns->coordinates, columns->timestamps, query, paths[0] == 1)
                 ? nullptr : "Invalid footprint viewport";
         }
         if (command >= ground_begin) {

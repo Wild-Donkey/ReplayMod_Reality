@@ -217,7 +217,10 @@ export function MapViewport({
   const footprintLodRef = useRef<FootprintLod>("points");
   const buildingOverlayRef=useRef<BuildingHeightOverlay|null>(null);
   const buildingCacheLimitRef=useRef(buildingCacheLimitMB);
+  const nativeBasemap = window.replaymod?.nativeMainMap === true;
+  const nativeFootprint = nativeBasemap && pointDataset?.nativeDatasetId !== undefined;
   const renderedFootprint = useMemo(() => {
+    if (nativeFootprint) return {coordinates: [], timestamps: []};
     if (!pointDataset || !flightRouteSegments.length) return {
       coordinates: pointDataset?.footprintCoordinates ?? [],
       timestamps: pointDataset?.footprintTimestamps ?? [],
@@ -239,7 +242,7 @@ export function MapViewport({
       timestamps.push(timestamp);
     }
     return {coordinates, timestamps};
-  }, [pointDataset, flightRouteSegments]);
+  }, [pointDataset, flightRouteSegments, nativeFootprint]);
   const [status, setStatus] = useState<"loading" | "ready" | "error" | "graphics-error">(
     "loading",
   );
@@ -248,7 +251,6 @@ export function MapViewport({
   const hdrActive = useHDRState().active;
   const nativeCanvas = useRef<HTMLCanvasElement>(null);
   const [nativeFailed, setNativeFailed] = useState(false);
-  const nativeBasemap = window.replaymod?.nativeMainMap === true;
   const nativeUnavailable = nativeFailed || (window.replaymod?.nativeMainMapRequired && !nativeBasemap);
   useEffect(() => {
     scene.setNativeMapFeatures(nativeBasemap || window.replaymod?.nativeMainMapRequired === true);
@@ -874,7 +876,7 @@ export function MapViewport({
     };
 
     let appliedLod: FootprintLod | null = null;
-    const applyFootprintLod = (lod: FootprintLod, coordinates?: Float64Array) => {
+    const applyFootprintLod = (lod: FootprintLod, coordinates?: Float64Array, paths?: [number, number][][]) => {
       if (lod === appliedLod && !coordinates && !(lod === "line" && nativeBasemap)) return;
       const previousLod = appliedLod;
       appliedLod = lod;
@@ -883,7 +885,7 @@ export function MapViewport({
       const displayCoordinates = coordinates ?? renderedFootprint.coordinates;
       const coarse = lod === "coarse";
       const bounds = mode === "line" && nativeBasemap ? map.getBounds() : null;
-      const nativePaths = bounds ? footprintPathsInView(routePaths, bounds.getWest(), bounds.getEast(), bounds.getSouth(), bounds.getNorth()) : undefined;
+      const nativePaths = paths ?? (bounds ? footprintPathsInView(routePaths, bounds.getWest(), bounds.getEast(), bounds.getSouth(), bounds.getNorth()) : undefined);
       const nextFootprint = {mode, coarse, coordinates: displayCoordinates, paths: routePaths, nativePaths} as const;
       setFootprint(previous => previous?.mode === mode && previous.coarse === coarse && previous.coordinates === displayCoordinates && previous.paths === routePaths
         && previous.nativePaths === nativePaths ? previous : nextFootprint);
@@ -910,7 +912,7 @@ export function MapViewport({
     let started = false;
     const queue = desktop?.evaluateFootprintLod && new FootprintLodQueue(async view => {
       if (pointDataset.nativeDatasetId !== undefined) {
-        return desktop.queryDatasetFootprint(pointDataset.nativeDatasetId, view,
+        return desktop.queryDatasetFootprint(pointDataset.nativeDatasetId, {...view, nativePaths: nativeFootprint},
           flightRouteSegments.map(segment => [segment.startTime, segment.endTime]));
       }
       if (started) return desktop.evaluateFootprintLod(sessionId, view);
@@ -922,7 +924,7 @@ export function MapViewport({
         coordinates: column(renderedFootprint.coordinates, count * 2),
         timestamps: column(renderedFootprint.timestamps, count),
       });
-    }, ({lod, coordinates}) => applyFootprintLod(lod, coordinates), error => {
+    }, ({lod, coordinates, paths}) => applyFootprintLod(lod, coordinates, paths), error => {
       desktop.closeFootprintLod(sessionId);
       console.warn("原生足迹 LOD 更新失败", error);
     });
@@ -983,22 +985,22 @@ export function MapViewport({
     return () => {
       lodChannels.destroy();
     };
-  }, [pointDataset, renderedFootprint, status, scene, nativeBasemap]);
+  }, [pointDataset, renderedFootprint, status, scene, nativeBasemap, nativeFootprint, flightRouteSegments]);
 
   useEffect(() => {
     const mapReady = mapRef.current;
     if (!mapReady || status !== "ready" || !flightRoutes.length) return;
     const map = mapReady;
     const mapContainer = map.getContainer();
-    const routeOverlay = document.createElement("canvas");
-    Object.assign(routeOverlay.style, {
+    const routeOverlay = nativeBasemap ? null : document.createElement("canvas");
+    if (routeOverlay) Object.assign(routeOverlay.style, {
       position: "absolute", inset: "0", width: "100%", height: "100%",
       pointerEvents: "none", overflow: "hidden", zIndex: "100",
     });
-    const routeContext = nativeBasemap ? null : routeOverlay.getContext("2d");
+    const routeContext = routeOverlay?.getContext("2d");
     if (!nativeBasemap && !routeContext) return;
     // MapLibre 的内层 canvas 容器没有可用高度。
-    if (routeContext) mapContainer.append(routeOverlay);
+    if (routeOverlay && routeContext) mapContainer.append(routeOverlay);
     let routesVisible = scene.current.visibility.airports;
     // 分段线性插值（zoom→值），与原 MapLibre circle 层 interpolate 口径一致。
     const piecewise = (zoom: number, stops: ReadonlyArray<readonly [number, number]>) => {
@@ -1023,15 +1025,15 @@ export function MapViewport({
     };
     const drawRoutes = () => {
       const features: FeatureCollection<Geometry> = {type: "FeatureCollection", features: []};
-      routeOverlay.style.display = routesVisible ? "block" : "none";
+      if (routeOverlay) routeOverlay.style.display = routesVisible ? "block" : "none";
       if (!routesVisible) { publishFlights(features); return; }
       const container = map.getContainer();
       const pixelRatio = window.devicePixelRatio || 1;
       const widthPx = Math.round(container.clientWidth * pixelRatio);
       const heightPx = Math.round(container.clientHeight * pixelRatio);
-      if (routeOverlay.width !== widthPx) routeOverlay.width = widthPx;
-      if (routeOverlay.height !== heightPx) routeOverlay.height = heightPx;
-      if (routeContext) {
+      if (routeOverlay && routeContext) {
+        if (routeOverlay.width !== widthPx) routeOverlay.width = widthPx;
+        if (routeOverlay.height !== heightPx) routeOverlay.height = heightPx;
         routeContext.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
         routeContext.clearRect(0, 0, container.clientWidth, container.clientHeight);
       }
@@ -1276,9 +1278,21 @@ export function MapViewport({
       }
       publishFlights(features);
     };
+    let lastNativeView: string | undefined;
     const drawRoutesGuarded = () => {
       try {
+        const canvas = nativeCanvas.current;
+        if (nativeBasemap && canvas?.dataset.nativeFrame !== "ready") return;
+        const camera = map.getCenter();
+        const area = document.querySelector<HTMLElement>(".map-interaction-area")?.getBoundingClientRect();
+        const container = mapContainer.getBoundingClientRect();
+        const view = nativeBasemap ? [canvas?.id, routesVisible, camera.lng, camera.lat, map.getZoom(),
+          map.getBearing(), map.getPitch(), map.getPadding().left, map.getPadding().right,
+          map.getPadding().top, map.getPadding().bottom, container.x, container.y, container.width, container.height,
+          area?.x, area?.y, area?.width, area?.height].join("|") : undefined;
+        if (view !== undefined && view === lastNativeView) return;
         drawRoutes();
+        lastNativeView = view;
       } catch (error) {
         // 覆盖层绘制不能打断 MapLibre 的 render 事件循环。
         console.error("[flight-routes] overlay draw failed", error);
@@ -1299,7 +1313,7 @@ export function MapViewport({
         map.off("render", drawRoutesGuarded);
         flightCanvas?.removeEventListener("native-map-frame", drawRoutesGuarded);
         publishFlights({type: "FeatureCollection", features: []});
-        routeOverlay.remove();
+        routeOverlay?.remove();
       },
     });
     return () => registry.destroy();

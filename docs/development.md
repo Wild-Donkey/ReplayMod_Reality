@@ -28,9 +28,9 @@ bash source/scripts/tools/with-local-tools.sh npm --prefix source start
 
 ### macOS 原生主地图
 
-主地图在 macOS 14.3 或更新版本上使用 MapLibre Native C++ 和 Metal。开发启动及打包需要 [MapLibre Native FFI v0.202612.2](https://github.com/maplibre/maplibre-native-ffi/releases/tag/v0.202612.2) 的 `MaplibreNativeC.xcframework.zip`。解压到 `.tools/maplibre-native-ffi/v0.202612.2/`，或设置 `REPLAYMOD_MAPLIBRE_NATIVE_SDK` 指向解压后的 `MaplibreNativeC.xcframework`。启动器自动编译渲染程序，打包时将程序和框架一起放入应用资源目录。
+主地图和视频预览的小地图底图在 macOS 14.3 或更新版本上使用 MapLibre Native C++ 和 Metal。开发启动及打包需要 [MapLibre Native FFI v0.202612.2](https://github.com/maplibre/maplibre-native-ffi/releases/tag/v0.202612.2) 的 `MaplibreNativeC.xcframework.zip`。解压到 `.tools/maplibre-native-ffi/v0.202612.2/`，或设置 `REPLAYMOD_MAPLIBRE_NATIVE_SDK` 指向解压后的 `MaplibreNativeC.xcframework`。启动器自动编译渲染程序，打包时将程序和框架一起放入应用资源目录。
 
-C++ 将地图绘制到 Metal 的 IOSurface。应用当前读取 SDR 像素并在 Electron 画布上显示。视频小地图、仪表预览和成片导出继续使用 macOS 原有路径。
+C++ 将地图绘制到 Metal 的 IOSurface。应用当前读取 SDR 像素并在 Electron 画布上显示。预览仪表、视频小地图上的轨迹合成和成片导出继续使用 macOS 原有路径。
 
 ## Windows
 

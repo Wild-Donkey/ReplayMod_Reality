@@ -32,7 +32,7 @@ async function check() {
     console.log(`Packaged ${platform}/${arch} core passed handshake, ping and EOF shutdown.`);
     if (platform === 'darwin') {
       const map = spawnSync(path.join(resources, 'interactive-map-mac'),
-        ['--interactive-map', '32', '32', '1', '0'], {
+        ['--interactive-map', '32', '32', '1'], {
           input: '{"version":8,"sources":{},"layers":[]}\n', encoding: 'utf8', timeout: 10000,
         });
       assert.ifError(map.error);

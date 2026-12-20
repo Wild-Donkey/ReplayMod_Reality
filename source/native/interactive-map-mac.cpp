@@ -24,13 +24,13 @@ void write_camera(const char* key, InteractiveMapRenderer::Camera camera) {
               << camera.latitude << ',' << camera.zoom << ',' << camera.bearing << ',' << camera.pitch << ']';
 }
 
-void run(uint32_t width, uint32_t height, double scale) {
+void run(uint32_t width, uint32_t height, double scale, bool preview) {
     if (!width || !height || width > 4096 || height > 4096 || scale != 1)
         throw std::runtime_error("Invalid macOS map dimensions");
     std::string line;
     if (!std::getline(std::cin, line) || line.empty() || line.size() > 8 * 1024 * 1024)
         throw std::runtime_error("Invalid interactive map style");
-    InteractiveMapRenderer renderer(width, height, scale, std::move(line));
+    InteractiveMapRenderer renderer(width, height, scale, std::move(line), preview);
     std::optional<std::string> annotations, stations;
     std::map<std::string, std::string> overlays;
     std::optional<bool> transit_visible;
@@ -40,9 +40,7 @@ void run(uint32_t width, uint32_t height, double scale) {
     std::vector<char> rgba(static_cast<size_t>(width) * height * 4);
     while (std::getline(std::cin, line)) {
       if (const auto failure = renderer.failure()) std::rethrow_exception(failure);
-      if (line.rfind("release ", 0) == 0) {
-        // Pixel data has been copied before returning to the command loop.
-      } else if (line == "poll") {
+      if (line == "poll") {
         auto [frame, completed] = renderer.snapshot();
         if (!frame || delivered == frame->sequence) {
             std::cout << "{\"frame\":null,\"completed\":" << completed << "}" << std::endl;
@@ -70,7 +68,7 @@ void run(uint32_t width, uint32_t height, double scale) {
         }
         delivered = frame->sequence;
         std::cout << "{\"frame\":" << delivered << ",\"width\":" << width << ",\"height\":" << height
-                  << ",\"format\":87,\"completed\":" << completed;
+                  << ",\"format\":28,\"completed\":" << completed;
         write_camera("camera", frame->camera);
         write_camera("inputCamera", frame->input_camera);
         if (const auto& terrain = frame->terrain) {
@@ -114,8 +112,6 @@ void run(uint32_t width, uint32_t height, double scale) {
         select_transit = true;
       } else if (line == "meter-terrain 1") {
         meter_terrain = true;
-      } else if (line.rfind("hdr-headroom ", 0) == 0) {
-        // This presenter uses SDR pixels.
       } else if (line.rfind("basemap-visibility ", 0) == 0) {
         if (line.size() > 65536) throw std::runtime_error("Too many native basemap layers");
         std::istringstream fields(line.substr(19));
@@ -143,9 +139,10 @@ void run(uint32_t width, uint32_t height, double scale) {
 
 int main(int argc, char** argv) {
     try {
-        if (argc != 6 || std::string_view(argv[1]) != "--interactive-map")
+        if ((argc != 5 && argc != 6) || std::string_view(argv[1]) != "--interactive-map" ||
+            (argc == 6 && std::string_view(argv[5]) != "preview"))
             throw std::runtime_error("Expected an interactive map request");
-        run(std::stoul(argv[2]), std::stoul(argv[3]), std::stod(argv[4]));
+        run(std::stoul(argv[2]), std::stoul(argv[3]), std::stod(argv[4]), argc == 6);
     } catch (const std::exception& error) {
         std::cerr << error.what() << std::endl;
         return 1;

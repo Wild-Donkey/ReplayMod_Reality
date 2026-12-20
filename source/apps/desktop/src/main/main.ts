@@ -693,9 +693,8 @@ function nativeMapRuntime(amf = false) {
     ? {libraries, executable} : null;
 }
 
-function interactiveMapRuntime(preview = false) {
+function interactiveMapRuntime() {
   if (process.platform !== "darwin") return nativeMapRuntime();
-  if (preview) return null;
   const libraries = path.resolve(app.isPackaged ? process.resourcesPath : "native/build");
   const executable = path.join(libraries, "interactive-map-mac");
   return existsSync(executable) && existsSync(path.join(libraries, "MaplibreNativeC.framework/MaplibreNativeC"))
@@ -731,6 +730,7 @@ ipcMain.on("storage:bootstrap", event => {
     nativeRenderingRequired: !offscreen && process.platform === "win32",
     nativeMainMapRequired: !offscreen && (process.platform === "win32" || process.platform === "darwin"),
     nativeMainMap: !offscreen && Boolean(interactiveMapRuntime()),
+    nativePreviewMap: !offscreen && Boolean(interactiveMapRuntime()),
     nativeMapExportAvailable: !offscreen && Boolean(nativeMapRuntime(process.env.REPLAYMOD_GPU_ENCODER === "amf")),
     softwareNativeMapExportAvailable: !offscreen && Boolean(nativeMapRuntime()),
     amfNativeMapExportAvailable: !offscreen && Boolean(nativeMapRuntime(true)),
@@ -749,7 +749,7 @@ ipcMain.handle("native-map:open", async (event, id: string, width: number, heigh
   annotations: FeatureCollection<Geometry>, preview = false) => {
   const sender = event.sender;
   const frame = event.senderFrame;
-  const runtime = interactiveMapRuntime(preview);
+  const runtime = interactiveMapRuntime();
   const offlineProbe = launchGpuProbe && (preview ? probeMode === "interactive-video-route-only" : probeMode === "interactive-main-map-offline");
   const apiKey = offlineProbe ? "" : userArchive.settings.maptilerApiKey;
   if (!frame || frame !== sender.mainFrame || !runtime) return false;

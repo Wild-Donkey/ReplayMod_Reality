@@ -279,7 +279,7 @@ function OverlayExport({dataset, movementDataset, range, apiKey, mapLanguage, sc
     (!settings.showMap || window.replaymod.softwareNativeMapExportAvailable);
   const nativeMinimap = hdr10 && hdr10Ready || ffmpegNative || transparentNative || autoNative || (gpuSelected && (amfSelected
     ? window.replaymod?.amfNativeMapExportAvailable : window.replaymod?.nativeMapExportAvailable));
-  const nativePreviewAvailable = window.replaymod?.softwareNativeMapExportAvailable === true && Boolean(window.replayMapTexture?.receive);
+  const nativePreviewAvailable = window.replaymod?.nativePreviewMap === true && window.replayMapTexture?.receive() === true;
   const nativeRequired = window.replaymod?.nativeRenderingRequired === true;
   const hasOverlay = settings.showMap || settings.showStats;
   const nativeExportBlocked = nativeRequired && hasOverlay && (
