@@ -117,7 +117,7 @@ app.whenReady().then(async () => {
       build: {write: false, lib: {entry, name: 'ExportQueueCheck', formats: ['iife']}, target: 'esnext'}});
     const bundle = built[0].output.find(output => output.type === 'chunk').code;
     const page = path.join(temp, 'index.html');
-    writeFileSync(page, `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="default-src 'none'"></head><body><div id="app"></div></body></html>`);
+    writeFileSync(page, `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'wasm-unsafe-eval'"></head><body><div id="app"></div></body></html>`);
     window = new BrowserWindow({show: false, webPreferences: {backgroundThrottling: false}});
     window.webContents.on('console-message', event => console.log(event.message));
     await window.loadFile(page);
