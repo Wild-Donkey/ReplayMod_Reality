@@ -16,6 +16,7 @@ import { AnnotationLabels } from "../annotations/AnnotationLabels";
 import type { AnnotationProject, MapCoordinate } from "../../../../../../packages/data/src";
 import type { FeatureCollection, Geometry } from "geojson";
 import {AIRPORT_MIN_ZOOM} from "../../../shared/nativeMapStyle";
+import type {NativeTerrainLegendData} from "../../../shared/interactiveFrame";
 import { visibleAnnotations } from "../annotations/annotations";
 import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import maplibregl from "maplibre-gl";
@@ -209,6 +210,7 @@ export function MapViewport({
   const lightPollutionMeter = useRef<LightPollutionMeter>({}).current;
   const restoreCameraRef = useRef(Boolean(readCached("map-camera", null)));
   const [terrainAppearance,setTerrainAppearance] = useState<TerrainAppearance | null>(null);
+  const [nativeTerrainRamps, setNativeTerrainRamps] = useState<NativeTerrainLegendData | null>(null);
   const [elevationUnavailable, setElevationUnavailable] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
@@ -319,9 +321,13 @@ export function MapViewport({
     basemap.once("style.load", () => {
       baseStyleReady = true;
       mapRef.current = map;
-      if (nativeBasemap && nativeCanvas.current) {
+      if (nativeBasemap) {
         const canvas = nativeCanvas.current;
-        detachNative = attachNativeViewport(map, canvas, scene, () => setNativeFailed(true));
+        if (!canvas) {
+          setNativeFailed(true);
+          return;
+        }
+        detachNative = attachNativeViewport(map, canvas, scene, () => setNativeFailed(true), setNativeTerrainRamps);
         setStatus("ready");
         return;
       }
@@ -627,11 +633,11 @@ export function MapViewport({
 
   useEffect(()=>{
     const map=mapRef.current;
-    if(!map || status!=="ready")return;
+    if(!map || status!=="ready" || nativeBasemap)return;
     let routeOpacity: "hidden" | "visible" | undefined;
     const applyRenderer = () => {
       if (mapRef.current !== map) return;
-      const opacity = nativeBasemap || scene.visuals.current.annotations ? 0 : 1;
+      const opacity = scene.visuals.current.annotations ? 0 : 1;
       const routes = opacity === 0 ? "hidden" : "visible";
       if (routes !== routeOpacity && map.getLayer("annotation-routes")) {
         routeOpacity = routes;
@@ -654,15 +660,9 @@ export function MapViewport({
     applyRenderer();
     };
     let previous = scene.current.annotationGeometry;
-    let previousNativeRoutes = scene.current.nativeMapFeatures;
     update(scene.current);
     const unsubscribe = scene.subscribe(snapshot => {
-      const routesChanged = snapshot.nativeMapFeatures !== previousNativeRoutes;
-      previousNativeRoutes = snapshot.nativeMapFeatures;
-      if (snapshot.annotationGeometry === previous) {
-        if (routesChanged) applyRenderer();
-        return;
-      }
+      if (snapshot.annotationGeometry === previous) return;
       previous = snapshot.annotationGeometry;
       update(snapshot);
     });
@@ -905,22 +905,20 @@ export function MapViewport({
       setFootprint(previous => previous?.mode === mode && previous.coarse === coarse && previous.coordinates === displayCoordinates && previous.paths === routePaths
         && previous.nativePaths === nativePaths ? previous : nextFootprint);
 
-      const nativeGeometry = nativeBasemap && nativeFootprintGeometry(nextFootprint);
-      if (!nativeGeometry) ensureLegacyFootprintLayers();
+      if (nativeBasemap) return;
+      ensureLegacyFootprintLayers();
       const legacyDensity = footprintDensityRef.current;
       if (legacyDensity) {
-        if (!nativeGeometry) {
-          legacyDensity.setMode(mode);
-          legacyDensity.setCoordinates(displayCoordinates);
-        }
-        legacyDensity.setVisible(scene.current.visibility.trajectory && !scene.visuals.current.footprint && !nativeGeometry);
-      } else if (!nativeGeometry && footprintGeoJson && (coordinates || previousLod !== lod)) {
+        legacyDensity.setMode(mode);
+        legacyDensity.setCoordinates(displayCoordinates);
+        legacyDensity.setVisible(scene.current.visibility.trajectory && !scene.visuals.current.footprint);
+      } else if (footprintGeoJson && (coordinates || previousLod !== lod)) {
         map.getSource<maplibregl.GeoJSONSource>(FOOTPRINT_SOURCE_ID)?.setData(coordinates ? toMultiPoint(coordinates) : footprintGeoJson);
       }
       applyMapLayerVisibility(map, scene.current.visibility, {
         density: Boolean(legacyDensity || scene.visuals.current.footprint),
         line: mode === "line",
-        photosInEngine: scene.visuals.current.photos || scene.current.nativeMapFeatures || nativeBasemap,
+        photosInEngine: scene.visuals.current.photos || scene.current.nativeMapFeatures,
       }, "trajectory");
     };
 
@@ -1510,7 +1508,7 @@ export function MapViewport({
     <section className="viewport map-viewport">
       {nativeBasemap && <>
         <canvas ref={nativeCanvas} className="map-container native-map-canvas" aria-hidden="true" />
-        <canvas className="map-container native-map-hdr" data-native-hdr-output hidden aria-hidden="true" />
+        <canvas className="map-container native-map-hdr" data-native-hdr-output data-native-map-presentation hidden aria-hidden="true" />
       </>}
       {nativeBasemap && astronomy && status === "ready" && mapRef.current &&
         <NativeAstronomyOverlay map={mapRef.current} state={astronomy} scene={scene} onExposure={setLightPollutionExposure}/>}
@@ -1564,7 +1562,9 @@ export function MapViewport({
               <i key={zone} title={zone} style={{background: lightPollutionGray(index, lightPollutionExposure)}}/>
             )}</span><span>7b</span>
           </a> : elevationUnavailable ? <span role="status">海拔图层暂不可用</span>
-            : nativeBasemap ? null : <TerrainLegend appearance={terrainAppearance}/>}
+            : nativeBasemap
+              ? apiKey && <TerrainLegend appearance={null} nativeRamps={nativeTerrainRamps ?? undefined}/>
+              : <TerrainLegend appearance={terrainAppearance}/>}
         </div>, legendContainer
       )}
     </section>

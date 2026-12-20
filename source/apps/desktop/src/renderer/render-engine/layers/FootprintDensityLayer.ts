@@ -1,6 +1,6 @@
 import { Layer, WebMercatorViewport } from "@deck.gl/core";
 import type { ReplayLayerFactory } from "../LayerRegistry";
-import { FootprintDensityPass, nativeFootprintGeometry, type FootprintDensityData } from "../FootprintDensityPass";
+import { FootprintDensityPass, type FootprintDensityData } from "../FootprintDensityPass";
 import { footprintProjectionMatrix, normalizedMercator } from "../backends/FootprintProjection";
 
 export const footprintLayerId = "map/footprint-visual";
@@ -88,7 +88,7 @@ export class FootprintDensityLayer extends Layer<{footprint: FootprintDensityDat
 
 export const buildFootprintDensityLayer: ReplayLayerFactory<Layer> = scene => {
   const footprint = scene.footprint;
-  if (scene.nativeMapFeatures && nativeFootprintGeometry(footprint)) return [];
+  if (scene.nativeMapFeatures) return [];
   if (!footprint || (footprint.mode === "line" ? !footprint.paths.length : !footprint.coordinates.length)) return [];
   return [new FootprintDensityLayer({id: footprintLayerId, footprint, pickable: false})];
 };

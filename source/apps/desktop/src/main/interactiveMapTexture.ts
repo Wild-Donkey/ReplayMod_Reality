@@ -20,9 +20,9 @@ export function openInteractiveMapTexture(options: TextureTarget & MapTextureInp
   const stream = openInteractiveTexture(options, options);
   let lastCamera: string | undefined;
   return {
-    submit(camera: InteractiveMapCamera) {
+    submit(camera: InteractiveMapCamera, refresh = false) {
       const command = `camera ${camera.join(" ")}`;
-      if (command === lastCamera) return false;
+      if (command === lastCamera && !refresh) return false;
       stream.submit(lastCamera = command);
       return true;
     },
@@ -63,7 +63,9 @@ export function openInteractiveTexture(options: TextureTarget, map?: MapTextureI
   let initializing = init !== undefined;
   let acknowledge: ReturnType<typeof setTimeout> | undefined;
   let tick: ReturnType<typeof setTimeout> | undefined;
+  let idleTick = false;
   let diagnostic = "";
+  const progressive = Boolean(map && !map.preview);
 
   const closeTransport = () => {
     clearTimeout(acknowledge);
@@ -90,7 +92,9 @@ export function openInteractiveTexture(options: TextureTarget, map?: MapTextureI
     else schedule();
   };
   const schedule = () => {
-    if (closed || initializing || tick || (!pending && (polling || leased.size >= maxLeases || submitted === completed))) return;
+    const busy = Boolean(pending || submitted > completed);
+    if (closed || initializing || tick || (!pending && (polling || leased.size >= maxLeases || (!busy && !progressive)))) return;
+    idleTick = !busy;
     tick = setTimeout(() => {
       tick = undefined;
       if (pending) {
@@ -100,14 +104,14 @@ export function openInteractiveTexture(options: TextureTarget, map?: MapTextureI
         pending = undefined;
         submitted++;
       }
-      if (submitted <= completed || polling) return;
+      if ((!progressive && submitted <= completed) || polling) return;
       if (leased.size < maxLeases) {
         polling = true;
         child.stdin.write("poll\n");
       } else if (!acknowledge) {
         acknowledge = setTimeout(() => fail(new Error("地图纹理未收到 GPU 释放确认")), 8000);
       }
-    }, 16);
+    }, busy ? 16 : 60);
     tick.unref();
   };
   child.stdin.on("error", fail);
@@ -170,6 +174,11 @@ export function openInteractiveTexture(options: TextureTarget, map?: MapTextureI
   return {
     submit(command: string) {
       if (closed) return;
+      if (idleTick) {
+        clearTimeout(tick);
+        tick = undefined;
+        idleTick = false;
+      }
       pending = command;
       schedule();
     },

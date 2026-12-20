@@ -35,7 +35,7 @@ import { mediaHeadingAnchors } from "../renderer/features/export/MinimapHeading"
 import { sortedBound } from "../renderer/shared/sortedBounds";
 import { defaultLayerVisibility } from "../renderer/render-engine/LayerVisibility";
 import { annotationVisualGeometry, compileAnnotationGeometry } from "../renderer/render-engine/AnnotationGeometry";
-import { nativeViewportBasemapStyle, offlineNativeBasemapStyle, styleWithAnnotations, styleWithNativeFootprints,
+import { nativeViewportBasemapStyle, offlineNativeBasemapStyle, styleWithAnnotations,
   styleWithNativeTransit, styleWithNativeViewportOverlays, type InteractiveMapOverlay, type NativeBasemapLayerGroup, type NativeBasemapVisibility } from "../shared/nativeMapStyle";
 import { mapStyleWithLanguage } from "../shared/mapLanguage";
 import { loadNativeExportMapStyle } from "./nativeExportMapStyle";
@@ -109,6 +109,38 @@ function loadGpuOverlay(window: BrowserWindow) {
     return window.loadURL(url.href);
   }
   return window.loadFile(path.join(__dirname, `../renderer/${MAIN_WINDOW_VITE_NAME}/index.html`), {query});
+}
+
+const exportDestinations = new Map<string, {owner: number; path: string; transparent: boolean}>();
+
+ipcMain.handle("export:select-destination", async (event, sourceName: string, transparent: boolean) => {
+  const extension = transparent ? "webm" : "mp4";
+  const sourceStem = path.parse(path.win32.basename(sourceName)).name || "轨迹";
+  const defaultPath = `${sourceStem}-${transparent ? "叠层" : "成片"}.${extension}`;
+  const result = await dialog.showSaveDialog({
+    title: "选择队列任务的保存位置", defaultPath,
+    filters: [{name: extension.toUpperCase(), extensions: [extension]}],
+  });
+  if (event.sender.isDestroyed() || result.canceled || !result.filePath) return null;
+  const selectedPath = result.filePath.toLowerCase().endsWith(`.${extension}`)
+    ? result.filePath : `${result.filePath}.${extension}`;
+  const id = randomUUID();
+  exportDestinations.set(id, {owner: event.sender.id, path: selectedPath, transparent});
+  return {id, path: selectedPath};
+});
+
+ipcMain.on("export:discard-destination", (event, id: string) => {
+  if (exportDestinations.get(id)?.owner === event.sender.id) exportDestinations.delete(id);
+});
+
+function takeExportDestination(owner: number, id: string | undefined, transparent: boolean) {
+  if (id === undefined) return undefined;
+  const destination = exportDestinations.get(id);
+  if (destination?.owner !== owner || destination.transparent !== transparent) {
+    throw new Error("队列任务的保存位置无效。");
+  }
+  exportDestinations.delete(id);
+  return destination.path;
 }
 
 async function runGpuExport(sender: WebContents | undefined, id: string, options: OfflineExportOptions,
@@ -384,6 +416,8 @@ async function runGpuExport(sender: WebContents | undefined, id: string, options
     sampleWorkingSet();
     const elapsedMs = performance.now() - started;
     console.info(`[export-gpu] complete frames=${plan.totalFrames} elapsed_ms=${Math.round(elapsedMs)} setup_ms=${Math.round(setupMs)} render_ms=${Math.round(renderMs)} encode_ms=${Math.round(encodeMs)} encoder_wait_ms=${Math.round(encoderWaitMs)} finalize_ms=${Math.round(finalizeMs)}`);
+    console.info("[export-gpu] finalize", JSON.stringify({encoderFinalizeMs: job.stats?.encoderFinalizeMs,
+      nativePostEncodeMs: job.stats?.nativePostEncodeMs, muxMs: job.muxMs, publishMs: job.publishMs}));
     console.info("[export-gpu] memory", JSON.stringify({electronWorkingSetBaselineKiB: baselineKiB,
       electronSampledPeakWorkingSetKiB: sampledPeakKiB,
       electronPrivateBaselineKiB: privateBaselineKiB,
@@ -413,11 +447,10 @@ ipcMain.handle("export:gpu-run", (event, id: string, options: OfflineExportOptio
   const controller = new AbortController();
   const done = (async () => {
     const {signal} = controller;
+    const queuedPath = takeExportDestination(owner, destinationId, request.transparentOverlay === true);
     let resolved: GpuOverlayRequest | null;
     if (snapshot && "trajectoryId" in snapshot) {
       const {trajectoryId, movementId, ...settings} = snapshot;
-    console.info("[export-gpu] finalize", JSON.stringify({encoderFinalizeMs: job.stats?.encoderFinalizeMs,
-      nativePostEncodeMs: job.stats?.nativePostEncodeMs, muxMs: job.muxMs, publishMs: job.publishMs}));
       const [trajectory, movement] = await Promise.all([
         nativeDatasets.exportSlice(trajectoryId, options.start - 61_000, options.end + 4_000, signal),
         settings.showMap && movementId !== undefined
@@ -447,7 +480,6 @@ async function estimateNativeExport(sender: WebContents | undefined, id: string,
     if (!result) return null;
     return {...result, sampleBytes: (await stat(result.path)).size};
   } finally {
-    const queuedPath = takeExportDestination(owner, destinationId, request.transparentOverlay === true);
     await rm(destination, {force: true});
     await rmdir(directory);
   }
@@ -542,6 +574,9 @@ ipcMain.handle("export:offline-cancel", async (event, id: string) => {
 app.on("web-contents-created", (_event, contents) => {
   const owner = contents.id;
   const cancel = () => {
+    for (const [id, destination] of exportDestinations) {
+      if (destination.owner === owner) exportDestinations.delete(id);
+    }
     gpuExports.get(owner)?.controller.abort();
     void offlineExports.cancelOwner(owner);
     restoreExportScheduling(owner);
@@ -574,9 +609,6 @@ app.setPath("userData", paths.data);
 if (!app.requestSingleInstanceLock()) process.exit(0);
 
 const storage = new AppStorage(platform, home, appData, env);
-    for (const [id, destination] of exportDestinations) {
-      if (destination.owner === owner) exportDestinations.delete(id);
-    }
 const nativeMapCachePath = path.join(storage.paths.cache, "native-map.sqlite3");
 const localSpeech = new LocalSpeech(app.getAppPath(),process.resourcesPath,app.isPackaged,storage.paths.localSpeech);
 ipcMain.handle("speech:status",()=>localSpeech.status());
@@ -667,14 +699,14 @@ ipcMain.on("storage:bootstrap", event => {
       ? {...userArchive.settings, maptilerApiKey: ""} : userArchive.settings,
     gpuExportAvailable: !offscreen && gpuExportAvailable(),
     nativeRenderingRequired: !offscreen && process.platform === "win32",
-    nativeMainMapRequired: !offscreen && process.platform === "win32" && process.env.REPLAYMOD_NATIVE_MAIN_MAP !== "0",
-    nativeMainMap: !offscreen && process.env.REPLAYMOD_NATIVE_MAIN_MAP !== "0" && Boolean(nativeMapRuntime()),
+    nativeMainMapRequired: !offscreen && process.platform === "win32",
+    nativeMainMap: !offscreen && Boolean(nativeMapRuntime()),
     nativeMapExportAvailable: !offscreen && Boolean(nativeMapRuntime(process.env.REPLAYMOD_GPU_ENCODER === "amf")),
     softwareNativeMapExportAvailable: !offscreen && Boolean(nativeMapRuntime()),
     amfNativeMapExportAvailable: !offscreen && Boolean(nativeMapRuntime(true)),
     amfGpuExportAvailable: !offscreen && amfGpuExportAvailable(), timelineFrameGrid: true };
 });
-const interactiveMaps = new Map<string, {close(): void; submit(camera: InteractiveMapCamera): void;
+const interactiveMaps = new Map<string, {close(): void; submit(camera: InteractiveMapCamera, refresh?: boolean): void;
   setBasemapVisibility(visibility: NativeBasemapVisibility): void;
   updateTransit(stations: FeatureCollection<Geometry>): void;
   setTransitVisible(visible: boolean): void;
@@ -704,9 +736,9 @@ ipcMain.handle("native-map:open", async (event, id: string, width: number, heigh
   let lastPreviewMeter = -Infinity;
   let texture: ReturnType<typeof openInteractiveMapTexture> | undefined;
   const session = {
-    submit(camera: InteractiveMapCamera) {
+    submit(camera: InteractiveMapCamera, refresh?: boolean) {
       if (!texture) return;
-      const changed = texture.submit(camera);
+      const changed = texture.submit(camera, refresh);
       const now = performance.now();
       if (changed && preview && apiKey && basemapVisibility.elevation && now - lastPreviewMeter >= 200) {
         lastPreviewMeter = now;
@@ -764,12 +796,12 @@ ipcMain.handle("native-map:open", async (event, id: string, width: number, heigh
       : {version: 8, sources: {}, layers: []};
     if (controller.signal.aborted) return false;
     const base = apiKey ? nativeViewportBasemapStyle(mapStyleWithLanguage(provider, userArchive.settings.mapLanguage,
-      app.getPreferredSystemLanguages()[0] ?? app.getLocale()), basemapVisibility, apiKey) : undefined;
+       app.getPreferredSystemLanguages()[0] ?? app.getLocale()), basemapVisibility, apiKey, preview) : undefined;
     layersByGroup = base?.layersByGroup;
     const basemap = base ? (preview ? base.style : styleWithNativeTransit(base.style, apiKey, visibility.transit !== false))
       : preview ? provider : offlineNativeBasemapStyle;
     const withAnnotations = styleWithAnnotations(basemap, annotationVisualGeometry(annotations));
-    const style = preview ? withAnnotations : styleWithNativeViewportOverlays(styleWithNativeFootprints(withAnnotations));
+    const style = preview ? withAnnotations : styleWithNativeViewportOverlays(withAnnotations);
     texture = openInteractiveMapTexture({executable, libraries, width, height, scale: 1, preview,
       style: JSON.stringify(style), cachePath: nativeMapCachePath, target: frame, displayPid: sender.getOSProcessId(), canvasId: id,
       onError: error => {
@@ -786,9 +818,9 @@ ipcMain.handle("native-map:open", async (event, id: string, width: number, heigh
     throw error;
   }
 });
-ipcMain.on("native-map:camera", (event, id: string, camera: InteractiveMapCamera) => {
+ipcMain.on("native-map:camera", (event, id: string, camera: InteractiveMapCamera, refresh?: boolean) => {
   if (Array.isArray(camera) && camera.length === 5 && camera.every(Number.isFinite)) {
-    interactiveMaps.get(`${event.sender.id}:${id}`)?.submit(camera);
+    interactiveMaps.get(`${event.sender.id}:${id}`)?.submit(camera, refresh === true);
   }
 });
 ipcMain.on("native-map:transit-visibility", (event, id: string, visible: boolean) => {
@@ -2240,33 +2272,36 @@ async function runInteractiveMapProbe() {
           throw new Error('Configured native map did not open');
         }
         try {
-          const frame = (change) => new Promise((resolve, reject) => {
-            const timer = setTimeout(() => reject(new Error('Configured native map timed out')), 15000);
-            canvas.addEventListener('native-map-frame', () => { clearTimeout(timer); resolve(); }, {once:true});
-            canvas.addEventListener('native-map-failed', () => { clearTimeout(timer); reject(new Error('Configured native map failed')); }, {once:true});
+          const frame = (change, matches = () => true, label = 'frame') => new Promise((resolve, reject) => {
+            const cleanup = () => {
+              clearTimeout(timer);
+              canvas.removeEventListener('native-map-frame', received);
+              canvas.removeEventListener('native-map-failed', failed);
+            };
+            const received = () => { if (matches()) { cleanup(); resolve(); } };
+            const failed = () => { cleanup(); reject(new Error('Configured native map failed')); };
+            const timer = setTimeout(() => {
+              cleanup();
+              reject(new Error('Configured native map timed out waiting for ' + label));
+            }, 15000);
+            canvas.addEventListener('native-map-frame', received);
+            canvas.addEventListener('native-map-failed', failed);
             change();
           });
           const center = () => Array.from(canvas.getContext('2d').getImageData(canvas.width >> 1, canvas.height >> 1, 1, 1).data);
           const marked = ([r,g,b]) => r > 240 && g < 24 && b > 240;
-          await frame(() => window.replaymod.moveNativeMap(id, [-140,30,4,0,0]));
-          const [red,green,blue,alpha] = center();
-          if (red < 16 || red > 28 || green < 23 || green > 41 || blue < 30 || blue > 51 || alpha !== 255) {
-            throw new Error('Bathymetry ramp did not render at Pacific test point: '+[red,green,blue,alpha].join(','));
-          }
-          await frame(() => window.replaymod.setNativeMapBasemapVisibility(id, {roads:false,buildings:false,elevation:false}));
-          if (center().slice(0,3).every((value,index) => Math.abs(value - [red,green,blue][index]) <= 3))
-            throw new Error('Bathymetry remained visible after disabling native elevation');
-          await frame(() => window.replaymod.setNativeMapBasemapVisibility(id, {roads:true,buildings:true,elevation:true}));
-          if (center().slice(0,3).some((value,index) => Math.abs(value - [red,green,blue][index]) > 3))
-            throw new Error('Bathymetry did not return in the existing native map session');
-          await frame(() => window.replaymod.meterNativeMapTerrain(id));
-          if (center().slice(0,3).every((value,index) => Math.abs(value - [red,green,blue][index]) <= 3))
-            throw new Error('Native bathymetry metering did not change the displayed depth ramp');
-          const metered = center();
-          await frame(() => window.replaymod.setNativeMapBasemapVisibility(id, {roads:true,buildings:true,elevation:false}));
-          if (center().slice(0,3).every((value,index) => Math.abs(value - metered[index]) <= 3))
-            throw new Error('Metered terrain did not turn off in the existing native map session');
-          await frame(() => window.replaymod.setNativeMapBasemapVisibility(id, {roads:true,buildings:true,elevation:true}));
+          const oceanGray = () => {
+            const [r,g,b,a] = center();
+            return r >= 0 && r <= 20 && r === g && g === b && a === 255;
+          };
+          await frame(() => window.replaymod.moveNativeMap(id, [-140,30,4,0,0]), oceanGray, 'Pacific bathymetry ramp');
+          await frame(() => window.replaymod.meterNativeMapTerrain(id),
+            () => oceanGray() && !!JSON.parse(canvas.dataset.terrainPaint ?? '{}').ocean,
+            'metered bathymetry ramp');
+          await frame(() => window.replaymod.setNativeMapBasemapVisibility(id, {roads:false,buildings:false,elevation:false}),
+            () => !canvas.dataset.terrainPaint, 'terrain visibility off');
+          await frame(() => window.replaymod.setNativeMapBasemapVisibility(id, {roads:true,buildings:true,elevation:true}),
+            oceanGray, 'terrain visibility on');
           await frame(() => window.replaymod.meterNativeMapTerrain(id));
           await frame(() => window.replaymod.moveNativeMap(id, [104.2,35.8,2.4,0,0]));
           await frame(() => window.replaymod.updateNativeMapAnnotations(id, {type:'FeatureCollection',features:[{
@@ -2436,12 +2471,53 @@ async function runMainMapProbe() {
           if (!zoom) throw new Error('Main map controls unavailable');
           for (let index = 0; index < 3; index++) {
             await new Promise((resolve, reject) => {
-              const timeout = setTimeout(() => reject(new Error('Native map did not update after zoom')), 12000);
-              canvas.addEventListener('native-map-frame', () => { clearTimeout(timeout); resolve(); }, {once:true});
+            const before = canvas.dataset.frameCamera;
+              const finish = error => {
+                clearTimeout(timeout);
+                canvas.removeEventListener('native-map-frame', onFrame);
+                if (error) reject(error);
+                else resolve();
+              };
+              const onFrame = () => {
+                if (canvas.dataset.nativeCameraMoving === 'true') {
+                  finish(new Error('A native frame replaced the texture during the zoom gesture'));
+                } else if (canvas.dataset.frameCamera !== before) finish();
+              };
+              const timeout = setTimeout(() => finish(new Error('Native map did not reach the final zoom')), 12000);
+              canvas.addEventListener('native-map-frame', onFrame);
               zoom.click();
             });
           }
         })()`);
+          if (${probeMode === "interactive-main-map-offline"}) {
+            const target = document.querySelector('.maplibregl-canvas');
+            const bounds = target.getBoundingClientRect();
+            const x = bounds.left + bounds.width / 2;
+            const y = bounds.top + bounds.height / 2;
+            const mouse = (type, dx, buttons) => target.dispatchEvent(new MouseEvent(type, {
+              bubbles: true, button: 0, buttons, clientX: x + dx, clientY: y,
+            }));
+            const before = canvas.dataset.frameCamera;
+            const transform = canvas.style.transform;
+            const until = async (predicate, label) => {
+              const deadline = performance.now() + 4000;
+              while (!predicate()) {
+                if (performance.now() >= deadline) throw new Error(label);
+                await new Promise(resolve => setTimeout(resolve, 16));
+              }
+            };
+            mouse('mousedown', 0, 1);
+            try {
+              mouse('mousemove', 60, 1);
+              await until(() => canvas.dataset.nativeCameraMoving === 'true' && canvas.style.transform !== transform,
+                'Dragging did not move the presented texture');
+              if (canvas.dataset.frameCamera !== before) throw new Error('A delayed frame replaced the texture during drag');
+            } finally {
+              mouse('mouseup', 60, 0);
+            }
+            await until(() => canvas.dataset.nativeCameraMoving !== 'true' && canvas.dataset.frameCamera !== before,
+              'Native map did not reach the final drag position');
+          }
         return probeMode === "interactive-astronomy"
           ? `C++ astronomy painted daylight, night and observation directions on the Windows map (${dimensions})`
           : `Main map displayed a native texture (${dimensions}) and updated after three zoom inputs`;

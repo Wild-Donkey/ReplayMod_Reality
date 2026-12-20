@@ -1,5 +1,6 @@
 #include <d3d11_1.h>
 #include <array>
+#include <functional>
 #include <iostream>
 #include <wrl/client.h>
 #include "interactive-map-renderer.h"
@@ -91,8 +92,9 @@ int main(int argc, char** argv) {
             if (terrain_heights.size() != 1 || std::abs(terrain_heights.front() / terrain_meter::land_exaggeration - 1000.) > 1.)
                 throw std::runtime_error("Native terrain projection did not recover the loaded DEM height");
             const auto ramp = terrain_meter::measure_land(renderer, 128, 128);
-            if (ramp.empty()) throw std::runtime_error("Land meter did not sample the native viewport");
-            renderer.set_layer_property("terrain", "color-relief-color", ramp);
+            if (ramp.expression.empty() || ramp.range != terrain_meter::Range{1000., 1000.})
+                throw std::runtime_error("Land meter did not sample the native viewport");
+            renderer.set_layer_property("terrain", "color-relief-color", ramp.expression);
             const auto metered = center_pixel(device.Get(), context.Get(), renderer.render({0, 0, 0, 0, 0}));
             if (metered[0] < 22 || metered[0] > 32 || metered[1] != metered[0] || metered[2] != metered[0])
                 throw std::runtime_error("Land meter did not anchor the loaded DEM to its gray floor");
@@ -101,13 +103,44 @@ int main(int argc, char** argv) {
             if (!renderer.terrain_heights({{64, 64}}).empty()) throw std::runtime_error("Native terrain did not turn off");
             std::cout << "Native land meter sampled and toned the 1000 m DEM.\n";
         }
+        const auto ocean = terrain_meter::ocean_ramp({-9000., -4500., -1500., -200., 0.});
+        if (ocean.range != terrain_meter::Range{0., 9000.}) throw std::runtime_error("Native ocean range does not reflect sampled depths");
+        const auto& ocean_ramp = ocean.expression;
+        unsigned previous_gray = 0;
+        for (size_t color = ocean_ramp.find('#'); color != std::string::npos; color = ocean_ramp.find('#', color + 1)) {
+            const auto rgb = ocean_ramp.substr(color + 1, 6);
+            const auto gray = std::stoul(rgb.substr(0, 2), nullptr, 16);
+            if (rgb.substr(0, 2) != rgb.substr(2, 2) || rgb.substr(0, 2) != rgb.substr(4, 2) ||
+                gray < previous_gray || gray > 20)
+                throw std::runtime_error("Native ocean tones must remain monotonic gray below 8% sRGB");
+            previous_gray = gray;
+        }
+        if (!previous_gray) throw std::runtime_error("Native ocean ramp did not produce gray stops");
+        renderer.load_style(R"({"version":8,"sources":{
+          "water":{"type":"geojson","data":{"type":"FeatureCollection","features":[
+            {"type":"Feature","properties":{"class":"ocean"},"geometry":{"type":"Polygon","coordinates":[[[-2,-1],[0,-1],[0,1],[-2,1],[-2,-1]]]}},
+            {"type":"Feature","properties":{"class":"lake"},"geometry":{"type":"Polygon","coordinates":[[[0,-1],[2,-1],[2,1],[0,1],[0,-1]]]}}
+          ]}},
+          "depth":{"type":"geojson","data":{"type":"Feature","properties":{},"geometry":{"type":"Polygon","coordinates":[[[-2,-1],[-1,-1],[-1,1],[-2,1],[-2,-1]]]}}}
+        },"layers":[
+          {"id":"terrain","type":"background","paint":{"background-color":"#505050"}},
+          {"id":"water","type":"fill","source":"water","paint":{"fill-color":["case",["==",["get","class"],"ocean"],"#141414","#000000"],"fill-opacity":["case",["==",["get","class"],"ocean"],1,0.21]}},
+          {"id":"depth","type":"fill","source":"depth","paint":{"fill-color":"#0e0e0e"}}
+        ]})");
+        const auto deep = center_pixel(device.Get(), context.Get(), renderer.render({-1.5, 0, 10, 0, 0}));
+        const auto shelf = center_pixel(device.Get(), context.Get(), renderer.render({-.5, 0, 10, 0, 0}));
+        const auto lake = center_pixel(device.Get(), context.Get(), renderer.render({.5, 0, 10, 0, 0}));
+        if (deep[0] >= shelf[0] || shelf[0] != 20 || lake[0] < 60 || lake[0] >= 80 ||
+            shelf[0] != shelf[1] || shelf[1] != shelf[2] || lake[0] != lake[1] || lake[1] != lake[2])
+            throw std::runtime_error("Native water lost shallow coverage or the freshwater elevation underlay");
         InteractiveMapRenderer interactive(128, 128, 1, style);
-        const auto await_frame = [&](uint64_t revision) {
+        const auto await_frame = [&](uint64_t revision,
+            const std::function<bool(const NativeMapRenderer::Frame&)>& matches = {}) {
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
             do {
                 if (const auto error = interactive.failure()) std::rethrow_exception(error);
                 auto frame = interactive.latest();
-                if (frame && frame->revision == revision) return frame;
+                if (frame && frame->revision == revision && frame->full && (!matches || matches(frame->frame))) return frame;
                 std::this_thread::sleep_for(std::chrono::milliseconds(5));
             } while (std::chrono::steady_clock::now() < deadline);
             throw std::runtime_error("Latest interactive camera did not reach the display");
@@ -126,9 +159,9 @@ int main(int argc, char** argv) {
             if (center_pixel(device.Get(), context.Get(), current->frame)[inside ? 0 : 2] < 240)
                 throw std::runtime_error("Interactive renderer could not recycle completed textures");
         }
-        current = await_frame(interactive.submit({0, 0, 8, 0, 0}, R"({"type":"FeatureCollection","features":[]})"));
-        if (center_pixel(device.Get(), context.Get(), current->frame)[2] < 240)
-            throw std::runtime_error("Interactive map did not update its annotations in place");
+        const auto pixel_at_center = [&](const auto& frame) { return center_pixel(device.Get(), context.Get(), frame); };
+        current = await_frame(interactive.submit({0, 0, 8, 0, 0}, R"({"type":"FeatureCollection","features":[]})"),
+            [&](const auto& frame) { return pixel_at_center(frame)[2] >= 240; });
         InteractiveMapRenderer preview(128, 128, 1, style, true);
         const auto await_preview = [&](uint64_t revision) {
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
@@ -155,22 +188,24 @@ int main(int argc, char** argv) {
         current = await_frame(submit_overlays({
             {"replaymod-flights", R"({"type":"LineString","coordinates":[[-1,0],[1,0]]})"},
             {"replaymod-cursor", R"({"type":"Point","coordinates":[0,0]})"},
-        }));
-        const auto cursor = center_pixel(device.Get(), context.Get(), current->frame);
-        if (cursor[1] < 240 || cursor[0] > 15) throw std::runtime_error("Native cursor pixel was missing");
-        current = await_frame(submit_overlays({{"replaymod-cursor", R"({"type":"FeatureCollection","features":[]})"}}));
-        const auto flight = center_pixel(device.Get(), context.Get(), current->frame);
-        if (flight[0] < 240 || flight[1] < 240 || flight[2] > 15)
-            throw std::runtime_error("Clearing the native cursor unexpectedly changed the flight source");
+        }), [&](const auto& frame) {
+            const auto cursor = pixel_at_center(frame);
+            return cursor[1] >= 240 && cursor[0] <= 15;
+        });
+        current = await_frame(submit_overlays({{"replaymod-cursor", R"({"type":"FeatureCollection","features":[]})"}}),
+            [&](const auto& frame) {
+                const auto flight = pixel_at_center(frame);
+                return flight[0] >= 240 && flight[1] >= 240 && flight[2] <= 15;
+            });
         current = await_frame(interactive.submit({0, 0, 12, 0, 0}, {}, {}, {}, {}, false, {}, false, false, {
             {"replaymod-airports", R"({"type":"Point","coordinates":[0,0]})"},
-        }));
-        bool airport_visible = false;
-        for (const int x : {-4, 0, 4}) for (const int y : {-4, 0, 4}) {
-            const auto pixel = center_pixel(device.Get(), context.Get(), current->frame, x, y);
-            airport_visible |= pixel[0] > 140 && pixel[1] > 180 && pixel[2] > 180;
-        }
-        if (!airport_visible) throw std::runtime_error("Offline map did not render the airport symbol from system fonts");
+        }), [&](const auto& frame) {
+            for (const int x : {-4, 0, 4}) for (const int y : {-4, 0, 4}) {
+                const auto pixel = center_pixel(device.Get(), context.Get(), frame, x, y);
+                if (pixel[0] > 140 && pixel[1] > 180 && pixel[2] > 180) return true;
+            }
+            return false;
+        });
         std::cout << "Native map verified reusable DXGI textures, latest-camera frames, annotations, source queries and viewport projection.\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

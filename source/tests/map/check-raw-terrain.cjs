@@ -12,6 +12,7 @@ const oldTerrain = baseline && Object.fromEntries(['terrainWaterMask','terrainEx
 ]));
 const sources={};
 for(const file of ['features/map/RawTerrain','features/map/terrainExposure','features/map/terrainShaders','shared/gpu','shared/mapResource','features/map/elevation','features/map/water','features/map/elevationRange','features/map/terrainWaterMask','features/map/terrainTileClient']) sources[file]=ts.transpileModule(fs.readFileSync(path.join(root,file+'.ts'),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022,esModuleInterop:true}}).outputText.replace('import.meta.url','location.href');
+sources['shared/elevationSource']=compile(fs.readFileSync(path.join(root,'../shared/elevationSource.ts'),'utf8'));
 if (!app.commandLine.hasSwitch('user-data-dir')) {
  app.setPath('userData',fs.mkdtempSync(path.join(os.tmpdir(), 'replay-terrain-test-')));
 }
@@ -198,7 +199,7 @@ app.whenReady().then(async()=>{
     }
     return fetchResource(url,options);
    };
-   window.replaymod=new Proxy({}, {get(){throw new Error('Terrain must not use the Electron bridge');}});
+   if (window.replaymod) throw new Error('The terrain fixture must exercise the browser fetch path');
    let liveRaw;const create=RawTerrain.create;RawTerrain.create=async(...args)=>{liveRaw=await create(...args);return liveRaw;};
    const controller=new AbortController();
    let protocol;const register=window.maplibregl.addProtocol;window.maplibregl.addProtocol=(name,handler)=>{if(name==='elevation-dem')protocol=handler;register(name,handler);};

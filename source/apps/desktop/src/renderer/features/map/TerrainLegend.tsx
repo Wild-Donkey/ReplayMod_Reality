@@ -2,6 +2,7 @@ import { useEffect, useRef } from "react";
 import { requestGPUDevice, type GPU } from "../../shared/gpu";
 import { mappedTerrainLuminance, type TerrainAppearance, type TerrainRange } from "./terrainExposure";
 import { toneShader } from "./terrainShaders";
+import type {NativeTerrainLegendData} from "../../../shared/interactiveFrame";
 
 function gradient(range: TerrainRange, appearance: TerrainAppearance, ocean: boolean) {
   const stops = Array.from({length:33},(_,i) => {
@@ -63,18 +64,25 @@ function Gradient({range,appearance,ocean}: {range:TerrainRange;appearance:Terra
     <canvas ref={ref} aria-hidden="true" style={{position:"absolute",inset:0,width:"100%",height:"100%",visibility:"hidden"}}/>
   </div>;
 }
-export function TerrainLegend({appearance}: {appearance:TerrainAppearance|null}) {
+export function TerrainLegend({appearance, nativeRamps}: {appearance: TerrainAppearance | null; nativeRamps?: NativeTerrainLegendData}) {
   return <div className="elevation-legend" aria-label="当前视野海拔与海深图例">
     {[false,true].map(ocean=>{
-      const range=appearance ? (ocean?appearance.depth:appearance.land) : null;
+      const stops = nativeRamps && (ocean
+        ? nativeRamps.ocean.map(([height, color]) => [-height, color] as const).reverse()
+        : nativeRamps.land);
+      const nativeRange = ocean ? nativeRamps?.depthRange : nativeRamps?.landRange;
+      const range = nativeRange ?? (appearance ? (ocean ? appearance.depth : appearance.land) : null);
       const title=ocean?"海深":"海拔";
       const format=(value:number)=>value.toLocaleString("zh-CN",{maximumFractionDigits:range&&range[1]-range[0]<10?1:0});
       return <div key={title} className="elevation-legend-row">
         <span>{title}</span>
-        {range&&appearance?<div className="elevation-scale" title={`当前视野 ${title} ${format(range[0])}–${format(range[1])} 米；颜色跟随当前明暗映射`}>
-          <Gradient range={range} appearance={appearance} ocean={ocean}/>
+        {range?<div className="elevation-scale" title={`当前视野 ${title} ${format(range[0])}–${format(range[1])} 米；颜色跟随当前明暗映射`}>
+          {stops && nativeRange ? <div className="elevation-gradient" style={{backgroundImage:
+            `linear-gradient(to right,${stops.map(([height, color]) =>
+              `${color} ${100 * (height - nativeRange[0]) / Math.max(.1, nativeRange[1] - nativeRange[0])}%`).join(",")})`
+          }}/> : appearance && <Gradient range={range} appearance={appearance} ocean={ocean}/>}
           <div className="elevation-ticks">{range[1]-range[0]<.1?<span>{format(range[0])} m</span>:<><span>{format(range[0])}</span><span>{format((range[0]+range[1])/2)}</span><span>{format(range[1])} m</span></>}</div>
-        </div>:<span className="elevation-range-empty">{appearance?`当前视野无${ocean?"水域":"陆地"}`:"范围读取中…"}</span>}
+        </div>:<span className="elevation-range-empty">{appearance || nativeRamps ? `当前视野无${ocean?"水域":"陆地"}` : "范围读取中…"}</span>}
       </div>;
     })}
   </div>;

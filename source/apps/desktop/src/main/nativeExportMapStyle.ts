@@ -17,7 +17,7 @@ export async function loadNativeExportMapStyle(
   if (key) {
     const url = `https://api.maptiler.com/maps/dataviz-dark/style.json?key=${encodeURIComponent(key)}`;
     const provider = JSON.parse(new TextDecoder().decode(await resources.load(url, false, signal)));
-    base = nativeBasemapStyle(mapStyleWithLanguage(provider, language, locale), visibility, key);
+    base = nativeBasemapStyle(mapStyleWithLanguage(provider, language, locale), visibility, key, true);
   }
   return JSON.stringify(annotations ? styleWithAnnotations(base, annotationVisualGeometry(annotations)) : base);
 }

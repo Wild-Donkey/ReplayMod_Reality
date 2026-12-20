@@ -30,12 +30,11 @@ vm.runInNewContext(ts.transpileModule(fs.readFileSync('apps/desktop/src/shared/n
   compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}
 }).outputText,{exports:native.exports,require:id=>({'./basemapStyle':mod.exports,'./elevationSource':elevation.exports,'./mapPhotoStyle':photoStyle.exports})[id]});
 const {nativeBasemapStyle}=native.exports;
-const offline = native.exports.styleWithNativeFootprints(native.exports.styleWithAnnotations(
-  native.exports.offlineNativeBasemapStyle, {type:'FeatureCollection',features:[]}));
+const offline = native.exports.styleWithAnnotations(
+  native.exports.offlineNativeBasemapStyle, {type:'FeatureCollection',features:[]});
 assert.equal(offline.layers[0].type, 'background');
-assert.equal(offline.sources['replaymod-footprints'].type, 'geojson');
 assert.equal(offline.sources['replaymod-annotations'].type, 'geojson');
-assert.equal(Object.keys(offline.sources).length, 2);
+assert.equal(Object.keys(offline.sources).length, 1);
 const viewport = native.exports.styleWithNativeViewportOverlays(offline);
 for (const id of ['replaymod-cursor', 'replaymod-flights', 'replaymod-airports']) {
   assert.equal(viewport.sources[id].type, 'geojson');
@@ -69,6 +68,15 @@ assert.equal(enabled.sources[ocean.source].type,'vector');
 const water={id:'Water',type:'fill',source:'planet','source-layer':'water'};
 const coastal=nativeBasemapStyle({...provider,layers:[water,...layers]},{roads:true,buildings:true,elevation:true},'fixture');
 assert.equal(coastal.layers[coastal.layers.findIndex(layer=>layer.id===water.id)+1].id,ocean.id);
+const waterPaint=coastal.layers.find(layer=>layer.id===water.id).paint;
+assert.deepEqual(JSON.parse(JSON.stringify(waterPaint['fill-color'])), ['case',['==',['get','class'],'ocean'],'#141414','#000000']);
+assert.equal(waterPaint['fill-opacity'][2], 1, 'ocean polygons cover gaps in the shallow-water contours');
+assert(waterPaint['fill-opacity'][3]<.25, 'freshwater leaves the land elevation visible');
+const shadow=nativeBasemapStyle({...provider,layers:[{...water,id:'Water shadow'},water,...layers]},
+  {roads:true,buildings:true,elevation:true},'fixture');
+assert.equal(shadow.layers.find(layer=>layer.id==='Water shadow').layout.visibility,'none');
+const oceanColors=ocean.paint['fill-color'].slice(3).filter((_, index)=>index%2===1);
+assert(oceanColors.every(color=>/^#([0-9a-f]{2})\1\1$/i.test(color) && parseInt(color.slice(1,3),16)<=20));
 const disabled=nativeBasemapStyle(provider,{roads:false,buildings:false,elevation:false},'fixture');
 assert.equal(disabled.layers.length,layers.length);
 assert.equal(disabled.layers.find(layer=>layer.id==='Building').layout.visibility,'none');

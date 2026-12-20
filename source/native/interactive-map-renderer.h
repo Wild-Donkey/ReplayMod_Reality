@@ -3,6 +3,7 @@
 #include "map-renderer.h"
 #include "transit-selector.h"
 #include "terrain-meter.h"
+#include "footprint-geometry.h"
 #include <array>
 #include <condition_variable>
 #include <map>
@@ -19,7 +20,13 @@ public:
         // Keep the session alive until the consumer releases the texture.
         std::shared_ptr<NativeMapRenderer> renderer;
         NativeMapRenderer::Frame frame;
+        uint64_t sequence;
         uint64_t revision;
+        bool full;
+        Camera camera;
+        Camera input_camera;
+        std::shared_ptr<const footprint::Geometry::Projected> footprints;
+        std::optional<terrain_meter::Appearance> terrain;
     };
 
     InteractiveMapRenderer(uint32_t width, uint32_t height, double scale, std::string style, bool reuse_camera = false)
@@ -79,21 +86,43 @@ private:
 
     void run(uint32_t width, uint32_t height, double scale, const std::string& style, bool reuse_camera) noexcept {
         try {
-            auto renderer = std::make_shared<NativeMapRenderer>(width, height, scale, 4);
+            auto renderer = std::make_shared<NativeMapRenderer>(width, height, scale, 4,
+                reuse_camera ? MLN_MAP_MODE_STATIC : MLN_MAP_MODE_CONTINUOUS);
             if (style.rfind("https://", 0) == 0) renderer->load_style_url(style);
             else renderer->load_style(style);
 
             TransitSelector transit_selector;
             TransitSelector::Filters applied_filters;
             LayerVisibility applied_basemap_visibility;
-            terrain_meter::Meter terrain_meter;
+            terrain_meter::Meter terrain_meter(reuse_camera);
             std::optional<Camera> rendered_camera;
+            std::optional<Request> current;
+            bool select_when_loaded = false;
+            bool meter_when_loaded = false;
+            bool viewport_redraw = false;
+            uint64_t sequence = 0;
+            uint64_t footprint_revision = 0;
+            std::optional<footprint::Geometry> footprint_geometry;
+            std::shared_ptr<const footprint::Geometry::Projected> projected_footprints;
+            bool project_footprints = false;
+            const auto publish = [&](NativeMapRenderer::Frame texture, Camera camera, const Request& request,
+                                     const mln_frame_projection* projection = nullptr, bool full = true) {
+                if (std::exchange(project_footprints, false))
+                    projected_footprints = footprint_geometry && projection
+                        ? footprint_geometry->project(*renderer, camera, *projection, width, height, footprint_revision) : nullptr;
+                auto frame = std::make_shared<PresentedFrame>(PresentedFrame{renderer, std::move(texture),
+                    ++sequence, request.revision, full, camera, request.camera, projected_footprints, terrain_meter.appearance()});
+                std::lock_guard lock(mutex);
+                // Release the previous ring slot outside the submission lock.
+                ready.swap(frame);
+                completed = request.revision;
+            };
             const auto each_loom_layer = [](const char* source, const auto& apply) {
                 for (const auto* suffix : {"-lines", "-lines-casing", "-inner-connections", "-inner-connections-casing"})
                     apply(std::string(source) + suffix);
             };
             for (;;) {
-                Request request;
+                bool new_request;
                 std::optional<std::string> annotations;
                 std::optional<std::string> footprints;
                 std::optional<std::string> stations;
@@ -105,10 +134,12 @@ private:
                 std::map<std::string, std::string> overlays;
                 {
                     std::unique_lock lock(mutex);
-                    changed.wait(lock, [&] { return stopping || pending.has_value(); });
+                    const auto work = [&] { return stopping || pending.has_value(); };
+                    if (reuse_camera || !current) changed.wait(lock, work);
+                    else changed.wait_for(lock, std::chrono::milliseconds(60), work);
                     if (stopping) return;
-                    request = *pending;
-                    pending.reset();
+                    new_request = pending.has_value();
+                    if (new_request) current = std::exchange(pending, std::nullopt);
                     annotations.swap(pending_annotations);
                     footprints.swap(pending_footprints);
                     stations.swap(pending_stations);
@@ -119,6 +150,7 @@ private:
                     refresh_output = std::exchange(pending_output_refresh, false);
                     overlays.swap(pending_overlays);
                 }
+                const auto& request = *current;
                 if (reuse_camera && rendered_camera && !annotations && !footprints && !stations && !transit_visible &&
                     !select_transit && !basemap_visibility && !meter_terrain && !refresh_output && overlays.empty() &&
                     !NativeMapRenderer::needs_redraw(*rendered_camera, request.camera, std::hypot(width, height) / 2., scale)) {
@@ -127,7 +159,11 @@ private:
                     continue;
                 }
                 if (annotations) renderer->set_features("replaymod-annotations", *annotations);
-                if (footprints) renderer->set_features("replaymod-footprints", *footprints);
+                if (footprints) {
+                    footprint_geometry.emplace(*footprints);
+                    ++footprint_revision;
+                    project_footprints = true;
+                }
                 if (stations) renderer->set_features("urban-transit-station-points", *stations);
                 for (const auto& [source, features] : overlays) renderer->set_features(source, features);
                 if (basemap_visibility) {
@@ -139,11 +175,12 @@ private:
                     }
                     const auto elevation = basemap_visibility->find("replaymod-land-elevation");
                     if (elevation != basemap_visibility->end() && !elevation->second) {
-                        meter_terrain = false;
+                        meter_terrain = meter_when_loaded = false;
                         terrain_meter.enable(*renderer, false);
                     }
                 }
                 if (transit_visible) {
+                    if (!*transit_visible) select_transit = select_when_loaded = false;
                     const auto visibility = *transit_visible ? "\"visible\"" : "\"none\"";
                     for (const auto* layer : {"urban-transit-native-entrances-labels", "urban-transit-current-casing",
                         "urban-transit-current-lines", "urban-transit-stations", "urban-transit-station-labels"})
@@ -153,7 +190,30 @@ private:
                     });
                 }
                 if (meter_terrain) terrain_meter.enable(*renderer, true);
-                std::optional<NativeMapRenderer::Frame> texture(renderer->render(request.camera));
+                std::optional<NativeMapRenderer::Frame> texture;
+                if (reuse_camera) {
+                    texture.emplace(renderer->render(request.camera));
+                } else {
+                    select_when_loaded |= select_transit;
+                    meter_when_loaded |= meter_terrain;
+                    if (new_request && (!rendered_camera || rendered_camera->longitude != request.camera.longitude
+                        || rendered_camera->latitude != request.camera.latitude || rendered_camera->zoom != request.camera.zoom
+                        || rendered_camera->bearing != request.camera.bearing || rendered_camera->pitch != request.camera.pitch)) {
+                        renderer->set_camera(request.camera);
+                        rendered_camera = request.camera;
+                        project_footprints = true;
+                    }
+                    auto frame = renderer->render_available(std::exchange(viewport_redraw, false) || new_request);
+                    if (!frame) {
+                        std::lock_guard lock(mutex);
+                        completed = request.revision;
+                        continue;
+                    }
+                    publish(std::move(frame->texture), frame->camera, request, &frame->projection, frame->full);
+                    if (!frame->full) continue;
+                    select_transit = std::exchange(select_when_loaded, false);
+                    meter_terrain = std::exchange(meter_when_loaded, false);
+                }
                 bool viewport_updated = false;
                 if (select_transit && request.camera.zoom >= 6.) {
                     auto filters = transit_selector.select(*renderer, width, height, request.camera.zoom);
@@ -176,18 +236,16 @@ private:
                     applied_filters = std::move(filters);
                 }
                 if (meter_terrain) viewport_updated |= terrain_meter.update(*renderer, width, height);
+                if (!reuse_camera) {
+                    viewport_redraw = viewport_updated;
+                    continue;
+                }
                 if (viewport_updated) {
                     texture.reset();
                     texture.emplace(renderer->render(request.camera));
                 }
-                auto frame = std::make_shared<PresentedFrame>(PresentedFrame{renderer, std::move(*texture), request.revision});
                 rendered_camera = request.camera;
-                {
-                    std::lock_guard lock(mutex);
-                    // Release the previous ring slot outside the submission lock.
-                    ready.swap(frame);
-                    completed = request.revision;
-                }
+                publish(std::move(*texture), request.camera, request);
             }
         } catch (...) {
             std::lock_guard lock(mutex);

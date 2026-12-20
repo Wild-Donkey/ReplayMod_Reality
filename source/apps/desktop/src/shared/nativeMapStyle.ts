@@ -1,5 +1,6 @@
 import type {FeatureCollection, Geometry} from "geojson";
 import type {ExpressionSpecification, LayerSpecification, StyleSpecification} from "maplibre-gl";
+import type {NativeTerrainRamps} from "./interactiveFrame";
 import {buildingOpacity, compositeRoadLayers, elevationBuildingLayer, isBuildingLayer, isRoadLayer, ROAD_OPACITY_SCALE} from "./basemapStyle";
 import {elevationTileJSON} from "./elevationSource";
 import {photoPointRadiusStops} from "./mapPhotoStyle";
@@ -79,31 +80,21 @@ export function styleWithNativeTransit(style: StyleSpecification, apiKey: string
   }};
 }
 
-export function styleWithNativeFootprints(style: StyleSpecification): StyleSpecification {
-  const source = "replaymod-footprints";
-  const layers = [...style.layers];
-  const firstOverlay = layers.findIndex(layer => layer.id.startsWith("replaymod-annotations-"));
-  layers.splice(firstOverlay < 0 ? layers.length : firstOverlay, 0, {id: source, type: "heatmap", source, filter: ["==", ["get", "coarse"], true], paint: {
-    "heatmap-radius": ["interpolate", ["linear"], ["zoom"], 1, 2, 8, 3, 14, 5],
-    "heatmap-color": ["interpolate", ["linear"], ["heatmap-density"],
-      0, "rgba(185,245,197,0)", .18, "rgba(185,245,197,.20)", .55, "rgba(185,245,197,.68)", 1, "#ffffff"],
-  }}, {id: `${source}-points`, type: "circle", source, filter: ["==", ["get", "coarse"], false], paint: {
-    "circle-color": "#b9f5c5", "circle-opacity": .20, "circle-blur": .15,
-    "circle-radius": ["interpolate", ["linear"], ["zoom"], ...photoPointRadiusStops],
-  }}, {id: `${source}-lines`, type: "line", source, filter: ["==", ["geometry-type"], "LineString"],
-    layout: {"line-cap": "round", "line-join": "round"},
-    paint: {"line-color": "#b9f5c5", "line-opacity": .20,
-      "line-width": ["interpolate", ["linear"], ["zoom"], 1, .7, 8, 1.4, 14, 2.4]},
-  });
-  return {...style, layers, sources: {...style.sources, [source]: {type: "geojson", data: {type: "FeatureCollection", features: []}}}};
-}
+export const nativeTerrainDefaults: NativeTerrainRamps = {
+  land: [[-1000, "#191919"], [0, "#292929"], [650, "#444444"], [1400, "#565656"],
+    [2600, "#747474"], [5000, "#ababab"], [9000, "#dedede"]],
+  ocean: [[-12000, "#0e0e0e"], [-10000, "#101010"], [-7500, "#121212"], [-5000, "#131313"],
+    [-2500, "#141414"], [0, "#141414"]],
+};
+const minimapOceanStops = [[-12000, "#090d12"], [-6500, "#111820"], [-3500, "#192531"], [-1000, "#25343e"],
+  [-250, "#31414a"], [0, "#3e5058"]] as const;
 
-function terrainLayers(style: StyleSpecification, apiKey: string): StyleSpecification {
+function terrainLayers(style: StyleSpecification, apiKey: string, minimap: boolean): StyleSpecification {
   const source = "replaymod-land-elevation";
   const ocean = "replaymod-ocean-depth";
   const relief: LayerSpecification = {id: source, type: "color-relief", source, paint: {
     "color-relief-color": ["interpolate", ["linear"], ["elevation"],
-      -1000, "#191919", 0, "#292929", 650, "#444444", 1400, "#565656", 2600, "#747474", 5000, "#ababab", 9000, "#dedede"],
+      ...nativeTerrainDefaults.land.flat()],
     "color-relief-opacity": .85,
   }};
   const layers = [...style.layers];
@@ -118,7 +109,7 @@ function terrainLayers(style: StyleSpecification, apiKey: string): StyleSpecific
     id: ocean, type: "fill", source: ocean, "source-layer": "contour",
     filter: ["has", "depth"], paint: {
       "fill-color": ["interpolate", ["linear"], ["to-number", ["get", "depth"]],
-        -12000, "#090d12", -6500, "#111820", -3500, "#192531", -1000, "#25343e", -250, "#31414a", 0, "#3e5058"],
+        ...(minimap ? minimapOceanStops : nativeTerrainDefaults.ocean).flat()],
       "fill-antialias": false,
     },
   });
@@ -128,10 +119,22 @@ function terrainLayers(style: StyleSpecification, apiKey: string): StyleSpecific
   }};
 }
 
-export function nativeBasemapStyle(style: StyleSpecification, visibility: NativeBasemapVisibility, apiKey: string): StyleSpecification {
-  const roads = visibility.roads ? compositeRoadLayers(style.layers, ROAD_OPACITY_SCALE) : [];
+const MINIMAP_ROAD_OPACITY = 0.56;
+
+export function nativeBasemapStyle(style: StyleSpecification, visibility: NativeBasemapVisibility, apiKey: string,
+  minimap = false): StyleSpecification {
+  const roads = visibility.roads ? compositeRoadLayers(style.layers, minimap ? MINIMAP_ROAD_OPACITY : ROAD_OPACITY_SCALE) : [];
   const building = visibility.buildings ? elevationBuildingLayer(style.layers) : undefined;
-  const layers = style.layers.map(layer => {
+  const layers = style.layers.map((layer): LayerSpecification => {
+    if (!minimap && layer.type === "fill" && layer["source-layer"] === "water") {
+      if (/shadow/i.test(layer.id)) return {...layer, layout: {...layer.layout, visibility: "none" as const}};
+      const isOcean: ExpressionSpecification = ["==", ["get", "class"], "ocean"];
+      // Keep the original freshwater veil over land elevation. The ocean mask also
+      // covers shallows for which the depth source supplies no contour.
+      return {...layer, paint: {...layer.paint, "fill-color": ["case", isOcean, "#141414", "#000000"],
+        "fill-translate": [0, 0] as [number, number], "fill-opacity": ["case", isOcean, 1, .2 + .8 * (100 / 11000) ** .92],
+        "fill-outline-color": "rgba(0,0,0,0)"}};
+    }
     if (!isBuildingLayer(layer) && !(isRoadLayer(layer) && (!visibility.roads || roads.length))) return layer;
     return {...layer, layout: {...layer.layout, visibility: "none" as const}};
   });
@@ -139,13 +142,14 @@ export function nativeBasemapStyle(style: StyleSpecification, visibility: Native
   layers.splice(labels < 0 ? layers.length : labels, 0, ...roads,
     ...(building ? [{...building, paint: {"fill-color": "#fff", "fill-opacity": buildingOpacity}}] : []));
   const base = {...style, layers};
-  return visibility.elevation ? terrainLayers(base, apiKey) : base;
+  return visibility.elevation ? terrainLayers(base, apiKey, minimap) : base;
 }
 
 export type NativeBasemapLayerGroup = "roads" | "buildings" | "elevation";
 
-export function nativeViewportBasemapStyle(provider: StyleSpecification, visibility: NativeBasemapVisibility, apiKey: string) {
-  const style = nativeBasemapStyle(provider, {roads: true, buildings: true, elevation: true}, apiKey);
+export function nativeViewportBasemapStyle(provider: StyleSpecification, visibility: NativeBasemapVisibility, apiKey: string,
+  minimap = false) {
+  const style = nativeBasemapStyle(provider, {roads: true, buildings: true, elevation: true}, apiKey, minimap);
   const layersByGroup: Record<NativeBasemapLayerGroup, string[]> = {roads: [], buildings: [], elevation: []};
   const layers = style.layers.map(layer => {
     if (layer.layout?.visibility === "none") return layer;

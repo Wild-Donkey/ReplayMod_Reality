@@ -13,28 +13,48 @@ import type {FeatureCollection, Geometry} from "geojson";
 import type {InteractiveMapOverlay, NativeBasemapVisibility} from "../shared/nativeMapStyle";
 import {requestGPUDevice, type GPU} from "../renderer/shared/gpu";
 
-const hdrSurfaces = new WeakMap<HTMLCanvasElement, Promise<{device: GPU; context: GPU; width: number; height: number}>>();
+const mapSurfaces = new WeakMap<HTMLCanvasElement, Promise<{
+  device: GPU; context: GPU; width: number; height: number; format?: string;
+}>>();
 
-async function presentNativeHdr(canvas: HTMLCanvasElement, frame: VideoFrame) {
-  let pending = hdrSurfaces.get(canvas);
+function acceptsNativeMapFrame(canvas: HTMLCanvasElement, {camera, inputCamera}: WindowsSharedFrame) {
+  const target = canvas.dataset.nativeCameraTarget;
+  if (!camera || !target) return true;
+  if (canvas.dataset.nativeCameraMoving === "true") return canvas.dataset.nativeFrame !== "ready";
+  if (inputCamera) return inputCamera.join(" ") === target;
+  const [lng, lat, zoom, bearing, pitch] = target.split(" ").map(Number);
+  const wrap = (delta: number) => ((delta + 180) % 360 + 360) % 360 - 180;
+  const halfPixel = 180 / (512 * 2 ** zoom);
+  return Math.abs(wrap(camera[0] - lng)) <= halfPixel
+    && Math.abs(camera[1] - lat) <= halfPixel * Math.cos(lat * Math.PI / 180)
+    && Math.abs(camera[2] - zoom) < .0001
+    && Math.abs(wrap(camera[3] - bearing)) < .0001
+    && Math.abs(camera[4] - pitch) < .0001;
+}
+
+async function presentNativeTexture(canvas: HTMLCanvasElement, frame: VideoFrame, hdr: boolean, isCurrent: () => boolean) {
+  let pending = mapSurfaces.get(canvas);
   if (!pending) {
     pending = requestGPUDevice().then(device => {
       const context = (canvas as GPU).getContext("webgpu");
-      if (!context) throw new Error("Native HDR canvas has no WebGPU context");
-      void device.lost.then(() => hdrSurfaces.delete(canvas));
+      if (!context) throw new Error("Native map canvas has no WebGPU context");
+      void device.lost.then(() => mapSurfaces.delete(canvas));
       return {device, context, width: 0, height: 0};
-    }).catch(error => { hdrSurfaces.delete(canvas); throw error; });
-    hdrSurfaces.set(canvas, pending);
+    }).catch(error => { mapSurfaces.delete(canvas); throw error; });
+    mapSurfaces.set(canvas, pending);
   }
   const surface = await pending;
+  if (!isCurrent()) return;
   const {device, context} = surface;
   const width = frame.displayWidth, height = frame.displayHeight;
-  const probe = canvas.hasAttribute("data-probe-hdr");
-  if (surface.width !== width || surface.height !== height) {
+  const format = hdr ? "rgba16float" : "rgba8unorm";
+  const probe = hdr && canvas.hasAttribute("data-probe-hdr");
+  if (surface.width !== width || surface.height !== height || surface.format !== format) {
     canvas.width = surface.width = width;
     canvas.height = surface.height = height;
-    context.configure({device, format: "rgba16float", alphaMode: "premultiplied",
-      toneMapping: {mode: "extended"}, usage: probe ? 0x13 : 0x12}); // COPY_DST | RENDER_ATTACHMENT; probe also reads back.
+    context.configure({device, format, alphaMode: "premultiplied",
+      toneMapping: {mode: hdr ? "extended" : "standard"}, usage: probe ? 0x13 : 0x12}); // COPY_DST | RENDER_ATTACHMENT; probe also reads back.
+    surface.format = format;
   }
   const texture = context.getCurrentTexture();
   device.queue.copyExternalImageToTexture({source: frame}, {texture, premultipliedAlpha: true}, [width, height]);
@@ -49,6 +69,8 @@ async function presentNativeHdr(canvas: HTMLCanvasElement, frame: VideoFrame) {
     } finally {
       buffer.destroy();
     }
+  } else {
+    await device.queue.onSubmittedWorkDone();
   }
 }
 
@@ -60,10 +82,12 @@ ipcRenderer.on("native-map:textures", (event, canvasId: string) => {
   port.onmessage = async ({data}: MessageEvent<WindowsSharedFrame>) => {
       let imported: Electron.SharedTextureImportedSubtle | undefined;
       let failure: string | undefined;
+      let copyFinished = false;
       const release = () => port.postMessage({frame: data.frame, error: failure});
       try {
         const canvas = document.getElementById(canvasId);
         if (!(canvas instanceof HTMLCanvasElement)) return;
+        if (!acceptsNativeMapFrame(canvas, data)) return;
         latestFrame = data.frame;
         const sibling = canvas.nextElementSibling;
         const hdrOutput = sibling instanceof HTMLCanvasElement && sibling.hasAttribute("data-native-hdr-output") ? sibling : null;
@@ -77,9 +101,15 @@ ipcRenderer.on("native-map:textures", (event, canvasId: string) => {
         });
         const frame = imported.getVideoFrame();
         try {
-          if (data.pixelFormat === "rgbaf16") {
-            await presentNativeHdr(hdrOutput ?? canvas, frame);
-            if (document.getElementById(canvasId) !== canvas || latestFrame !== data.frame) return;
+          const hdr = data.pixelFormat === "rgbaf16";
+          if (hdr || hdrOutput?.hasAttribute("data-native-map-presentation")) {
+            const isCurrent = () => document.getElementById(canvasId) === canvas && latestFrame === data.frame
+              && acceptsNativeMapFrame(canvas, data);
+            // Copy into a canvas-owned GPU texture. Canvas2D can retain the imported
+            // video frame in its drawing list after VideoFrame.close().
+            await presentNativeTexture(hdrOutput ?? canvas, frame, hdr, isCurrent);
+            copyFinished = true;
+            if (!isCurrent()) return;
             if (hdrOutput) {
               hdrOutput.hidden = false;
               canvas.style.opacity = "0";
@@ -105,11 +135,19 @@ ipcRenderer.on("native-map:textures", (event, canvasId: string) => {
           }
         }
         finally { frame.close(); }
-        queueMicrotask(() => canvas.dispatchEvent(new Event("native-map-frame")));
+        if (data.camera) canvas.dataset.frameCamera = data.camera.join(" ");
+        if (data.terrain) canvas.dataset.terrainPaint = JSON.stringify(data.terrain);
+        else delete canvas.dataset.terrainPaint;
+        canvas.dispatchEvent(new Event("native-map-frame"));
       } catch (error) {
         failure = String(error);
       } finally {
-        if (imported) imported.release(release);
+        if (copyFinished) {
+          // The canvas owns its copy and the queue has finished reading the input.
+          // Electron can dispose of its import independently of the producer's lease.
+          imported?.release();
+          release();
+        } else if (imported) imported.release(release);
         else release();
       }
     };
@@ -162,7 +200,7 @@ export interface DesktopBridge {
   amfNativeMapExportAvailable: boolean;
   openNativeMap(id: string, width: number, height: number, visibility: NativeBasemapVisibility,
     annotations: FeatureCollection<Geometry>, preview?: boolean): Promise<boolean>;
-  moveNativeMap(id: string, camera: InteractiveMapCamera): void;
+  moveNativeMap(id: string, camera: InteractiveMapCamera, refresh?: boolean): void;
   updateNativeMapAnnotations(id: string, annotations: FeatureCollection<Geometry>): void;
   updateNativeMapOverlay(id: string, layer: InteractiveMapOverlay, features: FeatureCollection<Geometry>): void;
   updateNativeMapTransit(id: string, stations: FeatureCollection<Geometry>): void;
@@ -278,7 +316,8 @@ const bridge: DesktopBridge = Object.freeze({
   openNativeMap: (id: string, width: number, height: number, visibility: NativeBasemapVisibility,
     annotations: FeatureCollection<Geometry>, preview?: boolean) =>
     ipcRenderer.invoke("native-map:open", id, width, height, visibility, annotations, preview),
-  moveNativeMap: (id: string, camera: InteractiveMapCamera) => ipcRenderer.send("native-map:camera", id, camera),
+  moveNativeMap: (id: string, camera: InteractiveMapCamera, refresh?: boolean) =>
+    ipcRenderer.send("native-map:camera", id, camera, refresh),
   updateNativeMapAnnotations: (id: string, annotations: FeatureCollection<Geometry>) => ipcRenderer.send("native-map:annotations", id, annotations),
   updateNativeMapOverlay: (id: string, layer: InteractiveMapOverlay, features: FeatureCollection<Geometry>) =>
     ipcRenderer.send("native-map:overlay", id, layer, features),

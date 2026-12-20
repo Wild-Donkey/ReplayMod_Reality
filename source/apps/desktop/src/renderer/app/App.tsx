@@ -29,7 +29,7 @@ import {
   type AstronomyMapState, type ObservationPoint,
 } from "../features/astronomy/astronomy";
 import { FlightPanel } from "../features/flights/FlightPanel";
-import { defaultAstronomyLayerVisibility, defaultLayerVisibility, renderLayerLabels, type RenderLayerId } from "../render-engine/LayerVisibility";
+import { defaultAstronomyLayerVisibility, defaultLayerVisibility, renderLayerLabels, type LayerVisibility, type RenderLayerId } from "../render-engine/LayerVisibility";
 import {
   Timeline,
   type TimelineFocusRequest,
@@ -42,6 +42,14 @@ import { TrajectoryBuffer } from "../render-engine/buffers/TrajectoryBuffer";
 import type { FlightRouteSegment } from "../features/map/flights";
 
 type WorkspaceTab = "annotations" | "sources" | "flights" | "astronomy" | "export" | "settings";
+type MapTab = Exclude<WorkspaceTab, "sources" | "export">;
+const legacyLayerVisibility = readCached("render-layer-visibility", defaultLayerVisibility);
+const initialPageLayers: Record<MapTab, Partial<LayerVisibility>> = {
+  annotations: legacyLayerVisibility,
+  flights: legacyLayerVisibility,
+  settings: legacyLayerVisibility,
+  astronomy: defaultAstronomyLayerVisibility,
+};
 const tabs: {id: WorkspaceTab; label: string; path: string}[] = [
   {id: "annotations", label: "地图标注", path: "M12 21s7-6.2 7-12a7 7 0 1 0-14 0c0 5.8 7 12 7 12Z M15 9a3 3 0 1 1-6 0 3 3 0 0 1 6 0"},
   {id: "sources", label: "视频与导出", path: "M3 7h7l2 2h9v11H3Z M3 7V4h7l2 3 M10 12l5 3-5 3Z"},
@@ -75,7 +83,7 @@ const PanelHeader = ({
 );
 
 export function App() {
-  const [layerVisibility, setLayerVisibility] = useCachedState("render-layer-visibility", defaultLayerVisibility);
+  const [pageLayers, setPageLayers] = useCachedState("render-layer-visibility-by-page", initialPageLayers);
   const replaySceneRef = useRef<ReplayScene | null>(null);
   if (!replaySceneRef.current) replaySceneRef.current = new ReplayScene();
   const replayScene = replaySceneRef.current;
@@ -92,12 +100,17 @@ export function App() {
   const [previewHost,setPreviewHost] = useState<HTMLDivElement|null>(null);
   useEffect(()=>{if(activeTab === "export")setActiveTab("sources");},[activeTab,setActiveTab]);
   const astronomyActive = activeTab === "astronomy";
-  const [astronomyLayerVisibility, setAstronomyLayerVisibility] = useState(defaultAstronomyLayerVisibility);
-  const activeLayerVisibility = astronomyActive ? astronomyLayerVisibility : layerVisibility;
+  const layerPage = mediaActive ? "annotations" : activeTab;
+  const activeLayerVisibility = pageLayers[layerPage] ?? initialPageLayers[layerPage];
   const layerDefaults = astronomyActive ? defaultAstronomyLayerVisibility : defaultLayerVisibility;
-  const setActiveLayerVisibility = astronomyActive ? setAstronomyLayerVisibility : setLayerVisibility;
   const resolvedLayerVisibility = useMemo(() => ({...layerDefaults, ...activeLayerVisibility}), [layerDefaults, activeLayerVisibility]);
   useEffect(() => replayScene.setVisibility(resolvedLayerVisibility), [replayScene, resolvedLayerVisibility]);
+  const setLayerVisible = (id: RenderLayerId, visible: boolean) => {
+    const next = {...resolvedLayerVisibility, [id]: visible};
+    setPageLayers(previous => ({...previous, [layerPage]: next}));
+    // Saved-project exports use the map annotations page's layer settings.
+    if (layerPage === "annotations") writeCached("render-layer-visibility", next);
+  };
   const [observationOffset, setObservationOffset] = useState(() => -new Date().getTimezoneOffset());
   const [observationClock, setObservationClock] = useState(() => observationNow(observationOffset));
   const [observationPoint, setObservationPoint] = useState<ObservationPoint | null>(null);
@@ -670,7 +683,7 @@ export function App() {
             {(Object.keys(renderLayerLabels) as RenderLayerId[]).map(id => <button
               key={id} type="button" aria-pressed={resolvedLayerVisibility[id]}
               title={id === "transit" ? "轨道交通 · 城市级别显示线路，放大后显示站点、站名和出入口" : renderLayerLabels[id]}
-              onClick={() => setActiveLayerVisibility(previous => ({...layerDefaults, ...previous, [id]: !(previous[id] ?? layerDefaults[id])}))}
+              onClick={() => setLayerVisible(id, !resolvedLayerVisibility[id])}
             >{renderLayerLabels[id]}</button>)}
           </div>
           {!astronomyActive && ([
@@ -682,7 +695,7 @@ export function App() {
             disabled={tool.mode !== "select" && !annotationsReady}
             onClick={() => {
               if (tool.mode !== "select" && !resolvedLayerVisibility.annotations) {
-                setLayerVisibility(previous => ({...previous, annotations: true}));
+                setLayerVisible("annotations", true);
               }
               setDrawMode(tool.mode);
               setDraftCoordinates([]);
@@ -712,7 +725,6 @@ export function App() {
                 return;
               }
               if (tab.id === "astronomy") {
-                if (!astronomyActive) setAstronomyLayerVisibility(defaultAstronomyLayerVisibility);
                 setBottomPanelCollapsed(false);
               }
               setActiveTab(tab.id);
