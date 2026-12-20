@@ -30,37 +30,37 @@ export function AstronomyPanel({ state, date, offset, onTimeChange }: {
   const lightPollution = reading && reading.point === point ? reading.value : undefined;
 
   return <section className="astronomy-panel">
-    <p>点击地图选择观测点，拖动下方时间轴查看方位。</p>
     <h3>观测点</h3>
     <p>{state.point
       ? `${state.point[1].toFixed(4)}°, ${state.point[0].toFixed(4)}°`
-      : "尚未选择"}</p>
+      : "在地图上选点"}</p>
     {point && <dl className="astronomy-readout" aria-live="polite"><div>
       <dt>{lightPollution && lightPollution !== "error" && <i style={{background: lightPollution.color}}/>}光污染等级</dt>
       <dd>{lightPollution === undefined ? "查询中…" : lightPollution === "error" ? "数据暂不可用"
         : lightPollution === null ? "超出图集覆盖范围" : lightPollution.zone}</dd>
     </div></dl>}
     <SolarYearButton point={state.point} date={date} offset={offset}/>
-    <h3>当前方位 <small>正北 0° · 顺时针</small></h3>
-    <dl className="astronomy-readout">
-      {skyObjects.map(({ id, label, color }) => {
-        const direction = state.directions?.[id];
-        return <div key={id}>
-          <dt><i style={{ background: color }}/>{label}</dt>
-          <dd>{direction ? `高度 ${direction.altitude.toFixed(1)}° · 方位 ${direction.azimuth.toFixed(1)}°` : "—"}</dd>
-        </div>;
-      })}
-    </dl>
-    <h3>当日升落</h3>
-    <div className="astronomy-events">
-      {state.events.map(({ label, color, value }) => <button
-        key={label} type="button" disabled={!value} onClick={() => value && onTimeChange(Math.round(value.minute))}
-      >
-        <span><i style={{ background: color }}/>{label}</span><span>{value ? `${formatMinute(value.minute)} · ${value.azimuth.toFixed(1)}°` : "当日无事件"}</span>
-      </button>)}
-      {!state.point && <p>选点后显示日出、日落、月出和月落。</p>}
-    </div>
-    <p>升落按海平面理想地平线计算，山体和建筑遮挡未计入。</p>
+    {point && <>
+      <h3>当前方位 <small>正北 0° · 顺时针</small></h3>
+      <dl className="astronomy-readout">
+        {skyObjects.map(({ id, label, color }) => {
+          const direction = state.directions?.[id];
+          return <div key={id}>
+            <dt><i style={{ background: color }}/>{label}</dt>
+            <dd>{direction ? `高度 ${direction.altitude.toFixed(1)}° · 方位 ${direction.azimuth.toFixed(1)}°` : "—"}</dd>
+          </div>;
+        })}
+      </dl>
+      <h3>当日升落</h3>
+      <div className="astronomy-events">
+        {state.events.map(({ label, color, value }) => <button
+          key={label} type="button" disabled={!value} onClick={() => value && onTimeChange(Math.round(value.minute))}
+        >
+          <span><i style={{ background: color }}/>{label}</span><span>{value ? `${formatMinute(value.minute)} · ${value.azimuth.toFixed(1)}°` : "当日无事件"}</span>
+        </button>)}
+      </div>
+      <p>按理想地平线计算，未计入地形和建筑遮挡。</p>
+    </>}
     <h3>全球昼夜 <small>太阳高度</small></h3>
     <dl className="astronomy-readout">
       {twilightBands.map(({ label, minAltitude, zone }) => {
@@ -138,7 +138,6 @@ export function AstronomyTimeline({
           className="astronomy-event-tick" stroke={color}/>)}
         <line x1={minute} x2={minute} y1={0} y2={180} className="astronomy-playhead"/>
       </svg>
-      {!day && <p>选择地图上的观测点，查看 24 小时高度曲线。</p>}
     </div>
     <div className="astronomy-hours" aria-hidden="true">
       {hourTicks.map(hour => <span key={hour}>{formatMinute(hour * 60)}</span>)}

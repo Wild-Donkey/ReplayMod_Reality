@@ -500,7 +500,10 @@ export function FlightPanel({ dataset, apiKey, active, mapLanguage, systemLangua
 
   return <section className="library-section flight-panel">
     <h2 className="section-label">航行列表</h2>
-    <p className="flight-hint">100 米只用于筛选候选点；系统结合多个巡航高点、P90 高度、持续时间、位移和运动连续性排除海拔尖峰与低空误判。</p>
+    <details className="flight-hint">
+      <summary>识别依据</summary>
+      <p>100 米是候选点筛选门槛。识别还结合巡航高点、P90 高度、持续时间、位移和运动连续性，排除海拔尖峰与低空误判。</p>
+    </details>
     <div className="flight-library">
       <span>{database.layers.map(layer => `${layer.label} ${layer.airports.length.toLocaleString("zh-CN")}`).join(" · ")}</span>
     </div>

@@ -23,7 +23,6 @@ import maplibregl from "maplibre-gl";
 import { installMapScrollInput } from "./mapScrollInput";
 import {findNearestMapPoint, POINT_HIT_RADIUS} from "./nearestMapPoint";
 import type { MapLanguage } from "../../../shared/settings";
-import { TRANSIT_MIN_ZOOM, TRANSIT_NETWORKS } from "../../../shared/transitTiles";
 import { createPortal } from "react-dom";
 import type { PointDataset } from "../../../../../../packages/data/src";
 import "maplibre-gl/dist/maplibre-gl.css";
@@ -533,21 +532,7 @@ export function MapViewport({
     if (!map || status !== "ready") return;
     let failed = false;
     const update = () => {
-      if (!scene.current.visibility.transit) { setTransitStatus(""); return; }
-      if (nativeBasemap && !apiKey) { setTransitStatus("配置地图服务后可显示轨道交通"); return; }
-      if (map.getZoom() < TRANSIT_MIN_ZOOM) { setTransitStatus("轨道交通 · 继续放大显示线路"); return; }
-      if (nativeBasemap) { setTransitStatus(""); return; }
-      if (failed) { setTransitStatus("轨道交通数据加载失败"); return; }
-      const sources = TRANSIT_NETWORKS.map(network => `urban-transit-${network}`);
-      if (map.getSource("urban-transit-current")) sources.push("urban-transit-current");
-      if (!sources.every(source => map.getSource(source) && map.isSourceLoaded(source))) {
-        setTransitStatus("正在加载轨道交通…");
-        return;
-      }
-      const lines = (map.getStyle().layers ?? []).filter(layer => layer.id.startsWith("urban-transit-") && layer.type === "line" && !layer.id.endsWith("-feed"));
-      const visible = map.queryRenderedFeatures({layers: lines.map(layer => layer.id)}).length > 0;
-      setTransitStatus(visible ? "" : sources.some(source => map.querySourceFeatures(source, {sourceLayer: "lines"}).length > 0)
-        ? "轨道交通 · 继续放大显示线路" : "当前视野暂无轨道交通数据");
+      setTransitStatus(!nativeBasemap && scene.current.visibility.transit && failed ? "轨道交通数据加载失败" : "");
     };
     const onError = (event: maplibregl.ErrorEvent) => {
       if ("sourceId" in event && String(event.sourceId).startsWith("urban-transit-")) {
@@ -562,17 +547,15 @@ export function MapViewport({
       enabled = snapshot.visibility.transit;
       update();
     });
-    map.on("idle", update);
     map.on("moveend", onMove);
     map.on("error", onError);
     update();
     return () => {
       unsubscribe();
-      map.off("idle", update);
       map.off("moveend", onMove);
       map.off("error", onError);
     };
-  }, [apiKey, nativeBasemap, scene, status]);
+  }, [nativeBasemap, scene, status]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -1526,7 +1509,6 @@ export function MapViewport({
       {status === "loading" && (
         <div className="map-message">
           <strong>{apiKey ? "正在连接 MapTiler" : "正在打开地图"}</strong>
-          <span>{apiKey ? "加载全球矢量底图" : "加载本地足迹和标注"}</span>
         </div>
       )}
 

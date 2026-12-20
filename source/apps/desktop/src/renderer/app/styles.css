@@ -757,18 +757,6 @@ button:focus-visible {
   text-align: center;
 }
 
-.inspector-icon {
-  display: grid;
-  width: 27px;
-  height: 27px;
-  margin-bottom: 7px;
-  place-items: center;
-  border: 1px solid #777;
-  color: #aaa;
-  font-family: Georgia, serif;
-  font-style: italic;
-}
-
 .range-editor,
 .overlay-export {
   display: flex;
@@ -2557,15 +2545,6 @@ h2.section-label {
 
 .astronomy-chart polyline {
   stroke-width: 1.5;
-}
-
-.astronomy-chart p {
-  position: absolute;
-  inset: 0 0 0 35px;
-  display: grid;
-  place-items: center;
-  margin: 0;
-  pointer-events: none;
 }
 
 .astronomy-grid {

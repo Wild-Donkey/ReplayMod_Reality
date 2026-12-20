@@ -79,7 +79,7 @@ export function VideoPreview({source, range, time, playing, showOverlay, onOverl
     </div>
     {status && <div className="video-preview-status" role="status">
       {status}
-      {error && <button type="button" title="重新打开当前视频的预览" onClick={() => setRetry(value => value + 1)}>重新加载预览</button>}
+      {error && <button type="button" onClick={() => setRetry(value => value + 1)}>重新加载预览</button>}
     </div>}
   </div>;
 }

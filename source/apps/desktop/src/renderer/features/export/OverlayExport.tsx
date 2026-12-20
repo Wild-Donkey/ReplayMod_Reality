@@ -118,7 +118,7 @@ export function ExportWorkspace({current}: {current: OverlayExportProps | null})
 
   return <>
     {current ? <OverlayExport {...current} queueRunning={running} onEnqueue={enqueue} onBusyChange={setInteractiveBusy}/>
-      : <div className="inspector-empty"><div className="inspector-icon">i</div><p>载入轨迹后可导出视频。</p></div>}
+      : <div className="inspector-empty"><p>载入轨迹后可导出视频。</p></div>}
     {entries.length > 0 && <section className="export-queue" aria-label="导出队列">
       <div className="export-queue-actions">
         <h3>导出队列</h3>
@@ -409,7 +409,7 @@ function OverlayExport({dataset, movementDataset, range, apiKey, mapLanguage, sc
       // sample for the same preview, then request the newest timestamp.
       if (!values || !canDraw()) return;
       const covered = values[1] === 1;
-      const value = sample(frame.dataset, timestamp, values[0]);
+      const value = sample(frame.dataset, timestamp, values[0], values[3]);
       if (frame.settings.showMap && covered) {
         value.course = values[2];
         value.bearing = headingAt(timestamp) ?? value.course;
@@ -1087,7 +1087,7 @@ function OverlayExport({dataset, movementDataset, range, apiKey, mapLanguage, sc
         <label title={gpuSelected ? "共享纹理使用原片分辨率" : "设置成片的画面尺寸"}>分辨率{gpuSelected ? <span>{sourceSettings ? `原片 ${sourceSettings.width}×${sourceSettings.height}` : "等待原片"}</span> : <select value={`${settings.width}x${settings.height}`} onChange={(event) => {
           const [width, height] = event.target.value.split("x").map(Number); updateSettings({ width, height, followSource: false });
         }}><option value="1280x720">HD 1280×720</option><option value="1920x1080">Full HD 1920×1080</option><option value="3840x2160">4K 3840×2160</option></select>}</label>
-        <label title="每秒输出的画面帧数">帧率<select value={settings.fps} onChange={(event) => updateSettings({ fps: Number(event.target.value), followSource: false })}>{[24, 30, 60].map((value) => <option key={value}>{value}</option>)}</select></label>
+        <label>帧率<select value={settings.fps} onChange={(event) => updateSettings({ fps: Number(event.target.value), followSource: false })}>{[24, 30, 60].map((value) => <option key={value}>{value}</option>)}</select></label>
         <label title="MP4 将叠层合入视频，透明 WebM 可在剪辑软件中单独叠加">导出格式<select value={format} onChange={(event) => updateSettings({format: event.target.value as ExportSettings["format"]})}>
           <option value="h264">合成 MP4 · H.264</option>
           <option value="hevc">合成 MP4 · H.265</option>
@@ -1124,16 +1124,16 @@ function OverlayExport({dataset, movementDataset, range, apiKey, mapLanguage, sc
         <label className="check-row" title="沿用原片分辨率和帧率，目标码率模式下也沿用原片的近似码率"><input type="checkbox" disabled={!sourceSettings} checked={settings.followSource} onChange={(event) => applyFollowSource(event.target.checked)} />遵从原视频设置{sourceSettings ? `（${sourceSettings.width}×${sourceSettings.height} · ${sourceSettings.fps}fps）` : "（未载入视频）"}</label>
         <div className="export-estimate">
           预计文件大小：<strong>{estimatedSize === null ? "待估算" : `约 ${formatBytes(estimatedSize)}`}</strong>
-          <small>{useConstantQuality ? "试压区间中部最多 1 秒，按帧数推算。画面变化大时误差也会更大。" : gpuSelected
-            ? "按目标码率估算，实际文件大小取决于硬件编码器。"
-            : "按导出区间和目标码率估算。"}</small>
+          {(useConstantQuality || gpuSelected) && <small>{useConstantQuality
+            ? "试压区间中部最多 1 秒。画面变化越大，估算误差可能越大。"
+            : "实际大小取决于硬件编码器。"}</small>}
           {useConstantQuality && <button type="button" title={estimating ? "停止当前试压" : "试压区间中的一小段，估算整段文件大小"} disabled={!estimating && (queueRunning || progress !== null || !canStart)}
             onClick={estimating ? cancelActiveExport : () => void exportVideo(true)}>
             {estimating ? (progress === 1 ? "取消估算" : `取消估算 ${Math.min(99, Math.round((progress ?? 0) * 100))}%`) : "试压估算"}
           </button>}
           {useConstantQuality && (estimating ? activeEncoder : exportError) && <small role="status">{estimating ? activeEncoder : exportError}</small>}
         </div>
-        <label className="check-row" title="在预览和成片上显示时间、速度、海拔和坡度"><input type="checkbox" checked={settings.showStats} onChange={(event) => updateSettings({ showStats: event.target.checked })} />时间 / 速度 / 海拔 / 坡度</label>
+        <label className="check-row"><input type="checkbox" checked={settings.showStats} onChange={(event) => updateSettings({ showStats: event.target.checked })} />时间 / 速度 / 海拔 / 坡度</label>
         <label className="check-row" title="在预览和成片上显示道路底图、轨迹和方向箭头"><input type="checkbox" checked={settings.showMap} onChange={(event) => updateSettings({ showMap: event.target.checked })} />轨迹小地图</label>
         {nativeExportBlocked && <p role="status">当前视频、轨迹和编码设置无法使用 C++ 叠层导出。</p>}
         {settings.showMap && !nativeExportBlocked && (nativeMinimap
@@ -1142,7 +1142,7 @@ function OverlayExport({dataset, movementDataset, range, apiKey, mapLanguage, sc
           ? !window.replaymod?.settings.maptilerApiKey && <p role="status">小地图导出缺少地图配置。</p>
           : (mapFailure || !isMapReady) && <p role="status">{mapFailure ?? "正在加载道路地图…"}</p>)}
         <div className="dialog-actions">
-          <button type="button" title="关闭设置窗口，保留已选设置" onClick={() => setIsSettingsOpen(false)}>关闭</button>
+          <button type="button" onClick={() => setIsSettingsOpen(false)}>关闭</button>
           <button type="button" title="选择保存位置，保存当前导出设置到队列"
             disabled={selectingDestination || !canStart} onClick={() => void enqueueCurrent()}>加入队列</button>
           <button type="button" title="选择保存位置，导出当前区间" disabled={queueRunning || selectingDestination || progress !== null || !canStart} onClick={() => void exportVideo()}>导出</button>

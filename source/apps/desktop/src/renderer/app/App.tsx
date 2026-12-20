@@ -682,7 +682,7 @@ export function App() {
           <div className="render-layer-toggles" aria-label="图层开关">
             {(Object.keys(renderLayerLabels) as RenderLayerId[]).map(id => <button
               key={id} type="button" aria-pressed={resolvedLayerVisibility[id]}
-              title={id === "transit" ? "轨道交通 · 城市级别显示线路，放大后显示站点、站名和出入口" : renderLayerLabels[id]}
+              title={renderLayerLabels[id]}
               onClick={() => setLayerVisible(id, !resolvedLayerVisibility[id])}
             >{renderLayerLabels[id]}</button>)}
           </div>

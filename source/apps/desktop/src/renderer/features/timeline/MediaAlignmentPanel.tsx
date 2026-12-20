@@ -131,7 +131,7 @@ export function MediaAlignmentPanel({source, dataset, active, onPreviewOffsetCha
         onChange={event => editOffset(event.target.value)} />
       <button type="button" title="保存当前时间偏移" disabled={!canApply} onClick={() => void apply()}>{saving ? "写入中…" : "微调"}</button>
     </div>
-    <input id="media-fine-offset" title="拖动滑块预览小幅偏移，点击微调保存" className="alignment-slider" type="range" min="-30" max="30" step="0.01" value={fineOffset} disabled={!canEdit}
+    <input id="media-fine-offset" title="预览时间偏移" className="alignment-slider" type="range" min="-30" max="30" step="0.01" value={fineOffset} disabled={!canEdit}
       aria-label="调整时间偏移" aria-valuetext={`${signed(fineOffset)} 秒`} onChange={event => moveSlider(Number(event.target.value))} />
     <div className="alignment-slider-ticks" aria-hidden="true"><span>−30</span><span>0</span><span>+30</span></div>
     {start !== undefined && <p className="alignment-hint">正数推后，负数提前。点击「微调」保存对齐。</p>}
