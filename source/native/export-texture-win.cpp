@@ -53,7 +53,7 @@ void check(HRESULT status, const char* operation) {
 
 #include "instrument-overlay-win.h"
 #ifdef REPLAYMOD_NATIVE_MAP
-#include "interactive-map-renderer.h"
+#include "interactive-map-protocol.h"
 #endif
 #include "minimap-trail.h"
 #include "core/location_dataset.h"
@@ -2250,20 +2250,9 @@ void interactive_map(UINT width, UINT height, double scale, DWORD display_pid, b
   }
   const Handle display(OpenProcess(PROCESS_DUP_HANDLE, FALSE, display_pid));
   if (!display) throw std::runtime_error("Could not open map display process");
+  InteractiveMapRenderer renderer(width, height, scale, interactive_map_protocol::read_style(std::cin), reuse_camera);
+  interactive_map_protocol::Commands commands(renderer, interactive_map_protocol::FootprintPresentation::density);
   std::string line;
-  if (!std::getline(std::cin, line) || line.empty() || line.size() > 8 * 1024 * 1024) {
-    throw std::runtime_error("Invalid interactive map style");
-  }
-  InteractiveMapRenderer renderer(width, height, scale, std::move(line), reuse_camera);
-  std::optional<std::string> annotations;
-  std::map<std::string, std::string> overlays;
-  std::optional<std::string> footprints;
-  std::optional<std::string> stations;
-  std::optional<bool> transit_visible;
-  bool select_transit = false;
-  bool meter_terrain = false;
-  bool refresh_output = false;
-  std::optional<InteractiveMapRenderer::LayerVisibility> basemap_visibility;
   struct Lease {
     std::shared_ptr<const InteractiveMapRenderer::PresentedFrame> frame;
     uint64_t sequence = 0;
@@ -2332,77 +2321,22 @@ void interactive_map(UINT width, UINT height, double scale, DWORD display_pid, b
         }
         delivered_map_frame = frame->sequence;
         slot->sequence = ++delivered;
-        const auto camera = frame->camera;
-        const auto input_camera = frame->input_camera;
         slot->frame = std::move(frame);
         std::cout << "{\"frame\":" << delivered << ",\"handle\":\"" << reinterpret_cast<uintptr_t>(slot->remote)
           << "\",\"width\":" << image.width << ",\"height\":" << image.height
-          << ",\"format\":" << format << ",\"completed\":" << completed
-          << ",\"camera\":[" << std::setprecision(17) << camera.longitude << ',' << camera.latitude
-          << ',' << camera.zoom << ',' << camera.bearing << ',' << camera.pitch << ']'
-          << ",\"inputCamera\":[" << input_camera.longitude << ',' << input_camera.latitude
-          << ',' << input_camera.zoom << ',' << input_camera.bearing << ',' << input_camera.pitch << ']';
-                if (const auto& terrain = slot->frame->terrain) {
-                    const auto write_range = [](const auto& range) {
-                        if (range) std::cout << '[' << (*range)[0] << ',' << (*range)[1] << ']';
-                        else std::cout << "null";
-                    };
-                    std::cout << ",\"terrain\":{\"land\":" << (terrain->land.expression.empty() ? "null" : terrain->land.expression)
-                              << ",\"ocean\":" << (terrain->ocean.expression.empty() ? "null" : terrain->ocean.expression)
-                              << ",\"landRange\":";
-                    write_range(terrain->land.range);
-                    std::cout << ",\"depthRange\":";
-                    write_range(terrain->ocean.range);
-                    std::cout << '}';
-        }
+          << ",\"format\":" << format << ",\"completed\":" << completed;
+        interactive_map_protocol::write_frame_metadata(std::cout, *slot->frame);
         std::cout << '}' << std::endl;
-      } else if (line.rfind("annotations ", 0) == 0) {
-        if (line.size() > 8 * 1024 * 1024) throw std::runtime_error("Too much interactive map annotation data");
-        annotations = line.substr(12);
-      } else if (line.rfind("footprints ", 0) == 0) {
-        if (line.size() > 8 * 1024 * 1024) throw std::runtime_error("Too much interactive footprint data");
-        footprints = line.substr(11);
-      } else if (line.rfind("stations ", 0) == 0) {
-        if (line.size() > 8 * 1024 * 1024) throw std::runtime_error("Too much interactive station data");
-        stations = line.substr(9);
-      } else if (line.rfind("cursor ", 0) == 0 || line.rfind("flights ", 0) == 0 || line.rfind("airports ", 0) == 0) {
-        if (line.size() > 8 * 1024 * 1024) throw std::runtime_error("Too much interactive overlay data");
-        const auto separator = line.find(' ');
-        overlays.insert_or_assign("replaymod-" + line.substr(0, separator), line.substr(separator + 1));
-      } else if (line == "transit-visibility 0" || line == "transit-visibility 1") {
-        transit_visible = line.back() == '1';
-      } else if (line == "select-transit 1") {
-        select_transit = true;
-      } else if (line == "meter-terrain 1") {
-        meter_terrain = true;
       } else if (line.rfind("hdr-headroom ", 0) == 0) {
         std::istringstream value(line.substr(13));
         float headroom;
         std::string extra;
         if (!(value >> headroom) || !std::isfinite(headroom) || headroom < 1 || headroom > 16 || value >> extra)
           throw std::runtime_error("Invalid interactive HDR headroom");
-        refresh_output |= hdr_headroom != headroom;
+        if (hdr_headroom != headroom) commands.refresh_display();
         hdr_headroom = headroom;
-      } else if (line.rfind("basemap-visibility ", 0) == 0) {
-        if (line.size() > 65536) throw std::runtime_error("Too many native basemap layers");
-        std::istringstream fields(line.substr(19));
-        auto& layers = basemap_visibility.emplace();
-        std::string entry;
-        while (std::getline(fields, entry, '\t')) {
-          if (entry.size() < 2 || (entry.front() != '0' && entry.front() != '1'))
-            throw std::runtime_error("Invalid native basemap visibility");
-          layers.insert_or_assign(entry.substr(1), entry.front() == '1');
-        }
       } else {
-        std::istringstream fields(line);
-        std::string camera, extra;
-        InteractiveMapRenderer::Camera pose{};
-        if (!(fields >> camera >> pose.longitude >> pose.latitude >> pose.zoom >> pose.bearing >> pose.pitch) ||
-          camera != "camera" || fields >> extra) throw std::runtime_error("Invalid interactive map command");
-        renderer.submit(pose, std::exchange(annotations, std::nullopt), std::exchange(footprints, std::nullopt),
-          std::exchange(stations, std::nullopt), std::exchange(transit_visible, std::nullopt),
-          std::exchange(select_transit, false), std::exchange(basemap_visibility, std::nullopt),
-          std::exchange(meter_terrain, false), std::exchange(refresh_output, false), std::exchange(overlays, {}));
+        commands.read(line);
       }
     }
   }
