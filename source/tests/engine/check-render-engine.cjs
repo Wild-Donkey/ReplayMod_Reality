@@ -73,6 +73,7 @@ const loadModule = file => {
   };
   vm.runInNewContext(output, {
     ...frameHarness,
+    atob,
     exports: moduleObject.exports,
     module: moduleObject,
     require: localRequire,
@@ -460,6 +461,47 @@ assert.deepEqual([...buffer.altitudes], [0, 10, 20]);
 assert.ok(Math.abs(buffer.distances[1] - 1111.95) < 0.01);
 assert.ok(Math.abs(buffer.distances[2] - 2223.9) < 0.02);
 assert.deepEqual([...buffer.headings], [90, 90, 90]);
+const geography = loadModule(path.resolve('apps/desktop/src/renderer/shared/geography.ts'));
+const cropTimes = new Float64Array([10, 20, 20, 30, 40, 50]);
+assert.deepEqual([...geography.exportSliceBounds(cropTimes, 20, 30)], [0, 4]);
+assert.deepEqual([...geography.exportSliceBounds(cropTimes, 21, 25)], [2, 4]);
+assert.deepEqual([...geography.exportSliceBounds(cropTimes, 60, 70)], [5, 6]);
+assert.deepEqual([...geography.exportSliceBounds(cropTimes, -10, 0)], [0, 1]);
+assert.deepEqual([...geography.exportSliceBounds([], 20, 30)], [0, 0]);
+const crossings = new Float64Array([179.9, 0, -179.9, 0, -179.9, 0]);
+const crossingDistances = new Float64Array(3);
+const crossingHeadings = new Float32Array(3);
+geography.fillTrajectoryColumns(crossings, crossingDistances, crossingHeadings);
+assert.ok(Math.abs(crossingDistances[1] - 22238.98533) < 0.001);
+assert.equal(crossingDistances[1], crossingDistances[2]);
+assert.deepEqual([...crossingHeadings], [90, 0, 0]);
+assert.equal(geography.normalizeLongitudeDelta(180, 0), -180);
+assert.ok(Number.isNaN(geography.haversineMetres([NaN, 0], [0, 0])));
+const sampleTimes = new Float64Array([0, 1000, 2000]);
+const interpolated = geography.samplePosition(crossings, sampleTimes, 0, 1, 500);
+assert.equal(interpolated.position[0], 180);
+assert.equal(interpolated.fraction, 0.5);
+assert.equal(geography.samplePosition(crossings, new Float64Array([0, 0]), 0, 1, 500).fraction, 0);
+const instrumentCoordinates = [0, 0, .001, 0];
+const instruments = geography.sampleInstruments(instrumentCoordinates, sampleTimes, [100, 110], 0, 1, 500, NaN);
+assert.ok(Math.abs(instruments.speed - 400.752) < 1e-9);
+assert.equal(instruments.altitude, 105);
+assert.ok(Math.abs(instruments.grade - 1000 / 111.32) < 1e-9);
+const missingAltitude = geography.sampleInstruments(instrumentCoordinates, sampleTimes, [100, NaN], 0, 1, 500, 0);
+assert.equal(missingAltitude.speed, 0);
+assert.ok(Number.isNaN(missingAltitude.altitude) && Number.isNaN(missingAltitude.grade));
+
+const routeTimes = new Float64Array([0, 500, 1000, 1500, 2000, 2500]);
+const routePositions = new Float64Array(routeTimes.length * 2);
+geography.applyFlightRoutes(routeTimes, routePositions, [
+  {startTime: 0, endTime: 1000, path: [[179, 0], [179, 0], [-179, 0]]},
+  {startTime: 500, endTime: 2000, path: [[0, 0], [15, 0]]},
+  {startTime: 2000, endTime: 2500, path: [[90, 90], [90, 90]]},
+]);
+const expectedRouteLongitudes = [179, 180, 181, 10, 15, 0];
+for (const [index, expected] of expectedRouteLongitudes.entries()) {
+  assert.ok(Math.abs(routePositions[index * 2] - expected) < 1e-9);
+}
 const beforeMidpoint = buffer.sample(250);
 assert.equal(beforeMidpoint.index, 0);
 assert.ok(Math.abs(beforeMidpoint.position[0] - 0.0025) < 1e-12);
@@ -924,6 +966,15 @@ assert.ok(Math.abs(scene.current.cursor.coordinate[0] - 0.0025) < 1e-12);
 function checkMinimapTrail() {
   const {visibleTrail,MINIMAP_TRAIL_MILLISECONDS}=loadModule(path.join('apps','desktop','src','renderer','features','export','MinimapTrail.ts'));
   assert.equal(MINIMAP_TRAIL_MILLISECONDS,60000);
+  const {trailStart, trailStride} = loadModule(path.resolve('apps/desktop/src/renderer/shared/geography.ts'));
+  assert.equal(trailStart(0, 100000), 40000);
+  assert.equal(trailStart(0, 100000, {timeBounds: [0, 120000], footprintTimestamps: []}), 40000);
+  assert.equal(trailStart(0, 100000, {timeBounds: [0, 120000], footprintTimestamps: [30000, 41000, 90000, 95000, 100000, 100000]}), 90000);
+  assert.equal(trailStart(0, 100000, {timeBounds: [50000, 120000], footprintTimestamps: [35000, 42000, 49000]}), 50000);
+  assert.equal(trailStride(501), 2);
+  const stationary = visibleTrail([{x:180,y:180,time:10},{x:180,y:180,time:20}],360);
+  assert.equal(stationary.segments.length, 1);
+  assert.equal(stationary.newest, 20);
   const result=visibleTrail([{x:-180,y:180,time:0},{x:180,y:180,time:10000}],360);
   assert.equal(result.oldest,5000,'Invisible history must not compress the on-screen fade');
   assert.equal(result.newest,10000,'Only five visible seconds span the full fade');

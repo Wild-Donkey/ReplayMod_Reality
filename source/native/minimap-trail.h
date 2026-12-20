@@ -1,6 +1,9 @@
 #pragma once
 
+#include "core/geography.h"
+
 #include "core/map_rotation.h"
+#include "core/minimap_trail_geometry.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -12,8 +15,8 @@
 #include <stdexcept>
 #include <vector>
 
-struct TrailPoint { double x, y, time; };
-using TrailSegment = std::array<TrailPoint, 2>;
+using TrailPoint = minimap_trail::Point;
+using TrailSegment = minimap_trail::Segment;
 
 class MinimapAttitude {
 public:
@@ -36,8 +39,7 @@ public:
         if (!valid(*a)) a = b;
         if (!valid(*a)) return fallback;
         const auto [left, right] = bracket(anchors, time);
-        const double span = right->time - left->time;
-        const double fraction = span > 0. ? std::clamp((time - left->time) / span, 0., 1.) : 0.;
+        const auto fraction = geography::position_fraction(left->time, right->time, time);
         const double angle = *a->value + *left->value + fraction * (*right->value - *left->value);
         return std::fmod(std::fmod(angle, 360.) + 360., 360.);
     }
@@ -107,11 +109,10 @@ public:
             [](const TrailPoint& point, double value) { return point.time < value; });
         const auto right = std::min(bound, std::prev(timeline.end()));
         const auto left = right == timeline.begin() ? right : std::prev(right);
-        const double span = right->time - left->time;
-        const double fraction = span > 0 ? std::clamp((time - left->time) / span, 0., 1.) : 0.;
-        const double delta = right->x - left->x;
-        return {left->x + (delta - 360. * std::floor((delta + 180.) / 360.)) * fraction,
-            left->y + (right->y - left->y) * fraction, time};
+        double position[2];
+        const auto fraction = geography::position_fraction(left->time, right->time, time);
+        geography::interpolate_position(left->x, left->y, right->x, right->y, fraction, position);
+        return {position[0], position[1], time};
     }
 
     std::array<double, 3> metrics(double time, const std::vector<double>& altitudes) const {
@@ -122,17 +123,11 @@ public:
             [](const TrailPoint& point, double value) { return point.time < value; });
         const auto right = std::clamp(bound - timeline.begin(), std::ptrdiff_t{1},
             static_cast<std::ptrdiff_t>(timeline.size() - 1));
-        const double low = altitudes[right - 1], high = altitudes[right];
         const auto& a = timeline[right - 1];
         const auto& b = timeline[right];
-        const double elapsed = std::max(b.time - a.time, 1.);
-        const double fraction = std::clamp((time - a.time) / elapsed, 0., 1.);
-        const auto d = MapDisplacement::between(a.x, a.y, b.x, b.y);
-        const double distance = std::hypot(d.east, d.north);
-        const bool has_altitude = std::isfinite(low) && std::isfinite(high);
-        return {has_altitude ? low + (high - low) * fraction : missing,
-            has_altitude && distance > std::min(1., elapsed / 1000.) ? (high - low) / distance * 100. : missing,
-            distance * 3600. / elapsed};
+        const auto value = geography::sample_instruments(a.x, a.y, b.x, b.y, a.time, b.time,
+                                                         time, altitudes[right - 1], altitudes[right]);
+        return {value.altitude, value.grade, value.speed};
     }
 
     double course(double time) {
@@ -145,13 +140,8 @@ public:
                 double zoom, double bearing, std::vector<TrailSegment>& segments) const {
         segments.clear();
         if (timeline.empty()) return;
-        double start = std::max(timeline.front().time, timestamp - 60000);
-        if (!processed.empty() && timestamp >= processed_bounds[0] && timestamp <= processed_bounds[1]) {
-            auto index = std::upper_bound(processed.begin(), processed.end(), timestamp) - processed.begin();
-            if (index > 0) --index;
-            while (index > 0 && processed[index] > start && processed[index] - processed[index - 1] <= 10000) --index;
-            start = std::max({start, processed_bounds[0], processed[index]});
-        }
+        const double start = minimap_trail::start(timeline.front().time, timestamp, processed.data(),
+                                                   processed.size(), processed_bounds[0], processed_bounds[1]);
         const auto bound = [&](double time) {
             return std::lower_bound(timeline.begin(), timeline.end(), time, [](const auto& point, double value) { return point.time < value; });
         };
@@ -159,21 +149,21 @@ public:
         const TrailPoint head = position(start);
 
         constexpr double radians = .017453292519943295;
-        const auto mercator = [&](double lat) { return std::asinh(std::tan(std::clamp(lat, -85.051129, 85.051129) * radians)); };
-        const double center_y = mercator(center_lat), scale = 512. * std::exp2(zoom) / (360. * radians);
+        const double center_y = geography::mercator_northing(center_lat), scale = 512. * std::exp2(zoom) / (360. * radians);
         const double cosine = std::cos(bearing * radians), sine = std::sin(bearing * radians);
         const auto project = [&](TrailPoint p) {
             const double x = std::remainder(p.x - center_lon, 360.) * radians * scale;
-            const double y = (center_y - mercator(p.y)) * scale;
+            const double y = (center_y - geography::mercator_northing(p.y)) * scale;
             return TrailPoint{x * cosine + y * sine, y * cosine - x * sine, p.time};
         };
         auto previous = project(head);
         const auto add = [&](TrailPoint point) {
             const auto current = project(point);
-            clip(previous, current, segments);
+            TrailSegment segment;
+            if (minimap_trail::clip(previous, current, 0., 180., false, segment)) segments.push_back(segment);
             previous = current;
         };
-        const auto step = std::max<std::ptrdiff_t>(1, (last - first + 499) / 500);
+        const auto step = static_cast<std::ptrdiff_t>(minimap_trail::stride(last - first));
         for (auto index = first - timeline.begin(); index < last - timeline.begin(); index += step) {
             if (timeline[index].time > start) add(timeline[index]);
         }
@@ -182,18 +172,4 @@ public:
 
 private:
     std::optional<MapRotation> rotation;
-
-    static void clip(const TrailPoint& a, const TrailPoint& b, std::vector<TrailSegment>& segments) {
-        if (b.time < a.time || b.time - a.time > 300000) return;
-        const double dx = b.x - a.x, dy = b.y - a.y;
-        const double aa = dx * dx + dy * dy, bb = 2 * (a.x * dx + a.y * dy);
-        if (!(aa > 0)) return;
-        const double cc = a.x * a.x + a.y * a.y - 180. * 180.;
-        const double discriminant = bb * bb - 4 * aa * cc;
-        if (!(discriminant >= 0)) return;
-        const double root = std::sqrt(discriminant);
-        const double lo = std::max(0., (-bb - root) / (2 * aa)), hi = std::min(1., (-bb + root) / (2 * aa));
-        const auto mix = [&](double t) { return TrailPoint{a.x + dx * t, a.y + dy * t, a.time + (b.time - a.time) * t}; };
-        if (hi > lo) segments.push_back({mix(lo), mix(hi)});
-    }
 };

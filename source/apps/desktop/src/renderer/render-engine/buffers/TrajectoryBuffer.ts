@@ -1,7 +1,6 @@
-import { haversineMetres, normalizeLongitudeDelta } from "../../shared/geography";
+import { applyFlightRoutes, fillTrajectoryColumns, samplePosition } from "../../shared/geography";
 import { sortedBound } from "../../shared/sortedBounds";
 import type { PointDataset } from "../../../../../../packages/data/src";
-import { directionBearing } from "../../shared/trajectoryDirection";
 import type { FlightRouteSegment } from "../../features/map/flights";
 
 export class TrajectoryBuffer {
@@ -17,16 +16,11 @@ export class TrajectoryBuffer {
     if (time === null || !Number.isFinite(time) || this.length === 0) return null;
     const right = Math.min(this.length - 1, sortedBound(this.timestamps, time));
     const left = Math.max(0, right - 1);
-    const duration = this.timestamps[right] - this.timestamps[left];
-    const ratio = right === left || duration <= 0 ? 0 : Math.max(0, Math.min(1, (time - this.timestamps[left]) / duration));
-    const longitudeDelta = normalizeLongitudeDelta(this.positions[right * 2], this.positions[left * 2]);
+    const {position, fraction} = samplePosition(this.positions, this.timestamps, left, right, time);
     return {
-      position: [
-        this.positions[left * 2] + longitudeDelta * ratio,
-        this.positions[left * 2 + 1] + (this.positions[right * 2 + 1] - this.positions[left * 2 + 1]) * ratio,
-      ] as [number, number],
+      position,
       heading: this.headings[Math.min(left, this.headings.length - 1)] || 0,
-      index: ratio < 0.5 ? left : right,
+      index: fraction < 0.5 ? left : right,
     };
   }
 
@@ -52,25 +46,14 @@ export class TrajectoryBuffer {
     const buffer = new TrajectoryBuffer(length, timestamps, positions);
     for (let index = 0; index < length; index += 1) {
       const coordinateIndex = index * 2;
-      const current: [number, number] = [
-        dataset.timelineCoordinates[coordinateIndex],
-        dataset.timelineCoordinates[coordinateIndex + 1],
-      ];
       if (!positions) {
-        buffer.positions[coordinateIndex] = current[0];
-        buffer.positions[coordinateIndex + 1] = current[1];
+        buffer.positions[coordinateIndex] = dataset.timelineCoordinates[coordinateIndex];
+        buffer.positions[coordinateIndex + 1] = dataset.timelineCoordinates[coordinateIndex + 1];
       }
       if (!timestamps) buffer.timestamps[index] = dataset.timelineTimestamps[index];
       buffer.altitudes[index] = dataset.timelineAltitudes[index];
-      if (index === 0) continue;
-      const previous: [number, number] = [
-        buffer.positions[coordinateIndex - 2],
-        buffer.positions[coordinateIndex - 1],
-      ];
-      buffer.distances[index] = buffer.distances[index - 1] + haversineMetres(previous, current);
-      buffer.headings[index - 1] = directionBearing(previous, current);
     }
-    if (length > 1) buffer.headings[length - 1] = buffer.headings[length - 2];
+    fillTrajectoryColumns(buffer.positions, buffer.distances, buffer.headings);
     this.cache.set(dataset, buffer);
     return buffer;
   }
@@ -87,40 +70,9 @@ export class TrajectoryBuffer {
     buffer.altitudes.set(base.altitudes);
     const prepared = [...segments]
       .filter(segment => segment.endTime > segment.startTime && segment.path.length > 1)
-      .sort((a, b) => a.startTime - b.startTime)
-      .map(segment => {
-        const lengths = [0];
-        for (let index = 1; index < segment.path.length; index += 1) {
-          lengths[index] = lengths[index - 1] + haversineMetres(segment.path[index - 1], segment.path[index]);
-        }
-        return {...segment, lengths, total: lengths.at(-1)!};
-      });
-    let segmentIndex = 0;
-    for (let index = 0; index < buffer.length && segmentIndex < prepared.length; index += 1) {
-      const time = buffer.timestamps[index];
-      while (segmentIndex < prepared.length && time > prepared[segmentIndex].endTime) segmentIndex += 1;
-      const segment = prepared[segmentIndex];
-      if (!segment || time < segment.startTime || !(segment.total > 0)) continue;
-      const target = segment.total * Math.max(0, Math.min(1,
-        (time - segment.startTime) / (segment.endTime - segment.startTime)));
-      let right = 1;
-      while (right < segment.lengths.length - 1 && segment.lengths[right] < target) right += 1;
-      const left = right - 1;
-      const span = segment.lengths[right] - segment.lengths[left] || 1;
-      const ratio = (target - segment.lengths[left]) / span;
-      const start = segment.path[left];
-      const end = segment.path[right];
-      const longitudeDelta = normalizeLongitudeDelta(end[0], start[0]);
-      buffer.positions[index * 2] = start[0] + longitudeDelta * ratio;
-      buffer.positions[index * 2 + 1] = start[1] + (end[1] - start[1]) * ratio;
-    }
-    for (let index = 1; index < buffer.length; index += 1) {
-      const previous: [number, number] = [buffer.positions[index * 2 - 2], buffer.positions[index * 2 - 1]];
-      const current: [number, number] = [buffer.positions[index * 2], buffer.positions[index * 2 + 1]];
-      buffer.distances[index] = buffer.distances[index - 1] + haversineMetres(previous, current);
-      buffer.headings[index - 1] = directionBearing(previous, current);
-    }
-    if (buffer.length > 1) buffer.headings[buffer.length - 1] = buffer.headings[buffer.length - 2];
+      .sort((a, b) => a.startTime - b.startTime);
+    applyFlightRoutes(buffer.timestamps, buffer.positions, prepared);
+    fillTrajectoryColumns(buffer.positions, buffer.distances, buffer.headings);
     return buffer;
   }
 }

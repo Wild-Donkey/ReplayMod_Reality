@@ -1,8 +1,7 @@
 import type {PointDataset} from "../../../../../../packages/data/src";
-import {normalizeLongitudeDelta} from "../../shared/geography";
+import {exportSliceBounds, sampleInstruments, trailStart, trailStride} from "../../shared/geography";
 import {sortedBound} from "../../shared/sortedBounds";
 import {TrajectoryBuffer} from "../../render-engine/buffers/TrajectoryBuffer";
-import {MINIMAP_TRAIL_MILLISECONDS} from "./MinimapTrail";
 
 export const sample = (dataset: PointDataset, timestamp: number, speed = NaN) => {
   const trajectory = TrajectoryBuffer.fromPointDataset(dataset);
@@ -23,55 +22,32 @@ export const sample = (dataset: PointDataset, timestamp: number, speed = NaN) =>
     dataset.timelineTimestamps.length - 1,
   );
   const before = index - 1;
-  const t0 = dataset.timelineTimestamps[before];
-  const t1 = dataset.timelineTimestamps[index];
-  const ratio = Math.min(Math.max((timestamp - t0) / Math.max(t1 - t0, 1), 0), 1);
-  const lon0 = dataset.timelineCoordinates[before * 2];
-  const lat0 = dataset.timelineCoordinates[before * 2 + 1];
-  const lon1 = dataset.timelineCoordinates[index * 2];
-  const lat1 = dataset.timelineCoordinates[index * 2 + 1];
-  const latitudeRadians = ((lat0 + lat1) / 2) * Math.PI / 180;
-  const dx = normalizeLongitudeDelta(lon1, lon0) * 111_320 * Math.cos(latitudeRadians);
-  const dy = (lat1 - lat0) * 110_540;
-  const seconds = Math.max((t1 - t0) / 1000, 0.001);
-  const altitude0 = dataset.timelineAltitudes[before];
-  const altitude1 = dataset.timelineAltitudes[index];
-  const hasAltitude = Number.isFinite(altitude0) && Number.isFinite(altitude1);
-  const altitude = hasAltitude ? altitude0 + (altitude1 - altitude0) * ratio : Number.NaN;
+  const instruments = sampleInstruments(dataset.timelineCoordinates, dataset.timelineTimestamps,
+    dataset.timelineAltitudes, before, index, timestamp, speed);
   return {
-    longitude: shared?.position[0] ?? lon0,
-    latitude: shared?.position[1] ?? lat0,
-    speed: Number.isFinite(speed) ? speed : Math.hypot(dx, dy) / seconds * 3.6,
-    altitude,
-    grade: hasAltitude && Math.hypot(dx, dy) > Math.min(1, seconds) ? (altitude1 - altitude0) / Math.hypot(dx, dy) * 100 : Number.NaN,
+    longitude: shared?.position[0] ?? dataset.timelineCoordinates[before * 2],
+    latitude: shared?.position[1] ?? dataset.timelineCoordinates[before * 2 + 1],
+    ...instruments,
     bearing: 0,
     course: 0,
   };
 };
 
 export function sampleTrail(dataset: PointDataset, timestamp: number, value: ReturnType<typeof sample>) {
-  let trailStart = Math.max(dataset.timelineTimestamps[0] ?? timestamp, timestamp - MINIMAP_TRAIL_MILLISECONDS);
-  const processed = dataset.processedMotion;
-  if (processed && timestamp >= processed.timeBounds[0] && timestamp <= processed.timeBounds[1]) {
-    const times = processed.footprintTimestamps;
-    let index = sortedBound(times, timestamp);
-    if (times[index] !== timestamp) index--;
-    while (index > 0 && times[index] > trailStart && times[index] - times[index - 1] <= 10_000) index--;
-    trailStart = Math.max(trailStart, processed.timeBounds[0], times[Math.max(0, index)]);
-  }
-  const first = Math.max(0, sortedBound(dataset.timelineTimestamps, trailStart));
+  const start = trailStart(dataset.timelineTimestamps[0] ?? timestamp, timestamp, dataset.processedMotion);
+  const first = Math.max(0, sortedBound(dataset.timelineTimestamps, start));
   const last = Math.min(dataset.timelineTimestamps.length, sortedBound(dataset.timelineTimestamps, timestamp));
   // Interpolate both ends so the tail advances continuously, including
   // between sparse GPS samples. Never include points ahead of the pointer.
-  const position = TrajectoryBuffer.fromPointDataset(dataset).sample(trailStart)?.position;
+  const position = TrajectoryBuffer.fromPointDataset(dataset).sample(start)?.position;
   const trail = [{
     longitude: position?.[0] ?? dataset.timelineCoordinates[0],
     latitude: position?.[1] ?? dataset.timelineCoordinates[1],
-    time: trailStart,
+    time: start,
   }];
-  const step = Math.max(1, Math.ceil((last - first) / 500));
+  const step = trailStride(Math.max(0, last - first));
   for (let index = first; index < last; index += step) {
-    if (dataset.timelineTimestamps[index] <= trailStart) continue;
+    if (dataset.timelineTimestamps[index] <= start) continue;
     trail.push({longitude: dataset.timelineCoordinates[index * 2],
       latitude: dataset.timelineCoordinates[index * 2 + 1], time: dataset.timelineTimestamps[index]});
   }
@@ -80,13 +56,10 @@ export function sampleTrail(dataset: PointDataset, timestamp: number, value: Ret
 }
 
 export function clipOverlayDataset(dataset: PointDataset, start: number, end: number, retainGps = false): PointDataset {
-  const interval = (times: PointDataset["timelineTimestamps"]) => [
-    Math.max(0, sortedBound(times, start) - 1), Math.min(times.length, sortedBound(times, end) + 1),
-  ] as const;
-  const [left, right] = interval(dataset.timelineTimestamps);
-  const [footLeft, footRight] = retainGps ? interval(dataset.footprintTimestamps) : [0, 0];
+  const [left, right] = exportSliceBounds(dataset.timelineTimestamps, start, end);
+  const [footLeft, footRight] = retainGps ? exportSliceBounds(dataset.footprintTimestamps, start, end) : [0, 0];
   const motion = dataset.processedMotion;
-  const [motionLeft, motionRight] = motion ? interval(motion.footprintTimestamps) : [0, 0];
+  const [motionLeft, motionRight] = motion ? exportSliceBounds(motion.footprintTimestamps, start, end) : [0, 0];
   return {
     ...dataset,
     timelineTimestamps: dataset.timelineTimestamps.slice(left, right),

@@ -1,4 +1,6 @@
 #include "dataset_service.h"
+#include "binary_columns.h"
+#include "trajectory_range.h"
 #include "footprint_lod.h"
 #include "flight_detection.h"
 #include "flight_ground.h"
@@ -35,19 +37,10 @@ constexpr double max_id = 9'007'199'254'740'991.;
 constexpr double max_frame = 256 * 1024 * 1024;
 enum Command { open_csv, timeline, footprint, select_trajectory, release, fit, cancel, flights, ping = 10, ground_begin, ground_plan, ground_tile, ground_checkpoint, ground_flights, export_slice, fit_export };
 
-template<class Values>
-bool read(std::istream& input, Values& values) {
-    return bool(input.read(reinterpret_cast<char*>(values.data()), sizeof(typename Values::value_type) * values.size()));
-}
+using binary_columns::read;
+using binary_columns::write;
 
-template<class Values>
-void write(std::ostream& output, const Values& values) {
-    output.write(reinterpret_cast<const char*>(values.data()), sizeof(typename Values::value_type) * values.size());
-}
-
-bool natural(double value, double max) {
-    return value >= 0 && value <= max && value == std::floor(value);
-}
+using binary_columns::valid_count;
 
 struct Request {
     Id id;
@@ -73,11 +66,9 @@ bool write_export_slice(const Dataset& dataset, std::istream& input, std::ostrea
         input.peek() != std::char_traits<char>::eof()) return false;
     const auto range = [&](const LocationColumns& columns) {
         const auto& timestamps = columns.timestamps;
-        auto first = std::lower_bound(timestamps.begin(), timestamps.end(), times[0]);
-        auto last = std::lower_bound(first, timestamps.end(), times[1]);
-        if (first != timestamps.begin()) --first;
-        if (last != timestamps.end()) ++last;
-        return std::array<std::size_t, 2>{std::size_t(first - timestamps.begin()), std::size_t(last - first)};
+        const auto [first, last] = trajectory_range::with_neighbors(timestamps.size(), times[0], times[1],
+            [&](std::size_t index) { return timestamps[index]; });
+        return std::array<std::size_t, 2>{first, last - first};
     };
     const auto& original = *dataset.source;
     const auto& timeline = dataset.derived ? dataset.derived->timeline : original.timeline();
@@ -259,7 +250,7 @@ private:
         if (command == footprint) {
             std::array<double, 8> query;
             std::array<double, 1> count;
-            if (!read(input, query) || !read(input, count) || !natural(count[0], 100'000)) return "Invalid footprint viewport";
+            if (!read(input, query) || !read(input, count) || !valid_count(count[0], 100'000)) return "Invalid footprint viewport";
             std::vector<std::array<double, 2>> excluded(static_cast<std::size_t>(count[0]));
             for (auto& range : excluded) {
                 if (!read(input, range) || !std::isfinite(range[0]) || !std::isfinite(range[1]) ||
@@ -303,7 +294,7 @@ private:
         if (command == flights) {
             std::array<double, 2> parameters;
             const auto& columns = source->derived ? source->derived->timeline : source->source->timeline();
-            if (!read(input, parameters) || !natural(parameters[0], double(columns.timestamps.size()))) {
+            if (!read(input, parameters) || !valid_count(parameters[0], double(columns.timestamps.size()))) {
                 return "Invalid flight detection range";
             }
             const auto offset = static_cast<std::size_t>(parameters[0]);
@@ -330,7 +321,7 @@ private:
         if (!read(input, parameters)) return "Invalid trajectory request";
         const auto [result_id, start, requested_end, rate, supplied] = parameters;
         std::string revision;
-        if (!std::getline(input, revision, '\0') || !natural(supplied, 1)) return "Invalid camera orientation request";
+        if (!std::getline(input, revision, '\0') || !valid_count(supplied, 1)) return "Invalid camera orientation request";
         if (supplied == 1) {
             std::string bytes(std::istreambuf_iterator<char>(input), {});
             if (bytes.size() % 40 || bytes.size() > 160'000'000) return "Invalid camera orientation samples";
@@ -343,8 +334,8 @@ private:
             const auto range = trajectory_input_range(times, start, 0);
             if (range[1] > 0) end = times[static_cast<std::size_t>(range[1]) - 1] / 1000;
         }
-        if (result_id < 1 || !natural(result_id, max_id) || !std::isfinite(start) ||
-            !(end > start && end - start <= 49992) || rate < 1 || !natural(rate, 60)) return "无效的轨迹时间范围。";
+        if (result_id < 1 || !valid_count(result_id, max_id) || !std::isfinite(start) ||
+            !(end > start && end - start <= 49992) || rate < 1 || !valid_count(rate, 60)) return "无效的轨迹时间范围。";
         if (*request.cancelled) return "轨迹处理已取消。";
         std::ostringstream fit_input;
         write(fit_input, std::array<double, 5>{3, start, end, rate, 0});
@@ -416,8 +407,8 @@ int serve_datasets() {
     std::array<double, 4> header;
     while (read(std::cin, header)) {
         const auto [request, command, dataset, size] = header;
-        if (request < 1 || !natural(request, max_id) || !natural(command, fit_export) ||
-            dataset < 1 || !natural(dataset, max_id) || !natural(size, max_frame)) return 2;
+        if (request < 1 || !valid_count(request, max_id) || !valid_count(command, fit_export) ||
+            dataset < 1 || !valid_count(dataset, max_id) || !valid_count(size, max_frame)) return 2;
         std::string bytes(static_cast<std::size_t>(size), '\0');
         if (!read(std::cin, bytes)) return 2;
         service.post(static_cast<Command>(command), {static_cast<Id>(request), static_cast<Id>(dataset), static_cast<Command>(command), std::move(bytes), nullptr});

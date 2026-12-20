@@ -1,4 +1,5 @@
 #include "timeline_metrics.h"
+#include "binary_columns.h"
 #include "location_dataset.h"
 #include "map_rotation.h"
 
@@ -25,19 +26,10 @@ constexpr double speed_sample_ms = 250;
 constexpr std::size_t cache_limit = 32'768;
 using Vector = std::array<double, 3>;
 
-template<class Values>
-bool read(std::istream& input, Values& values) {
-    return bool(input.read(reinterpret_cast<char*>(values.data()), sizeof(double) * values.size()));
-}
+using binary_columns::read;
+using binary_columns::write;
 
-template<class Values>
-void write(std::ostream& output, const Values& values) {
-    output.write(reinterpret_cast<const char*>(values.data()), sizeof(double) * values.size());
-}
-
-bool valid_count(double count, double maximum) {
-    return count >= 0 && count <= maximum && count == std::floor(count);
-}
+using binary_columns::valid_count;
 
 struct PositionSamples {
     const std::vector<double>& times;

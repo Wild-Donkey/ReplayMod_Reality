@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/geography.h"
+
 #include "map-renderer.h"
 #include "native-json.h"
 
@@ -80,10 +82,6 @@ struct Geometry {
         // At close zoom one copy is enough unless the view spans the far side of the world.
         const double world_size = 512. * std::exp2(camera.zoom);
         const auto adjacent = world_size < 4. * std::hypot(width, height) ? 1 : 0;
-        constexpr double radians = .017453292519943295;
-        const auto mercator_y = [radians](double latitude) {
-            return .5 - std::asinh(std::tan(std::clamp(latitude, -85.051129, 85.051129) * radians)) / (360. * radians);
-        };
         const auto clip_y = [&](double x, double y, double w) {
             return (m.x.y * x + m.y.y * y + m.w.y) / w;
         };
@@ -97,7 +95,7 @@ struct Geometry {
         double correlation = 0;
         for (size_t i = 0; i < references.size(); ++i) {
             const double x = (references[i].longitude + 180.) / 360.;
-            const double y = mercator_y(references[i].latitude);
+            const double y = geography::mercator_world_y(references[i].latitude);
             const double w = m.x.w * x + m.y.w * y + m.w.w;
             if (w > 0) correlation += clip_y(x, y, w) * (reference_pixels[i].y - height / 2.);
         }
@@ -106,7 +104,7 @@ struct Geometry {
             pixels.clear();
             for (const auto& point : wrapped) {
                 const double x = (point.longitude + 180.) / 360. + copy;
-                const double y = mercator_y(point.latitude);
+                const double y = geography::mercator_world_y(point.latitude);
                 const double w = m.x.w * x + m.y.w * y + m.w.w;
                 pixels.push_back(w > 0 ? mln_screen_point{
                     (.5 + .5 * (m.x.x * x + m.y.x * y + m.w.x) / w) * width,

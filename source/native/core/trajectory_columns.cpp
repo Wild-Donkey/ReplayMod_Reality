@@ -1,4 +1,5 @@
 #include "trajectory_columns.h"
+#include "binary_columns.h"
 
 #include <algorithm>
 #include <array>
@@ -17,21 +18,10 @@ namespace {
 constexpr double missing = std::numeric_limits<double>::quiet_NaN();
 
 
-template<class Values>
-bool read(std::istream& input, Values& values) {
-    using Value = typename Values::value_type;
-    return bool(input.read(reinterpret_cast<char*>(values.data()), sizeof(Value) * values.size()));
-}
+using binary_columns::read;
+using binary_columns::write;
 
-template<class Values>
-void write(std::ostream& output, const Values& values) {
-    using Value = typename Values::value_type;
-    output.write(reinterpret_cast<const char*>(values.data()), sizeof(Value) * values.size());
-}
-
-bool valid_count(double count, double max) {
-    return count >= 0 && count <= max && count == std::floor(count);
-}
+using binary_columns::valid_count;
 
 } // namespace
 

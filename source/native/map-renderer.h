@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/geography.h"
+
 #include <maplibre_native_c.h>
 #include <chrono>
 #include <algorithm>
@@ -28,12 +30,9 @@ public:
 
     static bool needs_redraw(const Camera& previous, const Camera& next, double radius, double pixel_scale) {
         constexpr double radians = .017453292519943295;
-        const auto mercator_y = [&](double latitude) {
-            return std::asinh(std::tan(std::clamp(latitude, -85.051129, 85.051129) * radians));
-        };
         const double pixels_per_degree = (512. / 360.) * std::exp2(next.zoom);
         const double dx = std::remainder(next.longitude - previous.longitude, 360.) * pixels_per_degree;
-        const double dy = (mercator_y(next.latitude) - mercator_y(previous.latitude)) / radians * pixels_per_degree;
+        const double dy = (geography::mercator_northing(next.latitude) - geography::mercator_northing(previous.latitude)) / radians * pixels_per_degree;
         const double scale = std::exp2(next.zoom - previous.zoom);
         const double angle = std::abs(std::remainder(next.bearing - previous.bearing, 360.)) * radians;
         const double drift = std::hypot(dx, dy) + radius * (std::abs(scale - 1) + 2 * std::sin(angle / 2));

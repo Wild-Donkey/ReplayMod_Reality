@@ -1,4 +1,5 @@
 #include "trajectory_fit.h"
+#include "geography.h"
 #include "location_dataset.h"
 #include "trajectory_columns.h"
 #include "trajectory_seed.h"
@@ -19,8 +20,8 @@
 #endif
 
 namespace {
-constexpr double radians = 3.14159265358979323846 / 180;
-constexpr double metres = 6371000 * radians;
+constexpr double radians = geography::radians_per_degree;
+constexpr double metres = geography::spherical_earth_radius_metres * radians;
 constexpr int context_seconds = 4;
 using Position = std::array<double, 2>;
 struct Fix { double time; Position position; double altitude; double has_altitude; };
@@ -28,8 +29,6 @@ struct Attitude { double time; double yaw; };
 struct Stop { double start, end; Position position; };
 struct Calibration { double sign; double offset; double weight; };
 struct Basis { std::size_t index; std::array<double, 4> weights; std::array<double, 4> derivative; };
-
-double wrap(double angle) { return std::atan2(std::sin(angle), std::cos(angle)); }
 
 std::optional<double> nearest_yaw(const std::vector<Attitude>& attitude, double time) {
     if (attitude.empty()) return {};
@@ -89,7 +88,7 @@ std::optional<double> yaw_at(const std::vector<Attitude>& attitude, double time)
     const auto a = b - 1;
     if (a->time == time) return a->yaw;
     if (b == attitude.end() || b->time - a->time > .25) return {};
-    return a->yaw + wrap(b->yaw-a->yaw) * (time-a->time) / (b->time-a->time);
+    return a->yaw + geography::wrap_radians(b->yaw-a->yaw) * (time-a->time) / (b->time-a->time);
 }
 
 std::optional<Calibration> calibrate(const std::vector<Attitude>& attitude,
@@ -110,7 +109,7 @@ std::optional<Calibration> calibrate(const std::vector<Attitude>& attitude,
             const auto previous = sample - 1;
             const double dt = sample->time-previous->time;
             if (dt > .25) continue;
-            const auto yaw = previous->yaw + wrap(sample->yaw-previous->yaw)/2;
+            const auto yaw = previous->yaw + geography::wrap_radians(sample->yaw-previous->yaw)/2;
             dx += std::cos(yaw)*dt; dy += std::sin(yaw)*dt; covered += dt;
         }
         const double coherence = std::hypot(dx,dy)/duration;
@@ -183,7 +182,7 @@ Fit fit_interval(double start, double end, const std::vector<Fix>& anchors,
             if (!calibration) continue;
             for (double time = std::ceil(left); time < right && time <= end; ++time) {
                 const auto yaw = yaw_at(attitude,time), before = yaw_at(attitude,time-.5), after = yaw_at(attitude,time+.5);
-                if (!yaw || !before || !after || std::abs(wrap(*after-*before)) > 1.2) continue;
+                if (!yaw || !before || !after || std::abs(geography::wrap_radians(*after-*before)) > 1.2) continue;
                 const auto b = basis(time,first_knot);
                 const auto east = evaluate(seed,b.index,axis(b.derivative,1,0));
                 const auto north = evaluate(seed,b.index,axis(b.derivative,0,1));
@@ -266,7 +265,7 @@ int fit_trajectory(std::istream& input, std::ostream& output, const LocationColu
     const double longitude = fixes.front().lon, latitude = fixes.front().lat;
     const double longitude_scale = metres*std::max(.001,std::cos(latitude*radians));
     const auto project = [&](const GpsFix& fix) -> Fix {
-        return {fix.time-start,{wrap((fix.lon-longitude)*radians)/radians*longitude_scale,
+        return {fix.time-start,{geography::wrap_radians((fix.lon-longitude)*radians)/radians*longitude_scale,
                                (fix.lat-latitude)*metres},fix.altitude,fix.has_altitude};
     };
     std::vector<Fix> anchors, seeds;
@@ -313,13 +312,13 @@ int fit_trajectory(std::istream& input, std::ostream& output, const LocationColu
             }
         }
         const auto [east,north] = position;
-        return {start+time,wrap((longitude+east/longitude_scale)*radians)/radians,
+        return {start+time,geography::wrap_radians((longitude+east/longitude_scale)*radians)/radians,
                 std::clamp(latitude+north/metres,-90.,90.),seed.altitude,seed.has_altitude};
     };
     const auto emit = [&](double time) {
         const auto point = sample_point(time);
         const auto yaw = nearest_yaw(attitude, time);
-        const auto heading = yaw ? std::fmod(wrap(*yaw) / radians + 360, 360.)
+        const auto heading = yaw ? std::fmod(geography::wrap_radians(*yaw) / radians + 360, 360.)
                                  : std::numeric_limits<double>::quiet_NaN();
         write_numbers(output, std::array<double,6>{point[0],point[1],point[2],point[3],point[4],heading});
     };

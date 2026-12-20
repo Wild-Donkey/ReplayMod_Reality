@@ -1,20 +1,11 @@
 #pragma once
 
+#include "geography.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <vector>
-
-// Piecewise-linear lon/lat interpolation has a constant derivative per segment.
-// Use the same local tangent-plane scale as minimap speed, including dateline wrap.
-struct MapDisplacement {
-    double east, north; // metres
-
-    static MapDisplacement between(double lon0, double lat0, double lon1, double lat1) {
-        const double dx = std::remainder(lon1 - lon0, 360.) * 111320. * std::cos((lat0 + lat1) * .008726646259971648);
-        return {dx, (lat1 - lat0) * 110540.};
-    }
-};
 
 class MapRotation {
 public:
@@ -35,7 +26,7 @@ public:
                 while (next != fixes.end() && *next <= a.time) ++next;
                 constexpr double max_gap_ms = 10000.;
                 const bool gap = next != fixes.begin() && next != fixes.end() && *next - *(next - 1) > max_gap_ms;
-                const auto d = MapDisplacement::between(a.x, a.y, b.x, b.y);
+                const auto d = geography::MapDisplacement::between(a.x, a.y, b.x, b.y);
                 const double east = d.east * 1000. / span, north = d.north * 1000. / span;
                 // Reject drift below 0.3 m/s and trust the course fully from 2 m/s.
                 const double confidence = gap || span > max_gap_ms ? 0. :

@@ -36,11 +36,11 @@ app.whenReady().then(async()=>{
     drawCircularMinimap(ctx,null,null,0);
     const alpha=(x,y)=>ctx.getImageData(60+x,662+y,1,1).data[3];
     const background=alpha(180,240),outer=alpha(306,306),inner=alpha(296,296);
-    if(!(background>130&&background<170&&outer<10&&inner>outer&&inner<background&&alpha(0,0)===0))throw Error('Circular background or feather alpha failed');
+    if(!(Math.abs(background-255*.58*.7)<=2&&outer<10&&inner>outer&&inner<background&&alpha(0,0)===0))throw Error('Circular background or feather alpha failed');
     if(ctx.getImageData(605,805,1,1).data[3]!==255)throw Error('Map mask erased stats');
     const roads=document.createElement('canvas');roads.width=roads.height=360;const r=roads.getContext('2d');r.fillStyle='white';r.fillRect(0,0,360,360);
     ctx.clearRect(0,0,1920,1080);drawCircularMinimap(ctx,roads,null,0);
-    if(!(alpha(0,0)===0&&alpha(180,240)===255&&alpha(306,306)<25))throw Error('Roads escape the circular feather mask');
+    if(!(alpha(0,0)===0&&Math.abs(alpha(180,240)-255*.7)<=1&&alpha(306,306)<25))throw Error('Roads escape the circular feather mask');
     const north=(x,y)=>{
       const data=ctx.getImageData(60+x-14,662+y-14,28,28).data;
       let solid=0;for(let i=0;i<data.length;i+=4)if(data[i]>180&&data[i+1]<120&&data[i+2]<120&&data[i+3]>245)solid++;
@@ -51,7 +51,7 @@ app.whenReady().then(async()=>{
     ctx.clearRect(0,0,1920,1080);drawCircularMinimap(ctx,null,null,90);
     if(north(180,0)<20||north(0,180)!==0)throw Error('North-up compass must remain fixed while the pointer rotates');
     const eastPointer=ctx.getImageData(60+190,662+180,1,1).data;
-    if(eastPointer[1]<180||eastPointer[3]!==255)throw Error('Heading must be expressed by the pointer direction');
+    if(eastPointer[1]<180||Math.abs(eastPointer[3]-255*.7)>1)throw Error('Heading must be expressed by the pointer direction');
     results.push({backgroundAlpha:background,featherInnerAlpha:inner,featherOuterAlpha:outer,roadCornersTransparent:true,statsPreserved:true,compassOpaqueAtBoundary:true,compassNorthUp:true,pointerRotates:true});
     const trail=document.createElement('canvas');trail.width=trail.height=360;
     const tc=trail.getContext('2d');
@@ -60,7 +60,7 @@ app.whenReady().then(async()=>{
     if(!(old[3]<35&&newer[3]>220))throw Error('Visible five-second trail does not span the full fade range');
     ctx.clearRect(0,0,1920,1080);drawCircularMinimap(ctx,null,null,0);
     const pointer=ctx.getImageData(240,842,1,1).data;
-    if(!(pointer[1]>180&&Math.abs(pointer[0]/pointer[1]-70/225)<.04&&Math.abs(pointer[2]/pointer[1]-135/225)<.04&&pointer[3]===255))throw Error('Pointer must use opaque main-map mint: '+Array.from(pointer));
+    if(!(pointer[1]>180&&Math.abs(pointer[0]/pointer[1]-70/225)<.04&&Math.abs(pointer[2]/pointer[1]-135/225)<.04&&Math.abs(pointer[3]-255*.7)<=1))throw Error('Pointer must use main-map mint at minimap opacity: '+Array.from(pointer));
     results.push({visibleTrailOldAlpha:old[3],visibleTrailNewAlpha:newer[3],pointerMatchesTrail:true});
     host.remove();return results;
   };`;

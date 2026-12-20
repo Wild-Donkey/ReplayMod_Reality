@@ -1,7 +1,6 @@
-import { haversineMetres, normalizeLongitudeDelta } from "../../shared/geography";
+import { directionBearing, haversineMetres, normalizeLongitudeDelta } from "../../shared/geography";
 import { sortedBound } from "../../shared/sortedBounds";
 import type { PointDataset } from "../../../../../../packages/data/src";
-import { directionBearing } from "../../shared/trajectoryDirection";
 
 // Keep map trajectory sampling independent of the output video frame grid.
 export const MAP_TRAJECTORY_HZ = 30;

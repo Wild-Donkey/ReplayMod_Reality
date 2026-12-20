@@ -1,22 +1,21 @@
 #include "trajectory_seed.h"
+#include "geography.h"
 
 #include <algorithm>
 #include <cmath>
 #include <vector>
 
 namespace {
-constexpr double radius = 6371000;
-constexpr double rad = 3.14159265358979323846 / 180;
+constexpr double radius = geography::spherical_earth_radius_metres;
+constexpr double rad = geography::radians_per_degree;
 constexpr double margin = 4;
 constexpr std::size_t max_points = 500000;
-
-double wrap(double angle) { return std::atan2(std::sin(angle), std::cos(angle)); }
 
 struct Vector { double east, north; };
 struct Velocity { double seconds, lon, lat; };
 
 Vector displacement(const GpsFix& a, const GpsFix& b) {
-    return {wrap((b.lon-a.lon)*rad)*radius*std::cos(a.lat*rad), (b.lat-a.lat)*rad*radius};
+    return {geography::wrap_radians((b.lon-a.lon)*rad)*radius*std::cos(a.lat*rad), (b.lat-a.lat)*rad*radius};
 }
 
 double distance(const GpsFix& a, const GpsFix& b) {
@@ -47,7 +46,7 @@ bool build_gps_seeds(const std::vector<GpsFix>& fixes, double start, double end,
         if (first/dt > 100 && second/du > 100 && direct/(dt+du) < 50 &&
             first+second > std::max(100.,direct*4)) {
             const double ratio = dt/(dt+du);
-            corrected[i].lon = wrap(a.lon*rad+wrap((c.lon-a.lon)*rad)*ratio)/rad;
+            corrected[i].lon = geography::wrap_radians(a.lon*rad+geography::wrap_radians((c.lon-a.lon)*rad)*ratio)/rad;
             corrected[i].lat = a.lat+(c.lat-a.lat)*ratio;
             if (b.time >= start && b.time <= end) ++seeds.corrected;
         }
@@ -59,7 +58,7 @@ bool build_gps_seeds(const std::vector<GpsFix>& fixes, double start, double end,
         const auto& a = corrected[i-1];
         const auto& b = corrected[i];
         const double dt = b.time-a.time;
-        velocities.push_back({dt,wrap((b.lon-a.lon)*rad)/dt,(b.lat-a.lat)*rad/dt});
+        velocities.push_back({dt,geography::wrap_radians((b.lon-a.lon)*rad)/dt,(b.lat-a.lat)*rad/dt});
     }
     const auto slope = [&](std::size_t index) {
         if (index == 0) return velocities.front();
@@ -112,7 +111,7 @@ bool build_gps_seeds(const std::vector<GpsFix>& fixes, double start, double end,
             const double x = smooth(delta.east,left_tangent.east,right_tangent.east,ratio);
             const double y = smooth(delta.north,left_tangent.north,right_tangent.north,ratio);
             const bool altitude = a.has_altitude && b.has_altitude && std::isfinite(a.altitude) && std::isfinite(b.altitude);
-            seeds.points.push_back({time,wrap(a.lon*rad+x/lon_scale)/rad,a.lat+y/radius/rad,
+            seeds.points.push_back({time,geography::wrap_radians(a.lon*rad+x/lon_scale)/rad,a.lat+y/radius/rad,
                                     altitude ? a.altitude+(b.altitude-a.altitude)*ratio : 0.,
                                     altitude ? 1. : 0.});
             ++baseline_count;
