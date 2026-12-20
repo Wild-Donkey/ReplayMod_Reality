@@ -1,11 +1,13 @@
 #include "timeline_metrics.h"
 #include "location_dataset.h"
+#include "map_rotation.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
@@ -142,6 +144,7 @@ void pixel_counts(const std::vector<double>& times, double start, double end, st
 
 struct TimelineMetrics::State {
     const LocationColumns empty;
+    std::optional<MapRotation> rotation;
     std::shared_ptr<PositionSamples> raw;
     PositionSamples processed;
     const std::vector<double>& photos;
@@ -166,7 +169,7 @@ std::pair<double, bool> TimelineMetrics::frame(double time) {
     return {samples.smoothed_speed(time), !active || samples.has_coverage(time)};
 }
 
-bool TimelineMetrics::evaluate(std::istream& input, std::ostream& output) {
+bool TimelineMetrics::evaluate(std::istream& input, std::ostream& output, const LocationColumns* trajectory) {
     std::array<double, 5> query;
     if (!read(input, query)) return false;
     auto& raw = *state->raw;
@@ -174,7 +177,7 @@ bool TimelineMetrics::evaluate(std::istream& input, std::ostream& output) {
     const auto& photos = state->photos;
     const auto [processed_start, processed_end] = state->processed_bounds;
     const auto [operation, start, end, count, bandwidth] = query;
-    if (!valid_count(operation, 6) || !std::isfinite(start) || !std::isfinite(end) || end < start ||
+    if (!valid_count(operation, 7) || !std::isfinite(start) || !std::isfinite(end) || end < start ||
         !valid_count(count, 1'000'000) || (operation >= 2 && operation <= 3 && count == 0)) return false;
     if (operation == 2 || operation == 3) {
         std::vector<double> values(static_cast<std::size_t>(count));
@@ -184,12 +187,21 @@ bool TimelineMetrics::evaluate(std::istream& input, std::ostream& output) {
         std::vector<double> times(static_cast<std::size_t>(count));
         if (!read(input, times)) return false;
         std::vector<double> result;
-        result.reserve(times.size() * (operation == 6 ? 2 : 1));
+        // Opcode 7 appends the map course without changing the existing pair protocol.
+        if (operation == 7 && !state->rotation) {
+            if (!trajectory) return false;
+            state->rotation.emplace(trajectory->timestamps.size(), [trajectory](std::size_t i) {
+                struct Point { double x, y, time; };
+                return Point{trajectory->coordinates[2 * i], trajectory->coordinates[2 * i + 1], trajectory->timestamps[i]};
+            }, raw.times);
+        }
+        result.reserve(times.size() * static_cast<std::size_t>(operation - 4));
         for (const auto time : times) {
-            if (operation == 6) {
+            if (operation >= 6) {
                 const auto [speed, covered] = frame(time);
                 result.push_back(speed);
                 result.push_back(covered);
+                if (operation == 7) result.push_back(state->rotation->at(time));
             } else {
                 const auto in_processed = std::isfinite(processed_start) && time >= processed_start && time <= processed_end;
                 result.push_back(!in_processed || processed.has_coverage(time));
@@ -225,7 +237,7 @@ int serve_timeline_metrics() {
     std::array<double, 6> header;
     if (!read(std::cin, header)) return 2;
     const auto [version, raw_count, processed_count, photo_count, processed_start, processed_end] = header;
-    if (version != 1 || !valid_count(raw_count, 20'000'000) || !valid_count(processed_count, 20'000'000) ||
+    if ((version != 1 && version != 2) || !valid_count(raw_count, 20'000'000) || !valid_count(processed_count, 20'000'000) ||
         !valid_count(photo_count, 20'000'000)) return 2;
     const auto load = [](double count, LocationColumns& columns) {
         columns.timestamps.resize(static_cast<std::size_t>(count));
@@ -237,9 +249,14 @@ int serve_timeline_metrics() {
     std::vector<double> photos(static_cast<std::size_t>(photo_count));
     if (!load(raw_count, raw) || !load(processed_count, processed) || !read(std::cin, photos) ||
         !std::is_sorted(photos.begin(), photos.end())) return 2;
+    LocationColumns trajectory;
+    if (version == 2) {
+        std::array<double, 1> count;
+        if (!read(std::cin, count) || !valid_count(count[0], 20'000'000) || !load(count[0], trajectory)) return 2;
+    }
     TimelineMetrics metrics(raw, photos, &processed, {processed_start, processed_end});
     while (std::cin.peek() != std::char_traits<char>::eof()) {
-        if (!metrics.evaluate(std::cin, std::cout) || !std::cout.flush()) return 2;
+        if (!metrics.evaluate(std::cin, std::cout, version == 2 ? &trajectory : &raw) || !std::cout.flush()) return 2;
     }
     return std::cin.eof() ? 0 : 2;
 }

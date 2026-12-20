@@ -1,10 +1,39 @@
 import { haversineMetres, normalizeLongitudeDelta } from "../../shared/geography";
 import { sortedBound } from "../../shared/sortedBounds";
-import type { PointDataset, TimeBounds } from "../../../../../../packages/data/src";
-import type { TrajectoryBuffer } from "../../render-engine/buffers/TrajectoryBuffer";
+import type { PointDataset } from "../../../../../../packages/data/src";
 import { directionBearing } from "../../shared/trajectoryDirection";
 
-export const HEADING_HALF_WINDOW_MS = 1_500;
+// Keep map trajectory sampling independent of the output video frame grid.
+export const MAP_TRAJECTORY_HZ = 30;
+
+// A course-track carries positions and a separate coverage column. Keep the
+// prefix so starting an export during a long stop retains the arrival angle.
+// Only raw observation times can reveal outages bridged by the spline.
+export function mapCourseTrack(dataset: PointDataset, start: number, end: number): PointDataset {
+  const times = dataset.timelineTimestamps;
+  const right = Math.min(times.length, sortedBound(times, end) + 1);
+  const limit = 2_000_000; // native trail protocol limit per column
+  const left = Math.max(0, right - limit);
+  const fixes = dataset.footprintTimestamps;
+  const lastFix = Math.min(fixes.length, sortedBound(fixes, times[right - 1] ?? end) + 1);
+  const firstFix = Math.max(0, lastFix - limit, sortedBound(fixes, times[left] ?? end) - 1);
+  // DJI calibration retains the original one-minute context on both sides.
+  const from = Math.max(0, sortedBound(fixes, start - 61_000) - 1);
+  const to = Math.min(fixes.length, sortedBound(fixes, end + 61_000) + 1);
+  return {
+    ...dataset, pointCount: right - left, footprintPointCount: to - from, photoPointCount: 0,
+    footprintTimestamps: fixes.slice(from, to),
+    footprintCoordinates: dataset.footprintCoordinates.slice(2 * from, 2 * to),
+    timelineTimestamps: times.slice(left, right),
+    timelineCoordinates: dataset.timelineCoordinates.slice(left * 2, right * 2),
+    timelineAltitudes: [], photoCoordinates: [], photoTimestamps: [],
+    // nativeTrailChunks serializes only these timestamps and bounds after the
+    // positions. The camera/trail dataset keeps its own fitted motion samples.
+    processedMotion: {
+      footprintTimestamps: fixes.slice(firstFix, lastFix), footprintCoordinates: [], timeBounds: dataset.timeBounds,
+    },
+  };
+}
 
 export function nearestAbsoluteHeading(times: ArrayLike<number>, headings: ArrayLike<number> | undefined, time: number) {
   if (!headings || !times.length || headings.length !== times.length) return null;
@@ -58,16 +87,4 @@ export function calibrateMediaHeading(dataset: PointDataset, times: Float64Array
     const fraction = a === b ? 0 : Math.max(0, Math.min(1, (time - a.time) / (b.time - a.time)));
     return ((yaw + a.offset + fraction * (b.offset - a.offset)) % 360 + 360) % 360;
   };
-}
-
-export function minimapHeading(trajectory: TrajectoryBuffer, time: number, bounds: TimeBounds, fallback: number) {
-  const before = trajectory.sample(Math.max(bounds[0], time - HEADING_HALF_WINDOW_MS));
-  const after = trajectory.sample(Math.min(bounds[1], time + HEADING_HALF_WINDOW_MS));
-  if (!before || !after) return fallback;
-  const [west, south] = before.position;
-  const [east, north] = after.position;
-  const longitudeDelta = normalizeLongitudeDelta(east, west);
-  // At a stop, a sub-metre displacement is not enough to infer a new heading.
-  const displacement = Math.hypot(longitudeDelta * Math.cos((north + south) * Math.PI / 360), north - south) * 111_195;
-  return displacement >= .3 ? directionBearing(before.position, after.position) : fallback;
 }

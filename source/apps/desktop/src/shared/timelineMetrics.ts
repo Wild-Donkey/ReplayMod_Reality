@@ -5,10 +5,11 @@ export interface TimelineMetricSamples {
 
 export interface TimelineMetricDataset extends TimelineMetricSamples {
   photos: Float64Array;
+  trajectory?: TimelineMetricSamples;
   processed?: TimelineMetricSamples & { bounds: readonly [number, number] };
 }
 
-export const timelineMetricOperations = ["speed", "density", "footprintPixels", "photoPixels", "rawSpeed", "coverage", "frameMetrics"] as const;
+export const timelineMetricOperations = ["speed", "density", "footprintPixels", "photoPixels", "rawSpeed", "coverage", "frameMetrics", "mapFrameMetrics"] as const;
 
 export interface TimelineMetricQuery {
   operation: typeof timelineMetricOperations[number];
@@ -23,7 +24,7 @@ export interface TimelineMetricQuery {
 export function timelineQueryTimes(query: TimelineMetricQuery): Float64Array | undefined {
   const {operation, start, count, times, frameGrid} = query;
   if (!frameGrid) return times;
-  if (operation !== "frameMetrics" || times !== undefined || !Number.isFinite(start) ||
+  if (!frameMetricStride(operation) || times !== undefined || !Number.isFinite(start) ||
       !Number.isSafeInteger(count) || count < 0 || count > 1_000_000 ||
       !Number.isSafeInteger(frameGrid.firstIndex) || frameGrid.firstIndex < 0 ||
       frameGrid.firstIndex + count > Number.MAX_SAFE_INTEGER ||
@@ -33,7 +34,12 @@ export function timelineQueryTimes(query: TimelineMetricQuery): Float64Array | u
   return Float64Array.from({length: count}, (_, offset) => start + (frameGrid.firstIndex + offset) * 1000 / frameGrid.fps);
 }
 
-export function frameMetricQuery(start: number, firstIndex: number, fps: number, count: number, compact: boolean): TimelineMetricQuery {
-  const query: TimelineMetricQuery = {operation: "frameMetrics", start, end: start, count, frameGrid: {firstIndex, fps}};
-  return compact ? query : {operation: "frameMetrics", start, end: start, count, times: timelineQueryTimes(query)};
+export function frameMetricQuery(start: number, firstIndex: number, fps: number, count: number,
+    compact: boolean, operation: "frameMetrics" | "mapFrameMetrics" = "frameMetrics"): TimelineMetricQuery {
+  const query: TimelineMetricQuery = {operation, start, end: start, count, frameGrid: {firstIndex, fps}};
+  return compact ? query : {operation, start, end: start, count, times: timelineQueryTimes(query)};
+}
+
+export function frameMetricStride(operation: TimelineMetricQuery["operation"]) {
+  return operation === "mapFrameMetrics" ? 3 : operation === "frameMetrics" ? 2 : 0;
 }

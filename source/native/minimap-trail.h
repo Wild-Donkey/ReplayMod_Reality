@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/map_rotation.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -83,6 +84,7 @@ public:
         size_t count, processed_count;
         if (!(header >> count >> processed_count >> processed_bounds[0] >> processed_bounds[1]) ||
             count > 2'000'000 || processed_count > 2'000'000) throw std::runtime_error("Invalid native trail header");
+        rotation.reset();
         timeline.resize(count);
         double previous = -std::numeric_limits<double>::infinity();
         for (auto& point : timeline) {
@@ -125,47 +127,18 @@ public:
         const auto& b = timeline[right];
         const double elapsed = std::max(b.time - a.time, 1.);
         const double fraction = std::clamp((time - a.time) / elapsed, 0., 1.);
-        const double dx = std::remainder(b.x - a.x, 360.) * 111320. * std::cos((a.y + b.y) * .008726646259971648);
-        const double distance = std::hypot(dx, (b.y - a.y) * 110540.);
+        const auto d = MapDisplacement::between(a.x, a.y, b.x, b.y);
+        const double distance = std::hypot(d.east, d.north);
         const bool has_altitude = std::isfinite(low) && std::isfinite(high);
         return {has_altitude ? low + (high - low) * fraction : missing,
             has_altitude && distance > std::min(1., elapsed / 1000.) ? (high - low) / distance * 100. : missing,
             distance * 3600. / elapsed};
     }
 
-    double course(double time) const {
-        if (timeline.size() < 2) return 0.;
-        constexpr double window = 1500., radians = .017453292519943295;
-        const auto bound = std::lower_bound(timeline.begin(), timeline.end(), time,
-            [](const TrailPoint& point, double value) { return point.time < value; });
-        const auto index = std::clamp(bound - timeline.begin(), std::ptrdiff_t{1},
-            static_cast<std::ptrdiff_t>(timeline.size() - 1));
-        auto first = timeline.front().time, last = timeline.back().time;
-        if (!processed.empty() && time >= processed_bounds[0] && time <= processed_bounds[1]) {
-            first = std::max(processed_bounds[0], processed.front());
-            last = std::min(processed_bounds[1], processed.back());
-        }
-        for (auto i = index - 1; i > 0 && time - timeline[i].time < window; --i) {
-            if (timeline[i].time - timeline[i - 1].time <= 10000.) continue;
-            first = std::max(first, timeline[i].time);
-            break;
-        }
-        for (auto i = static_cast<size_t>(index); i + 1 < timeline.size() && timeline[i].time - time < window; ++i) {
-            if (timeline[i + 1].time - timeline[i].time <= 10000.) continue;
-            last = std::min(last, timeline[i].time);
-            break;
-        }
-        const auto heading = [&](const TrailPoint& a, const TrailPoint& b) {
-            const double x = std::remainder(b.x - a.x, 360.) * radians;
-            const double y0 = a.y * radians, y1 = b.y * radians;
-            return std::fmod(std::atan2(std::sin(x) * std::cos(y1),
-                std::cos(y0) * std::sin(y1) - std::sin(y0) * std::cos(y1) * std::cos(x)) / radians + 360., 360.);
-        };
-        const auto a = position(std::max(first, time - window)), b = position(std::min(last, time + window));
-        const double dx = std::remainder(b.x - a.x, 360.) * std::cos((a.y + b.y) * radians / 2.);
-        if (std::hypot(dx, b.y - a.y) * 111195. >= .3) return heading(a, b);
-        const auto left = static_cast<size_t>(index - 1);
-        return static_cast<float>(heading(timeline[left], timeline[left + 1]));
+    double course(double time) {
+        // Only the course track needs an index. Trail/HUD tracks never allocate one.
+        if (!rotation) rotation.emplace(timeline.size(), [this](std::size_t i) { return timeline[i]; }, processed);
+        return rotation->at(time);
     }
 
     void sample(double timestamp, double longitude, double latitude, double center_lon, double center_lat,
@@ -208,6 +181,8 @@ public:
     }
 
 private:
+    std::optional<MapRotation> rotation;
+
     static void clip(const TrailPoint& a, const TrailPoint& b, std::vector<TrailSegment>& segments) {
         if (b.time < a.time || b.time - a.time > 300000) return;
         const double dx = b.x - a.x, dy = b.y - a.y;

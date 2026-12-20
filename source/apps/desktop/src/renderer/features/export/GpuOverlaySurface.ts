@@ -5,9 +5,9 @@ import { MINIMAP_SIZE } from "./CircularMinimap";
 import { composeNavigationFrame, waitNavigationFrame, type FrameStage } from "./NavigationFrame";
 import type { TrailPoint } from "./MinimapTrail";
 import { drawOverlay, type OverlayAppearance, type OverlayValue } from "./drawOverlay";
-import { sample, sampleCourse, sampleTrail } from "./OverlayTrajectory";
+import { sample, sampleTrail } from "./OverlayTrajectory";
 import type { GpuOverlayDecoration, GpuOverlayStart } from "../../../shared/gpuOverlay";
-import { frameMetricQuery } from "../../../shared/timelineMetrics";
+import { frameMetricQuery, frameMetricStride } from "../../../shared/timelineMetrics";
 import { calibrateMediaHeading } from "./MinimapHeading";
 import { ReplayScene } from "../../render-engine/ReplayScene";
 import type { ReplayCanvasCapture } from "../../render-engine/export/ReplayCanvasCapture";
@@ -280,17 +280,19 @@ export function mountGpuOverlaySurface(root: HTMLElement) {
         nextIndex++;
         return false;
       }
-      const {trajectory, movement, visibility, heading} = job.snapshot;
+      const {trajectory, visibility, heading} = job.snapshot;
       const id = trajectory.nativeDatasetId;
       if (id === undefined || !window.replaymod) throw new Error("缺少原生导出轨迹");
-      if (!metricBatch || index >= batchStart + metricBatch.length / 2) {
+      const operation = job.snapshot.showMap ? "mapFrameMetrics" : "frameMetrics";
+      const stride = frameMetricStride(operation);
+      if (!metricBatch || index >= batchStart + metricBatch.length / stride) {
         batchStart = index;
         const count = Math.min(4096, job.frames - index);
         metricBatch = await window.replaymod.queryDatasetTimeline(id,
-          frameMetricQuery(job.start, index, job.fps, count, window.replaymod.timelineFrameGrid));
-        if (metricBatch.length !== count * 2) throw new Error("GPU 导出指标长度不符");
+          frameMetricQuery(job.start, index, job.fps, count, window.replaymod.timelineFrameGrid, operation));
+        if (metricBatch.length !== count * stride) throw new Error("GPU 导出指标长度不符");
       }
-      const offset = (index - batchStart) * 2;
+      const offset = (index - batchStart) * stride;
       const covered = metricBatch[offset + 1] === 1;
       if (!covered) {
         if (textureRows > 1) {
@@ -304,8 +306,8 @@ export function mountGpuOverlaySurface(root: HTMLElement) {
       }
       const timestamp = job.start + index * 1000 / job.fps;
       const value = sample(trajectory, timestamp, metricBatch[offset]);
-      if (movement) {
-        value.course = sampleCourse(movement, timestamp);
+      if (job.snapshot.showMap) {
+        value.course = metricBatch[offset + 2];
         value.bearing = (heading ? headingAt?.(timestamp - heading.start) : null) ?? value.course;
       }
       const {showMap, showStats} = job.snapshot;

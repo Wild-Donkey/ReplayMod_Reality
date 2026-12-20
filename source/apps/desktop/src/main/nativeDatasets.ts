@@ -3,7 +3,7 @@ import type { OrientationSample } from "../../../../packages/media/src/types";
 import type { NativeMotionDisplay } from "../shared/trajectoryColumns";
 import type { PointDataset } from "../../../../packages/data/src";
 import { footprintLodModes, type FootprintLodResult, type FootprintLodView } from "../shared/footprintLod";
-import { timelineMetricOperations, timelineQueryTimes, type TimelineMetricQuery } from "../shared/timelineMetrics";
+import { frameMetricStride, timelineMetricOperations, timelineQueryTimes, type TimelineMetricQuery } from "../shared/timelineMetrics";
 import { NativeBinarySession } from "./nativeBinarySession";
 
 const MAX_FRAME_BYTES = 256 * 1024 * 1024;
@@ -105,14 +105,15 @@ export class NativeDatasets {
     const {operation, start, end, count, bandwidth} = query;
     const times = timelineQueryTimes(query);
     const opcode = timelineMetricOperations.indexOf(operation);
+    const stride = frameMetricStride(operation);
     const pixels = operation === "footprintPixels" || operation === "photoPixels";
-    const explicit = operation === "coverage" || operation === "frameMetrics";
+    const explicit = operation === "coverage" || stride > 0;
     if (opcode < 0 || !Number.isSafeInteger(count) || count < (pixels ? 1 : 0) || count > 1_000_000 ||
         (explicit && (!(times instanceof Float64Array) || times.length !== count))) throw new Error("Invalid timeline query");
     const request: Float64Array[] = [Float64Array.of(opcode, start, end, count, bandwidth ?? 0)];
     if (explicit && times) request.push(times);
     const values = this.columns(await this.request(Operation.Timeline, id, request));
-    if (values.length !== (operation === "frameMetrics" ? count * 2 : explicit || pixels ? count : count + 1)) {
+    if (values.length !== (stride ? count * stride : explicit || pixels ? count : count + 1)) {
       throw new Error("Invalid native timeline result");
     }
     return values;

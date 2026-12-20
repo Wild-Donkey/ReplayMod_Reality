@@ -6,16 +6,16 @@ import { extractDjiOrientation, probeMediaFile } from "../../../../packages/medi
 import type { OrientationSample } from "../../../../packages/media/src/types";
 import { findCompositeAudioMuxer, findCompositeVideoEncoder, findTransparentVideoEncoder } from "../../../../packages/media/src/raw-video";
 import { parseAnnotationProject } from "../renderer/features/annotations/annotations";
-import { mediaHeadingAnchors } from "../renderer/features/export/MinimapHeading";
+import { MAP_TRAJECTORY_HZ, mapCourseTrack, mediaHeadingAnchors } from "../renderer/features/export/MinimapHeading";
 import { compileAnnotationGeometry } from "../renderer/render-engine/AnnotationGeometry";
 import { defaultLayerVisibility } from "../renderer/render-engine/LayerVisibility";
+import { nativeMotionDataset } from "../shared/nativeMotionDataset";
 import { alignedMediaStart } from "../shared/mediaAlignment";
 import { compositeSourceDuration, OfflineFramePlan } from "../shared/overlayExport";
 import { GpuExportJob } from "./gpuExportJob";
 import { MapResources } from "./mapResources";
 import { loadNativeExportMapStyle } from "./nativeExportMapStyle";
 import { NativeDatasets } from "./nativeDatasets";
-import { normalizeTrajectorySampleRate } from "./nativeTrajectoryFit";
 import { UserArchiveStore } from "./storage/archive";
 import { storagePaths } from "./storage/paths";
 import { ResourceCache } from "./storage/resourceCache";
@@ -80,7 +80,6 @@ export async function exportSavedProject(sourceRoot: string, destination: string
     const height = (softwareCodec ? settings?.height : undefined) ?? video?.height ?? 1080;
     const plan = new OfflineFramePlan({width, height, start, end, fps, bitrate});
     const visibility = {...defaultLayerVisibility, ...archive.workspace["render-layer-visibility"] as object};
-    const movement = await datasets.exportSlice(dataset.nativeDatasetId!, start - 61_000, end + 61_000, signal);
     const annotations = visibility.annotations
       ? await readFile(paths.annotations, "utf8").catch((error: NodeJS.ErrnoException) => {
         if (error.code === "ENOENT") return null;
@@ -96,19 +95,20 @@ export async function exportSavedProject(sourceRoot: string, destination: string
       ? await cache.read<OrientationSample[]>("snapshots", orientationKey).catch(() => null)
         ?? await extractDjiOrientation(source.sourcePath, exiftool) : [];
     const columns = orientationHeadingColumns(orientation);
-    const heading = mediaStart !== undefined && columns.times.length
-      ? {...columns, start: mediaStart, anchors: mediaHeadingAnchors(movement, columns.times, columns.headings, mediaStart)} : undefined;
-    let trajectoryId = dataset.nativeDatasetId!;
+    let fitted = dataset;
     const fitDuration = source?.durationSeconds;
     if (dataset.nativeDatasetId !== undefined && fitDuration && alignedStart !== undefined && mediaStart !== undefined && dataset.timeBounds[1] >= mediaStart &&
         dataset.timeBounds[0] <= (alignedStart + fitDuration) * 1000) {
       console.info("[export] 拟合轨迹");
       const fit = await datasets.fit(dataset.nativeDatasetId, alignedStart, alignedStart + fitDuration,
-        normalizeTrajectorySampleRate(fps), orientation, new AbortController().signal, () => {}, revision);
+        MAP_TRAJECTORY_HZ, orientation, new AbortController().signal, () => {}, revision);
       console.info(`[export] 拟合点 ${fit.pointCount} · 姿态约束 ${fit.attitudeConstraints}`);
-      trajectoryId = fit.nativeDatasetId;
+      fitted = nativeMotionDataset(dataset, fit);
     }
-    const trajectory = await datasets.exportSlice(trajectoryId, start - 61_000, end + 4_000);
+    const movement = mapCourseTrack(fitted, start, end);
+    const heading = mediaStart !== undefined && columns.times.length
+      ? {...columns, start: mediaStart, anchors: mediaHeadingAnchors(movement, columns.times, columns.headings, mediaStart)} : undefined;
+    const trajectory = await datasets.exportSlice(fitted.nativeDatasetId!, start - 61_000, end + 4_000);
     let lastProgress = 0;
     job = new GpuExportJob(path.join(build, amf ? "export-texture-amf-map-win.exe" : "export-texture-map-win.exe"),
       ffmpeg, mediaPath ?? "", path.resolve(destination),

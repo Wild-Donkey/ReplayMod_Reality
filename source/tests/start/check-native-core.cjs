@@ -187,6 +187,47 @@ async function checkTimelineMetrics(executable) {
   } finally {
     session.close();
   }
+  // The fitted timeline turns east at 3 s, stops at 6 s and bridges an 11 s GPS gap.
+  const trajectory = {
+    timestamps: Float64Array.of(0, 3000, 6000, 9000, 15000, 20000, 23000),
+    coordinates: Float64Array.of(0, 0, 0, .0003, .0003, .0003, .0003, .0003, .5, .5, 1, 1, 1, 1.0003),
+  };
+  const map = new NativeTimelineMetrics(executable, {timestamps, coordinates, photos, trajectory});
+  try {
+    const courses = async times => {
+      const result = await map.query({operation: 'mapFrameMetrics', start: 0, end: 0,
+        count: times.length, times: Float64Array.from(times)});
+      return Array.from(result.filter((_, i) => i % 3 === 2));
+    };
+    const order = [2999, 3000, 3001, 3500, 6000, 9000, 15000, 20000, 20500];
+    const forward = await courses(order);
+    assert.equal(forward[0], 0);
+    assert.equal(forward[1], 0);
+    assert(Math.abs(forward[2] - .06) < 1e-9);
+    assert(Math.abs(forward[3] - 30) < 1e-9);
+    assert(forward[4] > 89 && forward[4] < 90);
+    assert.deepEqual(forward.slice(5, 8), Array(3).fill(forward[4]));
+    assert(Math.abs(forward[8] - forward[7] + 30) < 1e-9);
+    assert.deepEqual((await courses([...order].reverse())).reverse(), forward);
+    assert.deepEqual(await courses([6000, 3001, 6000]), [forward[4], forward[2], forward[4]]);
+    const grid = fps => map.query({operation: 'mapFrameMetrics', start: 3000, end: 3000,
+      count: fps + 1, frameGrid: {firstIndex: 0, fps}});
+    const slow = await grid(30), fast = await grid(60);
+    for (let i = 0; i <= 30; ++i) assert.equal(slow[i * 3 + 2], fast[i * 6 + 2]);
+  } finally {
+    map.close();
+  }
+  const north = new NativeTimelineMetrics(executable, {photos,
+    timestamps: Float64Array.of(0, 3000, 6000, 7000),
+    coordinates: Float64Array.of(0, 0, -.000005, .0003, 0, .0006, .000001, .0006)});
+  try {
+    const values = await north.query({operation: 'mapFrameMetrics', start: 0, end: 0, count: 4,
+      times: Float64Array.of(3000, 3500, 6000, 7000)});
+    assert(values[2] > 358 && values[5] < 1, 'Use the short path across north');
+    assert.equal(values[8], values[11], 'Sub-threshold drift must hold the course');
+  } finally {
+    north.close();
+  }
   console.log('Native timeline matches raw and smoothed speed, continuous density, both histograms and processed coverage.');
 }
 

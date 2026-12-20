@@ -21,9 +21,9 @@ import { registerMapStyleChannels } from "../../render-engine/MapRenderChannels"
 import type { ReplayScene } from "../../render-engine/ReplayScene";
 import { committedAnnotationGeometry } from "../../render-engine/AnnotationGeometry";
 import { timelineMetricClientFor, useTimelineMetricClient } from "../timeline/TimelineMetricClient";
-import {calibrateMediaHeading} from "./MinimapHeading";
-import {clipOverlayDataset, sample, sampleCourse, sampleTrail} from "./OverlayTrajectory";
-import {frameMetricQuery} from "../../../shared/timelineMetrics";
+import {calibrateMediaHeading, mapCourseTrack, MAP_TRAJECTORY_HZ} from "./MinimapHeading";
+import {clipOverlayDataset, sample, sampleTrail} from "./OverlayTrajectory";
+import {frameMetricQuery, frameMetricStride} from "../../../shared/timelineMetrics";
 
 
 interface ExportSettings {
@@ -268,7 +268,7 @@ export function OverlayExport({ dataset, movementDataset, range, apiKey, mapLang
     };
     try {
       const values = await timelineMetrics.request(previewMetricKey.current, {
-        operation: "frameMetrics", start: 0, end: 0, count: 1, times: Float64Array.of(timestamp),
+        operation: frame.settings.showMap ? "mapFrameMetrics" : "frameMetrics", start: 0, end: 0, count: 1, times: Float64Array.of(timestamp),
       });
       // Playback can advance while native metrics are in flight. Finish this
       // sample for the same preview, then request the newest timestamp.
@@ -276,7 +276,7 @@ export function OverlayExport({ dataset, movementDataset, range, apiKey, mapLang
       const covered = values[1] === 1;
       const value = sample(frame.dataset, timestamp, values[0]);
       if (frame.settings.showMap && covered) {
-        value.course = sampleCourse(movementDataset, timestamp);
+        value.course = values[2];
         value.bearing = headingAt(timestamp) ?? value.course;
       }
       const hud = nativeHudRef.current;
@@ -607,7 +607,7 @@ export function OverlayExport({ dataset, movementDataset, range, apiKey, mapLang
 
   const exportOffline = async (estimate: boolean, controller: AbortController) => {
     const bridge = window.replaymod!;
-    const exportDataset = prepareExportDataset ? await prepareExportDataset(settings.fps, controller.signal) : dataset;
+    const exportDataset = prepareExportDataset ? await prepareExportDataset(settings.showMap ? MAP_TRAJECTORY_HZ : settings.fps, controller.signal) : dataset;
     try {
       controller.signal.throwIfAborted();
       if (!exportDataset) throw new Error("导出前无法准备高精度轨迹。");
@@ -651,10 +651,7 @@ export function OverlayExport({ dataset, movementDataset, range, apiKey, mapLang
           controller.signal.throwIfAborted();
           const result = await bridge.runGpuExport(id, plan.options, {...nativeRequest, gpuEncoder: useNativeFfmpeg ? "software" : amfSelected || autoAmf ? "amf" : undefined}, hasOverlay ? {
             trajectoryId: exportDataset.nativeDatasetId!,
-            movementId: settings.showMap ? movementDataset.nativeDatasetId : undefined,
-            movement: settings.showMap && movementDataset.nativeDatasetId === undefined
-              ? clipOverlayDataset(movementDataset, plan.options.start - 61_000, plan.options.end + 61_000, headingStart !== undefined)
-              : undefined,
+            movement: settings.showMap ? mapCourseTrack(exportDataset, plan.options.start, plan.options.end) : undefined,
             visibility: scene.current.visibility,
             annotations: settings.showMap
               ? committedAnnotationGeometry(scene.current.annotationGeometry) : {type: "FeatureCollection", features: []},
@@ -713,19 +710,21 @@ export function OverlayExport({ dataset, movementDataset, range, apiKey, mapLang
       const releaseMetrics = exportMetrics.retain();
       const batchKey = Symbol();
       const batchSize = 4096;
+      const operation = settings.showMap ? "mapFrameMetrics" : "frameMetrics";
+      const stride = frameMetricStride(operation);
       let metricBatch: Float64Array | undefined;
       let batchStart = -1;
       const frameMetrics = async (index: number) => {
-        if (!metricBatch || index >= batchStart + metricBatch.length / 2) {
+        if (!metricBatch || index < batchStart || index >= batchStart + metricBatch.length / stride) {
           batchStart = index;
           const count = Math.min(batchSize, plan.totalFrames - index);
           metricBatch = await exportMetrics.request(batchKey,
-            frameMetricQuery(plan.options.start, index, plan.options.fps, count, bridge.timelineFrameGrid));
+            frameMetricQuery(plan.options.start, index, plan.options.fps, count, bridge.timelineFrameGrid, operation));
           controller.signal.throwIfAborted();
           if (!metricBatch) throw new Error("导出指标计算中断。");
         }
-        const offset = (index - batchStart) * 2;
-        return {speed: metricBatch[offset], covered: metricBatch[offset + 1] === 1};
+        const offset = (index - batchStart) * stride;
+        return {speed: metricBatch[offset], covered: metricBatch[offset + 1] === 1, course: settings.showMap ? metricBatch[offset + 2] : 0};
       };
       try {
         if (!context || (atlas && !atlasContext)) throw new Error("无法创建导出画布。");
@@ -747,11 +746,11 @@ export function OverlayExport({ dataset, movementDataset, range, apiKey, mapLang
           render: async work => {
             frameIndex = work.frame;
             const started = performance.now();
-            const {speed, covered} = await frameMetrics(work.frame);
+            const {speed, covered, course} = await frameMetrics(work.frame);
             const value = sample(exportDataset, work.timestamp, speed);
             let navigation = null, annotations = null;
             if (settings.showMap && covered) {
-              value.course = sampleCourse(movementDataset, work.timestamp);
+              value.course = course;
               value.bearing = headingAt(work.timestamp) ?? value.course;
               const map = navigationMapRef.current;
               if (!map) throw new Error("地图尚未就绪。");

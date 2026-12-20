@@ -249,12 +249,12 @@ private:
             const auto& photos = source->source->photos.timestamps;
             if (!raw_metrics) raw_metrics = std::make_unique<TimelineMetrics>(raw, photos);
             const auto& motion = source->derived;
-            if (!motion) return raw_metrics->evaluate(input, output) ? nullptr : "Invalid timeline query";
+            if (!motion) return raw_metrics->evaluate(input, output, &source->source->timeline()) ? nullptr : "Invalid timeline query";
             if (!source->metrics) {
                 source->metrics = std::make_unique<TimelineMetrics>(raw, photos, &motion->processed,
                     motion->processed_bounds, raw_metrics.get());
             }
-            return source->metrics->evaluate(input, output) ? nullptr : "Invalid timeline query";
+            return source->metrics->evaluate(input, output, &motion->timeline) ? nullptr : "Invalid timeline query";
         }
         if (command == footprint) {
             std::array<double, 8> query;

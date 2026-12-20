@@ -64,6 +64,7 @@ export class TimelineMetricClient {
         if (this.session === undefined) {
           const { footprintCoordinates, footprintTimestamps, photoTimestamps, processedMotion } = this.dataset;
           samples = { timestamps: column(footprintTimestamps), coordinates: column(footprintCoordinates),
+            trajectory: {timestamps: column(source.timelineTimestamps), coordinates: column(source.timelineCoordinates)},
             photos: column(photoTimestamps), processed: processedMotion && {
               timestamps: column(processedMotion.footprintTimestamps), coordinates: column(processedMotion.footprintCoordinates),
               bounds: processedMotion.timeBounds,

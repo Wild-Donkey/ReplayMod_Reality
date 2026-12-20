@@ -2,7 +2,6 @@ import type {PointDataset} from "../../../../../../packages/data/src";
 import {normalizeLongitudeDelta} from "../../shared/geography";
 import {sortedBound} from "../../shared/sortedBounds";
 import {TrajectoryBuffer} from "../../render-engine/buffers/TrajectoryBuffer";
-import {HEADING_HALF_WINDOW_MS, minimapHeading} from "./MinimapHeading";
 import {MINIMAP_TRAIL_MILLISECONDS} from "./MinimapTrail";
 
 export const sample = (dataset: PointDataset, timestamp: number, speed = NaN) => {
@@ -49,32 +48,6 @@ export const sample = (dataset: PointDataset, timestamp: number, speed = NaN) =>
     course: 0,
   };
 };
-
-export function sampleCourse(dataset: PointDataset, timestamp: number) {
-  const trajectory = TrajectoryBuffer.fromPointDataset(dataset);
-  if (trajectory.length < 2) return 0;
-  const index = Math.min(Math.max(sortedBound(dataset.timelineTimestamps, timestamp), 1), trajectory.length - 1);
-  const before = index - 1;
-  const headingBounds: [number, number] = [dataset.timelineTimestamps[0], dataset.timelineTimestamps.at(-1)!];
-  const processed = dataset.processedMotion;
-  if (processed && timestamp >= processed.timeBounds[0] && timestamp <= processed.timeBounds[1]) {
-    headingBounds[0] = Math.max(processed.timeBounds[0], processed.footprintTimestamps[0]);
-    headingBounds[1] = Math.min(processed.timeBounds[1], processed.footprintTimestamps.at(-1)!);
-  }
-  for (let i = before; i > 0 && timestamp - dataset.timelineTimestamps[i] < HEADING_HALF_WINDOW_MS; i--) {
-    if (dataset.timelineTimestamps[i] - dataset.timelineTimestamps[i - 1] > 10_000) {
-      headingBounds[0] = Math.max(headingBounds[0], dataset.timelineTimestamps[i]);
-      break;
-    }
-  }
-  for (let i = index; i + 1 < trajectory.length && dataset.timelineTimestamps[i] - timestamp < HEADING_HALF_WINDOW_MS; i++) {
-    if (dataset.timelineTimestamps[i + 1] - dataset.timelineTimestamps[i] > 10_000) {
-      headingBounds[1] = Math.min(headingBounds[1], dataset.timelineTimestamps[i]);
-      break;
-    }
-  }
-  return minimapHeading(trajectory, timestamp, headingBounds, trajectory.sample(timestamp)?.heading ?? 0);
-}
 
 export function sampleTrail(dataset: PointDataset, timestamp: number, value: ReturnType<typeof sample>) {
   let trailStart = Math.max(dataset.timelineTimestamps[0] ?? timestamp, timestamp - MINIMAP_TRAIL_MILLISECONDS);

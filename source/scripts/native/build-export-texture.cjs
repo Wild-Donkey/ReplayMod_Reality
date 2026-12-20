@@ -40,7 +40,8 @@ function buildExportTexture(amf = false, nativeMap = false) {
   const inputs = [source, path.join(native, 'instrument-overlay-win.h'), path.join(native, 'minimap-trail.h'),
     path.join(native, 'hdr10-overlay-win.h'), __filename];
   const metrics = path.join(native, 'core', 'timeline_metrics.cpp');
-  inputs.push(metrics, path.join(native, "core", "timeline_metrics.h"), path.join(native, "core", "location_dataset.h"));
+  inputs.push(metrics, path.join(native, "core", "timeline_metrics.h"), path.join(native, "core", "location_dataset.h"),
+    path.join(native, "core", "map_rotation.h"));
   if (nativeMap) inputs.push(path.join(native, 'map-renderer.h'), path.join(native, 'interactive-map-renderer.h'),
     path.join(native, 'transit-selector.h'),
     path.join(native, 'terrain-meter.h'), path.join(native, 'native-json.h'),
