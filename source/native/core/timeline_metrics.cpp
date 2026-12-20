@@ -156,8 +156,8 @@ TimelineMetrics::~TimelineMetrics() = default;
 
 double TimelineMetrics::map_speed(double time) {
     if (!std::isfinite(time)) return 0;
-    const auto [start, end] = state->processed_bounds;
-    const auto grid_speed = [&](double tick) {
+    const auto grid_speed = [this](double tick) {
+        const auto [start, end] = state->processed_bounds;
         auto& samples = tick >= start && tick <= end ? state->processed : *state->raw;
         const auto speed = samples.grid_speed(tick);
         return std::isfinite(speed) ? speed : 0.;

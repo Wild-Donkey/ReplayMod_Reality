@@ -22,7 +22,7 @@ const { runChild, stopChildren, killChildren } = require('../../packages/media/s
 async function checkTrajectoryWorker() {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'replay-worker-test-'));
   const marker = path.join(directory, 'pid');
-  const executable = path.join(directory, 'exiftool');
+  const executable = path.join(directory, 'replaymod-core');
   fs.writeFileSync(executable, `#!/usr/bin/env node
 process.on("SIGTERM", () => {});
 require("node:fs").writeFileSync(${JSON.stringify(marker)}, String(process.pid));
@@ -32,22 +32,22 @@ setInterval(() => {}, 1000);
   const worker = new Worker(`
     (${installLoader})(require('node:fs'), require(${JSON.stringify(require.resolve('typescript'))}));
     require(${JSON.stringify(entry)});
-  `, {eval: true});
+  `, {eval: true, workerData: executable});
   const exited = once(worker, 'exit', {signal: AbortSignal.timeout(10000)});
   void exited.catch(() => {});
   let pid;
   try {
-    worker.postMessage({sourcePath: 'fixture.mp4', exiftool: executable, revision: 'fixture', points: [], start: 0, end: 1});
+    worker.postMessage({samples: [], points: [{timeSeconds: 0, latitude: 0, longitude: 0}], start: 0, end: 1});
     for (let attempt = 0; attempt < 100 && !pid; attempt++) {
       if (fs.existsSync(marker)) pid = Number(fs.readFileSync(marker, 'utf8'));
       if (!pid) await delay(50);
     }
-    assert(pid > 0, 'The trajectory worker must be running ExifTool');
+    assert(pid > 0, 'The trajectory worker must be running native core');
     worker.postMessage({shutdown: true});
     assert.deepEqual(await exited, [0]);
     assert.throws(() => process.kill(pid, 0), {code: 'ESRCH'});
     pid = undefined;
-    console.log('Trajectory worker shutdown passed: active ExifTool exited before its worker.');
+    console.log('Trajectory worker shutdown passed: active native core exited before its worker.');
   } finally {
     if (pid) {
       try { process.kill(pid, 'SIGKILL'); }

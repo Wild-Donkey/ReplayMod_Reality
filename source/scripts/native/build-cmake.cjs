@@ -1,7 +1,7 @@
 const {execFileSync} = require('node:child_process');
 const {createHash} = require('node:crypto');
 const {copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmdirSync, unlinkSync} = require('node:fs');
-const {tmpdir} = require('node:os');
+const {availableParallelism, tmpdir} = require('node:os');
 const path = require('node:path');
 
 const native = path.resolve(__dirname, '../../native');
@@ -9,9 +9,12 @@ const native = path.resolve(__dirname, '../../native');
 function buildNativeTarget(target, output, {force = false, isolated = false, definitions = []} = {}) {
   const windows = process.platform === 'win32';
   const compiler = process.env.CXX || (windows ? 'g++.exe' : 'c++');
+  const mac = process.platform === 'darwin';
+  const useMake = mac && !process.env.PATH.split(path.delimiter).some(dir => existsSync(path.join(dir, 'ninja')));
+  const generator = useMake ? 'Unix Makefiles' : 'Ninja';
   const settings = [
-    '-G', 'Ninja', `-DCMAKE_CXX_COMPILER=${compiler}`,
-    ...(process.platform === 'darwin' ? ['-DCMAKE_OSX_DEPLOYMENT_TARGET=11.0'] : []),
+    '-G', generator, `-DCMAKE_CXX_COMPILER=${compiler}`,
+    ...(mac ? ['-DCMAKE_OSX_DEPLOYMENT_TARGET=11.0'] : []),
     `-DREPLAYMOD_NATIVE_TARGET=${target}`, ...definitions,
   ];
   const key = createHash('sha256').update(JSON.stringify([native, output, process.platform, process.arch, settings]))
@@ -26,14 +29,17 @@ function buildNativeTarget(target, output, {force = false, isolated = false, def
         env: {...process.env, NINJA_STATUS: process.env.NINJA_STATUS ?? '[%f/%t %p] '},
       });
     } catch (error) {
-      if (error.code === 'ENOENT') throw new Error('CMake was not found on PATH. Install CMake and Ninja to build ReplayMod Reality.', {cause: error});
-      throw new Error(`C++ build failed for ${target}. Check CMake, Ninja and the compiler (${compiler}).`, {cause: error});
+      if (error.code === 'ENOENT') throw new Error('CMake was not found on PATH. Install CMake to build ReplayMod Reality.', {cause: error});
+      throw new Error(`C++ build failed for ${target}. Check CMake, ${generator} and the compiler (${compiler}).`, {cause: error});
     }
   };
 
   console.log(`Building ${target}...`);
-  if (!existsSync(path.join(build, 'build.ninja'))) run(['-S', native, '-B', build, ...settings]);
-  run(['--build', build, '--target', target, ...(force ? ['--clean-first'] : [])]);
+  if (!existsSync(path.join(build, useMake ? 'Makefile' : 'build.ninja'))) run(['-S', native, '-B', build, ...settings]);
+  run(['--build', build, '--target', target,
+    ...(useMake ? ['--parallel', String(availableParallelism())] : []),
+    ...(force ? ['--clean-first'] : []),
+  ]);
   const binary = path.join(build, 'bin', target + (windows ? '.exe' : ''));
   if (existsSync(output) && readFileSync(output).equals(readFileSync(binary))) return output;
 
