@@ -1,4 +1,6 @@
 #include "terrain_tiles.h"
+#include "binary_columns.h"
+#include "geography.h"
 #include "../vendor/lodepng/lodepng.h"
 
 #include <algorithm>
@@ -13,7 +15,6 @@
 #include <vector>
 
 namespace {
-constexpr double pi = 3.14159265358979323846;
 constexpr int subpixels = 4;
 constexpr double maximum_png_bytes = 32 * 1024 * 1024;
 constexpr unsigned maximum_tile_edge = 1024;
@@ -31,21 +32,10 @@ struct Tile {
     std::vector<unsigned char> rgba;
 };
 
-template<class Values>
-bool read(std::istream& input, Values& values) {
-    using Value = typename Values::value_type;
-    return bool(input.read(reinterpret_cast<char*>(values.data()), sizeof(Value) * values.size()));
-}
+using binary_columns::read;
+using binary_columns::write;
 
-template<class Values>
-void write(std::ostream& output, const Values& values) {
-    using Value = typename Values::value_type;
-    output.write(reinterpret_cast<const char*>(values.data()), sizeof(Value) * values.size());
-}
-
-bool valid_count(double count, double maximum) {
-    return count >= 0 && count <= maximum && count == std::floor(count);
-}
+using binary_columns::valid_count;
 
 bool read_water(std::istream& input, std::vector<WaterShape>& water, double count) {
     if (!valid_count(count, 500'000)) return false;
@@ -80,6 +70,20 @@ bool decode_tile(std::istream& input, double size, Tile& tile) {
         tile.width == 0 || tile.height == 0) return false;
     state.decoder.zlibsettings.max_output_size = 16 * std::size_t(tile.width) * tile.height + 4096;
     return lodepng::decode(tile.rgba, tile.width, tile.height, state, png) == 0;
+}
+
+bool decode_flight_tile(std::istream& input, double size, Tile& tile) {
+    // RMRRGBA1 + big-endian uint16 width and height + row-major RGBA8.
+    std::array<unsigned char, 12> header;
+    if (size < header.size() || !read(input, header) ||
+        !std::equal(header.begin(), header.begin() + 8, "RMRRGBA1")) return false;
+    tile.width = (unsigned(header[8]) << 8) | header[9];
+    tile.height = (unsigned(header[10]) << 8) | header[11];
+    if (!tile.width || !tile.height || tile.width > maximum_tile_edge || tile.height > maximum_tile_edge) return false;
+    const auto pixel_bytes = std::size_t(tile.width) * tile.height * 4;
+    if (size != header.size() + pixel_bytes) return false;
+    tile.rgba.resize(pixel_bytes);
+    return read(input, tile.rgba);
 }
 
 bool classify_light_pollution(std::istream& input, Tile& tile, double size, double classes) {
@@ -203,8 +207,7 @@ bool render_astronomy(std::istream& input, std::ostream& output, AstronomyAtlas&
         !std::all_of(grid.begin(), grid.end(), [](const auto& point) {
             return std::isfinite(point[0]) && std::isfinite(point[1]);
         })) return false;
-    const auto mercator_y = [](double latitude) { return (1 - std::asinh(std::tan(latitude * pi / 180)) / pi) / 2; };
-    const double north = mercator_y(75), south = mercator_y(-65);
+    const double north = geography::mercator_world_y(75), south = geography::mercator_world_y(-65);
     struct TileSample { const AtlasTile* tile = nullptr; unsigned scale = 0; };
     std::vector<TileSample> tile_index(map_scale * map_scale);
     ++atlas.frame;
@@ -497,8 +500,7 @@ bool twilight_contours(std::istream& input, std::ostream& output, double width, 
 
 Coordinate project(const Coordinate& coordinate, double scale, double tile_x, double tile_y,
                    const Tile& tile) {
-    const double sin_lat = std::sin(std::clamp(coordinate[1], -85.051129, 85.051129) * pi / 180);
-    const double y = .5 - std::log((1 + sin_lat) / (1 - sin_lat)) / (4 * pi);
+    const double y = geography::mercator_world_y(coordinate[1]);
     const double x = (coordinate[0] + 180) / 360;
     const double wrap = std::floor((tile_x + .5) / scale - x + .5);
     return {((x + wrap) * scale - tile_x) * tile.width * subpixels,
@@ -641,19 +643,18 @@ TerrainPosition locate_terrain(double longitude, double latitude, double zoom) {
     constexpr double limit = 85.05112878;
     const auto scale = std::exp2(zoom);
     const auto wrapped = std::fmod(std::fmod(longitude + 180, 360.) + 360, 360.) - 180;
-    const auto clamped = std::clamp(latitude, -limit, limit);
     const auto world_x = (wrapped + 180) / 360 * scale;
-    const auto world_y = (1 - std::asinh(std::tan(clamped * pi / 180)) / pi) / 2 * scale;
+    const auto world_y = geography::mercator_world_y(latitude, limit) * scale;
     const auto x = std::clamp(std::floor(world_x), 0., scale - 1);
     const auto y = std::clamp(std::floor(world_y), 0., scale - 1);
     return {static_cast<unsigned>(x), static_cast<unsigned>(y),
             std::clamp(world_x - x, 0., 1.), std::clamp(world_y - y, 0., 1.)};
 }
 
-bool sample_terrain(std::istream& input, double png_size, const std::vector<std::array<double, 2>>& positions,
+bool sample_terrain(std::istream& input, double tile_size, const std::vector<std::array<double, 2>>& positions,
                     std::vector<double>& output) {
     Tile tile;
-    if (!decode_tile(input, png_size, tile)) return false;
+    if (!decode_flight_tile(input, tile_size, tile)) return false;
     output.clear();
     output.reserve(positions.size());
     for (const auto& coordinate : positions) output.push_back(tile_height(tile, coordinate[0], coordinate[1]));

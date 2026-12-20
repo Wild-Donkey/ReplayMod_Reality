@@ -3,6 +3,7 @@ import { performance } from "node:perf_hooks";
 import { isTransitTileUrl } from "../shared/transitTiles";
 import type { ResourceCache } from "./storage/resourceCache";
 import { isLightPollutionRaster, lightPollutionRasterTiles } from "../shared/lightPollutionAtlas";
+import { flightTerrainTile } from "./flightTerrainTile";
 
 type CachedResource = { at: number; data: Uint8Array };
 type FetchResource = (url: string, options: RequestInit) => Promise<Response>;
@@ -116,10 +117,11 @@ export class MapResources {
     }
     signal.throwIfAborted();
     const key = createHash("sha256").update(url.href).digest("hex");
-    return this.cache.useRawFile("maps", "flight-dem-" + key, async () => {
+    return this.cache.useRawFile("maps", "flight-dem-rgba-" + key, async () => {
       const bytes = await this.load(url.href, true, signal);
-      if (!bytes.length || bytes.length > 32 * 1024 * 1024) throw new Error("无效的地形瓦片");
-      return bytes;
+      const tile = await flightTerrainTile(bytes);
+      signal.throwIfAborted();
+      return tile;
     }, filename => {
       signal.throwIfAborted();
       return use(filename);

@@ -1,6 +1,5 @@
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
-const { crc32, deflateSync } = require('node:zlib');
 const { on } = require('node:events');
 const { Worker } = require('node:worker_threads');
 const fs = require('node:fs');
@@ -255,24 +254,6 @@ async function checkTrajectoryColumns(executable) {
   console.log('Native trajectory columns match context selection, altitude interpolation, explicit NaN and heading merge.');
 }
 
-function flatGroundPng() {
-  const chunk = (name, data) => {
-    const body = Buffer.concat([Buffer.from(name), data]);
-    const result = Buffer.alloc(body.length + 8);
-    result.writeUInt32BE(data.length);
-    body.copy(result, 4);
-    result.writeUInt32BE(crc32(body), body.length + 4);
-    return result;
-  };
-  const header = Buffer.alloc(13);
-  header.writeUInt32BE(1);
-  header.writeUInt32BE(1, 4);
-  header[8] = 8;
-  header[9] = 2;
-  return Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), chunk('IHDR', header),
-    chunk('IDAT', deflateSync(Buffer.of(0, 1, 134, 160))), chunk('IEND', Buffer.alloc(0))]);
-}
-
 async function checkDatasetService(executable) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'replay-datasets-'));
   const service = new NativeDatasets(executable);
@@ -330,11 +311,15 @@ async function checkDatasetService(executable) {
     assert.equal(tiles.length % 2, 0);
     assert.ok(tiles.length > 0);
     await assert.rejects(service.checkpointFlightGround(id, 1, groundPath), /进度/);
-    const pngFile = path.join(directory, '地形瓦片.png');
-    await assert.rejects(service.sampleFlightGround(id, 1, 0, pngFile), /地形瓦片/);
-    fs.writeFileSync(pngFile, flatGroundPng());
-    await Promise.all(Array.from({length: tiles.length / 2}, (_, index) => service.sampleFlightGround(id, 1, index, pngFile)));
+    const rawPath = path.join(directory, '地形像素.bin');
+    await assert.rejects(service.sampleFlightGround(id, 1, 0, rawPath), /地形瓦片/);
+    const rawTile = Buffer.concat([Buffer.from('RMRRGBA1'), Buffer.of(0, 1, 0, 1, 1, 134, 160, 255)]);
+    fs.writeFileSync(rawPath, rawTile.subarray(0, -1));
+    await assert.rejects(service.sampleFlightGround(id, 1, 0, rawPath), /地形瓦片/);
+    fs.writeFileSync(rawPath, rawTile);
+    await Promise.all(Array.from({length: tiles.length / 2}, (_, index) => service.sampleFlightGround(id, 1, index, rawPath)));
     await service.checkpointFlightGround(id, 1, groundPath);
+
     await service.beginFlightGround(id, 2, source.pointCount, source.timelineTimestamps[0],
       source.timelineTimestamps.at(-1), groundPath);
     const resumed = await service.classifyFlightGround(id, 2, 0, 100, new AbortController().signal);

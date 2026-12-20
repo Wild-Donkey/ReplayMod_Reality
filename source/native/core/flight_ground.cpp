@@ -1,4 +1,5 @@
 #include "flight_ground.h"
+#include "binary_columns.h"
 #include "location_dataset.h"
 #include "terrain_tiles.h"
 
@@ -13,19 +14,10 @@
 #include <unordered_map>
 
 namespace {
-template<class Values>
-bool read(std::istream& input, Values& values) {
-    return bool(input.read(reinterpret_cast<char*>(values.data()), sizeof(typename Values::value_type) * values.size()));
-}
+using binary_columns::read;
+using binary_columns::write;
 
-template<class Values>
-void write(std::ostream& output, const Values& values) {
-    output.write(reinterpret_cast<const char*>(values.data()), sizeof(typename Values::value_type) * values.size());
-}
-
-bool natural(double value, double max) {
-    return value >= 0 && value <= max && value == std::floor(value);
-}
+using binary_columns::valid_count;
 constexpr double max_session = 9'007'199'254'740'991.;
 } // namespace
 
@@ -33,7 +25,7 @@ bool FlightGround::begin(const LocationColumns& source, std::istream& input, std
     std::array<double, 4> header;
     if (!read(input, header)) return false;
     const auto [id, count, dataset_start, watermark] = header;
-    if (!natural(id, max_session) || !id || !natural(count, double(source.timestamps.size()))) return false;
+    if (!valid_count(id, max_session) || !id || !valid_count(count, double(source.timestamps.size()))) return false;
     const auto resume = static_cast<std::size_t>(count);
     if (resume && (source.timestamps.front() != dataset_start || source.timestamps[resume - 1] != watermark)) return false;
     std::string filename;
@@ -86,8 +78,8 @@ bool FlightGround::plan(const LocationColumns& source, std::istream& input, std:
     std::array<double, 3> header;
     if (!read(input, header)) return false;
     const auto [id, end, zoom] = header;
-    if (!session || id != double(session) || !natural(end, double(elevations.size())) || end < through ||
-        !natural(zoom, 22)) return false;
+    if (!session || id != double(session) || !valid_count(end, double(elevations.size())) || end < through ||
+        !valid_count(zoom, 22)) return false;
     groups.clear();
     planned_end = static_cast<std::size_t>(end);
     std::unordered_map<std::uint64_t, std::size_t> indexes;
@@ -111,14 +103,14 @@ bool FlightGround::tile(std::istream& input) {
     if (!read(input, header) || !std::getline(input, filename, '\0') || input.eof() ||
         filename.empty() || input.peek() != std::char_traits<char>::eof()) return false;
     const auto [id, index] = header;
-    if (!session || id != double(session) || groups.empty() || !natural(index, double(groups.size() - 1))) return false;
+    if (!session || id != double(session) || groups.empty() || !valid_count(index, double(groups.size() - 1))) return false;
     auto& group = groups[static_cast<std::size_t>(index)];
     if (group.sampled) return true;
-    std::ifstream png(std::filesystem::u8path(filename), std::ios::binary | std::ios::ate);
-    const auto bytes = png.tellg();
-    if (bytes <= 0 || bytes > 32 * 1024 * 1024 || !png.seekg(0)) return false;
+    std::ifstream tile_file(std::filesystem::u8path(filename), std::ios::binary | std::ios::ate);
+    const auto bytes = tile_file.tellg();
+    if (bytes <= 0 || bytes > 32 * 1024 * 1024 || !tile_file.seekg(0)) return false;
     std::vector<double> heights;
-    if (!sample_terrain(png, static_cast<double>(bytes), group.positions, heights)) return false;
+    if (!sample_terrain(tile_file, static_cast<double>(bytes), group.positions, heights)) return false;
     for (std::size_t i = 0; i < heights.size(); ++i) elevations[group.indexes[i]] = heights[i];
     group.sampled = true;
     --remaining;

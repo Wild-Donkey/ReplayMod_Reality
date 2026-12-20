@@ -13,8 +13,13 @@ function load(file) {
     compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true},
   }).outputText;
   vm.runInNewContext(code, {
-    exports: module.exports, URL, Uint8Array, AbortController, AbortSignal, console,
-    require: name => name.startsWith('.') ? load(path.resolve(path.dirname(file), name + '.ts')) : require(name),
+    exports: module.exports, URL, Uint8Array, AbortController, AbortSignal, Buffer, console,
+    require: name => {
+      if (name.endsWith('.wasm?url&inline')) {
+        return 'data:application/wasm;base64,' + fs.readFileSync(require.resolve(name.split('?')[0]), 'base64');
+      }
+      return name.startsWith('.') ? load(path.resolve(path.dirname(file), name + '.ts')) : require(name);
+    },
   });
   return module.exports;
 }
@@ -239,7 +244,12 @@ async function checkFlightTerrainFile() {
   try {
     const disk = new ResourceCache(directory, 1024, async () => {});
     const address = 'https://api.maptiler.com/tiles/terrain-rgb-v2/12/1/2.png';
-    const bytes = Uint8Array.of(137,80,78,71,13,10,26,10,255);
+    const {PNG} = require('pngjs');
+    const pixels = Buffer.from([
+      1, 134, 160, 255, 1, 134, 161, 255, 1, 134, 162, 255, 1, 134, 163, 255,
+    ]);
+    const bytes = PNG.sync.write({width: 2, height: 2, data: pixels});
+    const expected = Buffer.concat([Buffer.from('RMRRGBA1'), Buffer.of(0, 2, 0, 2), pixels]);
     let downloads = 0;
     const resources = new MapResources(disk, async () => {
       downloads++;
@@ -247,7 +257,7 @@ async function checkFlightTerrainFile() {
     });
     const signal = new AbortController().signal;
     const filename = await resources.useFlightTerrainTile(address, signal, async file => {
-      assert.deepEqual([...fs.readFileSync(file)], [...bytes], 'Cache stores the exact provider bytes');
+      assert.deepEqual(fs.readFileSync(file), expected, 'PNG uses the shared RGBA format');
       return file;
     });
     assert.equal(await disk.read('maps', key(address)), null, 'Raw tiles have no duplicate V8 cache entry');
@@ -260,6 +270,23 @@ async function checkFlightTerrainFile() {
     assert(!fs.existsSync(filename), 'The cache enforces its limit when the native consumer releases the file');
     await assert.rejects(resources.useFlightTerrainTile(url('not-dem'), signal, async () => {}), /地形瓦片地址/);
     assert.equal(downloads, 1);
+
+    const webpAddress = address.replace('.png', '.webp');
+    const webp = Buffer.from('UklGRiIAAABXRUJQVlA4TBUAAAAvAUAAAB8whhPw0f/5jyUi7EJE/yMA', 'base64');
+    await disk.setLimit(1024);
+    const rawFile = await disk.useRawFile('maps', 'flight-dem-' + key(webpAddress),
+      async () => webp, async file => file);
+    const webpResources = new MapResources(disk, async () => {
+      downloads++;
+      return new Response(webp);
+    });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await webpResources.useFlightTerrainTile(webpAddress, signal, async file => {
+        assert.notEqual(file, rawFile);
+        assert.deepEqual(fs.readFileSync(file), expected, 'WebP uses the same RGBA format as PNG');
+      });
+    }
+    assert.equal(downloads, 2, 'The converted WebP is cached for later runs');
   } finally {
     fs.rmSync(directory, {recursive:true,force:true});
   }

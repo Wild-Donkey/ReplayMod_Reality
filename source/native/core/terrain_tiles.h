@@ -19,5 +19,5 @@ private:
 
 struct TerrainPosition { unsigned x, y; double u, v; };
 TerrainPosition locate_terrain(double longitude, double latitude, double zoom);
-bool sample_terrain(std::istream& input, double png_size, const std::vector<std::array<double, 2>>& positions,
+bool sample_terrain(std::istream& input, double tile_size, const std::vector<std::array<double, 2>>& positions,
                     std::vector<double>& output);
