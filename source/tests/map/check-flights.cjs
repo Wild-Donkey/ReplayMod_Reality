@@ -2,6 +2,7 @@ const fs = require('node:fs');
 const assert = require('node:assert/strict');
 const ts = require('typescript');
 const vm = require('node:vm');
+require('../load-typescript.cjs');
 const geography = require('../../apps/desktop/src/renderer/shared/geography.ts');
 
 function loadModule(relativePath, globalName) {
@@ -12,7 +13,7 @@ function loadModule(relativePath, globalName) {
   vm.runInNewContext(`(function(exports){${code}})(globalThis.${globalName}={});`, { globalThis: sandbox, require: () => geography });
   return sandbox[globalName];
 }
-const {detectFlight} = require('./fixtures/detect-flights.cjs');
+const {detectFlightSummary: detectFlight} = require('./fixtures/detect-flights.cjs');
 const FL = loadModule('apps/desktop/src/renderer/features/map/flights.ts', 'FL');
 const ZH = loadModule('apps/desktop/src/shared/airportNameZh.ts', 'ZH');
 
@@ -31,7 +32,6 @@ async function check() {
   const ground = lonLat.map(() => 0);
   const altitudes = [0, 0, 3000, 5000, 50, 6000, 0, 0, 250, 260, 4000, 0];
   const detection = await detectFlight(coordinates, timestamps, altitudes, ground);
-  assert.equal(detection.segments.length, 4); // 巡航两段 + 低空簇 + 单点尖峰
   assert.equal(detection.trips.length, 3);    // 时间聚类：巡航趟 / 低空噪声趟 / 单点趟
 
   const airport = (iata, name, municipality, distanceKm, coord) => ({
@@ -110,6 +110,19 @@ async function check() {
   assert.equal(gapFlights[0].departure.airport.iata, 'XIY');
   assert.equal(gapFlights[0].arrival.airport.iata, 'WUH');
   assert.equal(gapFlights[0].pointCount, 0);
+
+  const gap = (startTime, endTime, departureCode, arrivalCode) => ({startTime, endTime, departureCode, arrivalCode});
+  const accepted = geography.selectUntrackedFlights([{startTime: 10, endTime: 20}], [
+    gap(0, 10, 'AAA', 'BBB'),  // Touches a tracked trip.
+    gap(20, 30, 'BBB', 'AAA'), // Touches the other end.
+    gap(21, 30, 'AAA', 'AAA'), // Same airport.
+    gap(21, 30, null, 'AAA'),  // No high-confidence departure.
+    gap(21, 30, '', 'AAA'),    // The departure requires an airport code.
+    gap(21, 30, 'AAA', 'BBB'),
+    gap(30, 40, 'BBB', 'AAA'), // Touches the previously accepted gap.
+    gap(31, 40, 'BBB', 'AAA'),
+  ]);
+  assert.deepEqual([...accepted], [0, 0, 0, 0, 0, 1, 0, 1]);
 
   // 中可信：距离在近距阈值之外、搜索半径之内。
   const medium = FL.inferFlights(detection, (coord) =>

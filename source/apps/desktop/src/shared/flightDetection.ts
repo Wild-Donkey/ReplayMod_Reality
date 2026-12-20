@@ -79,13 +79,16 @@ export interface FlightLeg {
   readonly distanceKm: number;
 }
 
-export interface FlightDetectionResult {
+interface FlightCounts {
   readonly thresholdMeters: number;
   readonly totalCount: number;
   readonly resolvableCount: number;
   readonly flyingCount: number;
   /** 所有可判定点中的最大离地高度，没有可判定点时为 NaN。 */
   readonly peakHeightAboveGround: number;
+}
+
+export interface FlightDetectionResult extends FlightCounts {
   /** 与时间线逐点对齐的识别结果。 */
   readonly samples: readonly FlightSample[];
   readonly flyingIndexes: readonly number[];
@@ -93,13 +96,16 @@ export interface FlightDetectionResult {
   readonly segments: readonly FlightSegment[];
   /** 飞行点按时间间隙聚类出的一趟趟独立飞行（桥接巡航断档）。 */
   readonly trips: readonly FlightTrip[];
-  readonly tripLegs?: readonly FlightLeg[];
-  readonly untrackedLegs?: readonly FlightLeg[];
 }
 
-export const EMPTY_FLIGHT_DETECTION: FlightDetectionResult = {
+export interface FlightSummary extends FlightCounts {
+  readonly trips: readonly (FlightTrip & {readonly leg: FlightLeg})[];
+  readonly untrackedLegs: readonly FlightLeg[];
+}
+
+export const EMPTY_FLIGHT_SUMMARY: FlightSummary = {
   thresholdMeters: DEFAULT_FLIGHT_THRESHOLD_METERS, totalCount: 0, resolvableCount: 0, flyingCount: 0,
-  peakHeightAboveGround: NaN, samples: [], flyingIndexes: [], segments: [], trips: [],
+  peakHeightAboveGround: NaN, trips: [], untrackedLegs: [],
 };
 
 const HEADER_BYTES = 6 * 8;
@@ -148,8 +154,8 @@ export function unpackFlightDetection(output: Uint8Array, coordinates: Float64Ar
 }
 
 
-/** Only airport matching inputs and screen summaries cross IPC on the resident path. */
-export function unpackFlightSummary(output: Uint8Array, thresholdMeters: number): FlightDetectionResult {
+/** Airport matching inputs and screening summaries shared by both IPC paths. */
+export function unpackFlightSummary(output: Uint8Array, thresholdMeters: number): FlightSummary {
   const frame = new DataView(output.buffer, output.byteOffset, output.byteLength);
   let offset = 0;
   const read = () => {
@@ -167,16 +173,15 @@ export function unpackFlightSummary(output: Uint8Array, thresholdMeters: number)
   }
   const anchor = (): FlightAnchor => ({timestamp: read(), coordinate: [read(), read()]});
   const leg = (): FlightLeg => ({before: anchor(), after: anchor(), distanceKm: read()});
-  const trips: FlightTrip[] = [], tripLegs: FlightLeg[] = [];
+  const trips: (FlightTrip & {leg: FlightLeg})[] = [];
   for (let index = 0; index < tripCount; index++) {
     trips.push({
       startIndex: read(), endIndex: read(), startTime: read(), endTime: read(), flyingPointCount: read(),
       maxHeightAboveGround: read(), p90HeightAboveGround: read(), cruisePointCount: read(), displacementKm: read(),
-      motionConsistency: read(),
+      motionConsistency: read(), leg: leg(),
     });
-    tripLegs.push(leg());
   }
   const untrackedLegs = Array.from({length: gapCount}, leg);
   return {thresholdMeters, totalCount, resolvableCount, peakHeightAboveGround, flyingCount, trips,
-    tripLegs, untrackedLegs, samples: [], flyingIndexes: [], segments: []};
+    untrackedLegs};
 }

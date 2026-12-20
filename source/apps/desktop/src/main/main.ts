@@ -1068,7 +1068,7 @@ async function runFlightJob<T>(sender: Electron.WebContents, id: string, run: (s
 
 ipcMain.handle("flights:detect", (event, id: string, coordinates: Float64Array, timestamps: Float64Array,
     altitudes: Float64Array, ground: Float64Array, threshold: number) => runFlightJob(event.sender, id, signal =>
-  detectNativeFlights(nativeCoreExecutable, coordinates, timestamps, altitudes, ground, threshold, undefined, signal), new Uint8Array()));
+  detectNativeFlights(nativeCoreExecutable, coordinates, timestamps, altitudes, ground, threshold, undefined, signal, true), new Uint8Array()));
 const NATIVE_FLIGHT_GROUND_KEY = "native-ground-last";
 ipcMain.handle("flights:ground-begin", (_event, dataset: number, session: number, resume?: FlightGroundResume) => {
   if (!resume?.pointCount) return nativeDatasets.beginFlightGround(dataset, session, 0, 0, 0, "");

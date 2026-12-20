@@ -2,9 +2,8 @@ import type { MapCoordinate, PointDataset } from "../../../../../../packages/dat
 import { loadTerrainMetadata, sampleGroundElevations } from "./elevation";
 import {
   DEFAULT_FLIGHT_THRESHOLD_METERS,
-  unpackFlightDetection,
   unpackFlightSummary,
-  type FlightDetectionResult,
+  type FlightSummary,
 } from "../../../shared/flightDetection";
 import type { FlightScreeningCache } from "../../../shared/confirmedFlight";
 
@@ -15,7 +14,7 @@ export interface FlightScreeningOptions {
 }
 
 export interface FlightScreeningRun {
-  readonly detection: FlightDetectionResult;
+  readonly detection: FlightSummary;
   readonly cache: FlightScreeningCache;
   /** 旧候选航班在该时间之后由本次结果替换。 */
   readonly replaceFromTimestamp: number;
@@ -144,12 +143,11 @@ export async function screenDatasetFlight(
   const id = crypto.randomUUID();
   const abortDetection = () => desktop.cancelFlightDetection(id);
   signal.addEventListener("abort", abortDetection, {once: true});
-  let detection: FlightDetectionResult;
+  let detection: FlightSummary;
   try {
+    let packed: Uint8Array;
     if (datasetId !== undefined) {
-      const packed = await desktop.classifyFlightGround(id, datasetId, groundSession, replaceFromTimestamp, thresholdMeters);
-      signal.throwIfAborted();
-      detection = unpackFlightSummary(packed, thresholdMeters);
+      packed = await desktop.classifyFlightGround(id, datasetId, groundSession, replaceFromTimestamp, thresholdMeters);
     } else {
       const columns = [
         tail(dataset.timelineCoordinates, analysisStartIndex * 2),
@@ -157,10 +155,10 @@ export async function screenDatasetFlight(
         tail(dataset.timelineAltitudes, analysisStartIndex),
         groundElevations!.subarray(analysisStartIndex),
       ] as const;
-      const packed = await desktop.detectFlights(id, ...columns, thresholdMeters);
-      signal.throwIfAborted();
-      detection = unpackFlightDetection(packed, ...columns, thresholdMeters);
+      packed = await desktop.detectFlights(id, ...columns, thresholdMeters);
     }
+    signal.throwIfAborted();
+    detection = unpackFlightSummary(packed, thresholdMeters);
   } finally {
     signal.removeEventListener("abort", abortDetection);
   }

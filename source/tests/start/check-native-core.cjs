@@ -21,6 +21,7 @@ installLoader(fs, ts);
 const { processNativeTrajectoryColumns } = require('../../apps/desktop/src/main/nativeTrajectoryColumns.ts');
 const { NativeTimelineMetrics } = require('../../apps/desktop/src/main/nativeTimelineMetrics.ts');
 const { NativeDatasets, encodeFlightGroundSnapshot } = require('../../apps/desktop/src/main/nativeDatasets.ts');
+const { detectNativeFlights } = require('../../apps/desktop/src/main/nativeFlightDetection.ts');
 const { unpackFlightDetection, unpackFlightSummary } = require('../../apps/desktop/src/shared/flightDetection.ts');
 const { NativeCore } = require('../../apps/desktop/src/main/nativeCore.ts');
 const { restorePointColumns } = require('../../apps/desktop/src/main/restorePointColumns.ts');
@@ -339,10 +340,13 @@ async function checkDatasetService(executable) {
     const resumed = await service.classifyFlightGround(id, 2, 0, 100, new AbortController().signal);
     const summary = unpackFlightSummary(resumed, 100);
     assert.equal(summary.flyingCount, flights.flyingCount);
-    assert.deepEqual(summary.trips, flights.trips);
-    assert.equal(summary.tripLegs[0].before.timestamp, flights.samples[0].timestamp);
-    assert.equal(summary.tripLegs[0].after.timestamp, flights.samples.at(-1).timestamp);
-    assert.equal(summary.samples.length, 0);
+    assert.deepEqual(summary.trips.map(({leg, ...trip}) => trip), flights.trips);
+    assert.equal(summary.trips[0].leg.before.timestamp, flights.samples[0].timestamp);
+    assert.equal(summary.trips[0].leg.after.timestamp, flights.samples.at(-1).timestamp);
+    assert.equal("samples" in summary, false);
+    const standalone = await detectNativeFlights(executable, source.timelineCoordinates, source.timelineTimestamps,
+      source.timelineAltitudes, ground, 100, undefined, undefined, true);
+    assert.deepEqual(unpackFlightSummary(standalone, 100), summary);
 
     const migrated = path.join(directory, 'migrated-ground.bin');
     fs.writeFileSync(migrated, encodeFlightGroundSnapshot(source.timelineTimestamps[0], source.timelineTimestamps.at(-1), ground));

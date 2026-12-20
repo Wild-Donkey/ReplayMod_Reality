@@ -371,13 +371,13 @@ async function check(mode) {
         const packed = await bridge.detectFlights(crypto.randomUUID(), coordinates, timestamps, altitudes, ground, 100);
         const flight = new DataView(packed.buffer, packed.byteOffset, packed.byteLength);
         return {speed: speed.length, moving: speed.every(value => value > 0), photos: Array.from(counts),
-          flags: [flight.getFloat64(56, true), flight.getFloat64(72, true)], trips: flight.getFloat64(40, true),
+          flightVersion: flight.getFloat64(0, true), resolved: flight.getFloat64(16, true), flying: flight.getFloat64(48, true), trips: flight.getFloat64(40, true),
           selection, merged: Array.from(merged.timeline.coordinates), headings: Array.from(merged.processed.altitudes)};
       })()`;
       const metricAndFlight = await evaluate(url, `
         ${electron}.BrowserWindow.getAllWindows()[0].webContents.executeJavaScript(${JSON.stringify(metricAndFlightCheck)})
       `);
-      assert.deepEqual(metricAndFlight, {speed: 9, moving: true, photos: [0, 0, 0, 0, 0, 0, 0, 1], flags: [1, 2], trips: 1,
+      assert.deepEqual(metricAndFlight, {speed: 9, moving: true, photos: [0, 0, 0, 0, 0, 0, 0, 1], flightVersion: 2, resolved: 2, flying: 1, trips: 1,
         selection: [0, 2], merged: [122, 32, 123, 33], headings: [41, 42]});
       owned = tree(processes(), npm.pid);
       assert(owned.some(row => row.command.endsWith(' --timeline-metrics')), 'Expected the active timeline metrics session');

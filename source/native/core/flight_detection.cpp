@@ -1,4 +1,6 @@
 #include "flight_detection.h"
+#include "binary_columns.h"
+#include "geography.h"
 #include "location_dataset.h"
 
 #include <algorithm>
@@ -28,23 +30,11 @@ struct Sample {
 using Segment = std::array<double, 6>;
 using Trip = std::array<double, 10>;
 
-template<std::size_t N>
-bool read(std::istream& input, std::array<double, N>& numbers) {
-    return bool(input.read(reinterpret_cast<char*>(numbers.data()), sizeof(double) * N));
-}
-
-template<std::size_t N>
-void write(std::ostream& output, const std::array<double, N>& numbers) {
-    output.write(reinterpret_cast<const char*>(numbers.data()), sizeof(double) * N);
-}
+using binary_columns::read;
+using binary_columns::write;
 
 double distance_km(const Sample& first, const Sample& last) {
-    constexpr double radians = 3.14159265358979323846 / 180;
-    const auto latitude = std::sin((last.lat - first.lat) * radians / 2);
-    const auto longitude = std::sin((last.lon - first.lon) * radians / 2);
-    const auto h = latitude * latitude + std::cos(first.lat * radians) *
-                   std::cos(last.lat * radians) * longitude * longitude;
-    return 2 * 6371. * std::asin(std::sqrt(h > 1 ? 1 : h));
+    return geography::haversine_metres(first.lon, first.lat, last.lon, last.lat) / 1000;
 }
 
 bool bridge_cruise(const std::vector<Sample>& samples, std::size_t first, std::size_t last, double gap) {
@@ -201,14 +191,14 @@ int detect_flights_stream() {
     std::array<double, 4> header;
     if (!read(std::cin, header)) return 2;
     const auto [version, count, threshold, bridge] = header;
-    if (version != 1 || !(count >= 0 && count <= 20'000'000 && count == std::floor(count)) ||
+    if ((version != 1 && version != 2) || !(count >= 0 && count <= 20'000'000 && count == std::floor(count)) ||
         !std::isfinite(threshold) || threshold < 0 || !std::isfinite(bridge) || bridge < 0) return 2;
 
     const auto ok = detect(std::cout, static_cast<std::size_t>(count), threshold, bridge, [](std::size_t) -> std::optional<Sample> {
         std::array<double, 5> row;
         if (!read(std::cin, row)) return {};
         return Sample{row[0], row[1], row[2], row[3], row[4]};
-    });
+    }, version == 2);
     if (!ok || std::cin.peek() != std::char_traits<char>::eof()) return 2;
     return std::cout.flush() ? 0 : 1;
 }

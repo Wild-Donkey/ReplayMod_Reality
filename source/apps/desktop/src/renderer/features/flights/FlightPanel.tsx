@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { PointDataset } from "../../../../../../packages/data/src";
 import { screenDatasetFlight } from "../map/flightScreening";
-import { EMPTY_FLIGHT_DETECTION, type FlightDetectionResult } from "../../../shared/flightDetection";
+import { EMPTY_FLIGHT_SUMMARY, type FlightSummary } from "../../../shared/flightDetection";
 import {
   createAirportDatabase,
   fetchAirportNameZh,
@@ -70,7 +70,7 @@ interface Props {
 }
 
 interface ScreeningState {
-  detection: FlightDetectionResult;
+  detection: FlightSummary;
   flights: InferredFlight[];
 }
 
@@ -101,7 +101,7 @@ export function FlightPanel({ dataset, apiKey, active, mapLanguage, systemLangua
   const [deletingId, setDeletingId] = useState("");
   const [screeningProgress, setScreeningProgress] = useState<FlightScreeningCache | null>(null);
   const [dayProgress, setDayProgress] = useState<{day:string;completed:number;total:number} | null>(null);
-  const detectionRef = useRef<FlightDetectionResult | null>(null);
+  const detectionRef = useRef<FlightSummary | null>(null);
   const controllerRef = useRef<AbortController | null>(null);
   const airportControllerRef = useRef<AbortController | null>(null);
   // 运行时随用随拉到的中文名（ICAO → 名称）；triedRef 保证会话内每个 ICAO 只请求一次。
@@ -123,7 +123,7 @@ export function FlightPanel({ dataset, apiKey, active, mapLanguage, systemLangua
   ].sort((a,b) => a.startTime - b.startTime)
     .map((flight,index) => ({...flight,ordinal:index + 1}));
 
-  const applyInference = useCallback((detection: FlightDetectionResult, db: AirportDatabase) => {
+  const applyInference = useCallback((detection: FlightSummary, db: AirportDatabase) => {
     const recent = inferFlights(detection, coordinate => db.nearest(coordinate, MAX_AIRPORT_KM), {
       maxAirportKm: MAX_AIRPORT_KM,
     });
@@ -279,7 +279,7 @@ export function FlightPanel({ dataset, apiKey, active, mapLanguage, systemLangua
       candidateHistoryRef.current = flights;
       setScreeningProgress(cache);
       if (flights.length > 0) {
-        setState({detection: EMPTY_FLIGHT_DETECTION, flights});
+        setState({detection: EMPTY_FLIGHT_SUMMARY, flights});
       }
     }).catch(() => {});
     // cachedCandidates 为组件内纯函数，刻意不列入依赖。
