@@ -1,0 +1,52 @@
+cmake_minimum_required(VERSION 3.20)
+project(ReplayModNative LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
+if(REPLAYMOD_NATIVE_TARGET STREQUAL "replaymod-core")
+  add_executable(replaymod-core
+    core/main.cpp
+    core/dataset_service.cpp
+    core/flight_detection.cpp
+    core/flight_ground.cpp
+    core/footprint_lod.cpp
+    core/location_csv.cpp
+    core/terrain_tiles.cpp
+    core/timeline_metrics.cpp
+    core/trajectory_columns.cpp
+    core/trajectory_fit.cpp
+    core/trajectory_seed.cpp
+    core/trajectory_solver.cpp
+    vendor/lodepng/lodepng.cpp
+  )
+  target_compile_options(replaymod-core PRIVATE -O2 -ffp-contract=off)
+  if(WIN32)
+    target_link_options(replaymod-core PRIVATE -static)
+  endif()
+  if(NOT APPLE)
+    target_compile_options(replaymod-core PRIVATE -pthread)
+    target_link_options(replaymod-core PRIVATE -pthread)
+  endif()
+elseif(WIN32 AND REPLAYMOD_NATIVE_TARGET MATCHES "^export-texture(-amf)?(-map)?-win$")
+  set(exporter "${REPLAYMOD_NATIVE_TARGET}")
+  add_executable("${exporter}" export-texture-win.cpp core/timeline_metrics.cpp)
+  target_compile_options("${exporter}" PRIVATE -O2 -municode)
+  target_link_options("${exporter}" PRIVATE -static -municode)
+  if(REPLAYMOD_AMF_INCLUDE)
+    target_compile_definitions("${exporter}" PRIVATE REPLAYMOD_AMF)
+    target_include_directories("${exporter}" PRIVATE "${REPLAYMOD_AMF_INCLUDE}")
+  endif()
+  if(REPLAYMOD_MAP_SDK)
+    target_compile_definitions("${exporter}" PRIVATE REPLAYMOD_NATIVE_MAP)
+    target_include_directories("${exporter}" PRIVATE "${REPLAYMOD_MAP_SDK}/include")
+    target_link_libraries("${exporter}" PRIVATE "${REPLAYMOD_MAP_SDK}/lib/maplibre-native-c.lib")
+  endif()
+  target_link_libraries("${exporter}" PRIVATE
+    d3d11 dxgi d3dcompiler d2d1 dwrite mfplat mfreadwrite mfuuid ole32 uuid psapi
+  )
+else()
+  message(FATAL_ERROR "Unsupported ReplayMod C++ target: ${REPLAYMOD_NATIVE_TARGET}")
+endif()

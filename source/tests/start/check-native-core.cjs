@@ -33,15 +33,12 @@ const { packMotionGpsResult, unpackMotionGpsResult } = require('../../apps/deskt
 function checkMissingCompiler() {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'replay-native-toolchain-'));
   try {
-    const source = path.resolve(__dirname, '../..');
-    const script = path.join(directory, 'scripts/native/build-core.cjs');
-    fs.mkdirSync(path.dirname(script), { recursive: true });
-    fs.copyFileSync(path.join(source, 'scripts/native/build-core.cjs'), script);
-    fs.cpSync(path.join(source, 'native/core'), path.join(directory, 'native/core'), { recursive: true });
+    const script = path.resolve(__dirname, '../../scripts/native/build-core.cjs');
+    const output = path.join(directory, 'core.exe');
     const check = `
       const assert = require('node:assert/strict');
       const { buildCore } = require(${JSON.stringify(script)});
-      assert.throws(() => buildCore(), /compiler not found/);
+      assert.throws(() => buildCore(false, ${JSON.stringify(output)}), /C\\+\\+ build failed for replaymod-core.*unavailable-compiler/);
     `;
     const result = spawnSync(process.execPath, ['-e', check], {
       env: { ...process.env, CXX: path.join(directory, 'unavailable-compiler') },
@@ -49,7 +46,7 @@ function checkMissingCompiler() {
     });
     assert.ifError(result.error);
     assert.equal(result.status, 0, result.stderr);
-    assert.deepEqual(fs.readdirSync(path.join(directory, 'native/build')), []);
+    assert(!fs.existsSync(output));
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 }
 
@@ -557,8 +554,7 @@ async function runCheck() {
   try {
     await check(buildCore(false, executable));
   } finally {
-    fs.rmSync(executable, {force: true});
-    fs.rmdirSync(directory);
+    fs.rmSync(directory, {recursive: true, force: true});
   }
 }
 

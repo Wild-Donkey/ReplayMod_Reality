@@ -1,0 +1,55 @@
+const {execFileSync} = require('node:child_process');
+const {createHash} = require('node:crypto');
+const {copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmdirSync, unlinkSync} = require('node:fs');
+const {tmpdir} = require('node:os');
+const path = require('node:path');
+
+const native = path.resolve(__dirname, '../../native');
+
+function buildNativeTarget(target, output, {force = false, isolated = false, definitions = []} = {}) {
+  const windows = process.platform === 'win32';
+  const compiler = process.env.CXX || (windows ? 'g++.exe' : 'c++');
+  const settings = [
+    '-G', 'Ninja', `-DCMAKE_CXX_COMPILER=${compiler}`,
+    ...(process.platform === 'darwin' ? ['-DCMAKE_OSX_DEPLOYMENT_TARGET=11.0'] : []),
+    `-DREPLAYMOD_NATIVE_TARGET=${target}`, ...definitions,
+  ];
+  const key = createHash('sha256').update(JSON.stringify([native, output, process.platform, process.arch, settings]))
+    .digest('hex').slice(0, 20);
+  const build = isolated
+    ? path.join(path.dirname(output), `.cmake-${key}`)
+    : path.join(tmpdir(), 'replaymod-native-build', key);
+  const run = args => {
+    try {
+      execFileSync('cmake', args, {
+        stdio: 'inherit', windowsHide: true,
+        env: {...process.env, NINJA_STATUS: process.env.NINJA_STATUS ?? '[%f/%t %p] '},
+      });
+    } catch (error) {
+      if (error.code === 'ENOENT') throw new Error('CMake was not found on PATH. Install CMake and Ninja to build ReplayMod Reality.', {cause: error});
+      throw new Error(`C++ build failed for ${target}. Check CMake, Ninja and the compiler (${compiler}).`, {cause: error});
+    }
+  };
+
+  console.log(`Building ${target}...`);
+  if (!existsSync(path.join(build, 'build.ninja'))) run(['-S', native, '-B', build, ...settings]);
+  run(['--build', build, '--target', target, ...(force ? ['--clean-first'] : [])]);
+  const binary = path.join(build, 'bin', target + (windows ? '.exe' : ''));
+  if (existsSync(output) && readFileSync(output).equals(readFileSync(binary))) return output;
+
+  const directory = path.dirname(output);
+  mkdirSync(directory, {recursive: true});
+  // Stage on the destination volume, including when the build cache is on another drive.
+  const staging = mkdtempSync(path.join(directory, 'native-publish-'));
+  const staged = path.join(staging, path.basename(output));
+  try {
+    copyFileSync(binary, staged);
+    renameSync(staged, output);
+  } finally {
+    if (existsSync(staged)) unlinkSync(staged);
+    rmdirSync(staging);
+  }
+  return output;
+}
+
+module.exports = {buildNativeTarget};

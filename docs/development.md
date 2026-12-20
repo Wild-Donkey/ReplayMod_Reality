@@ -11,7 +11,7 @@ npm --prefix source start
 
 需要 Node.js 20.19+ 或 22.12+ 与 npm。Windows PowerShell 执行策略阻止 npm 时使用 `npm.cmd`。根目录的 `Start-*` 入口共用 `source/scripts/start/launch.cjs`，自动切换目录、安装缺少的启动依赖，并验证 Electron 的实际运行文件；若 npm 安装了 Electron 包但跳过了其安装脚本，启动器会下载 Electron 压缩包并用系统解压工具展开运行时。macOS/Linux 需要 `unzip`，Windows 使用系统自带的 `tar.exe`。Linux 文件管理器的双击行为取决于本机设置。
 
-三个平台的普通启动入口和 `npm --prefix source start` 都复用 `source/native/build/` 中已有的原生组件。C++ 核心源码更新后，启动时会重新编译核心。可使用对应的 `Start-*-Rebuild` 入口强制重编所有原生组件。
+源码启动需要 PATH 上的 CMake 3.20+ 和 Ninja。C++ 核心和 Windows 地图及导出程序由 CMake 配置，Ninja 按源文件和头文件依赖增量编译，并显示已完成的任务数。中间文件保存在系统临时目录的 `replaymod-native-build` 下，启动和打包继续从 `source/native/build/` 读取最终程序。可使用对应的 `Start-*-Rebuild` 入口强制重编原生组件。
 
 macOS 编译需要 Xcode Command Line Tools，触控板模块还需要 Node.js C headers。可用 `REPLAYMOD_NODE_HEADERS` 指定包含 `node_api.h` 的目录。Linux 编译 C++ 核心需要 C++17 编译器。
 
