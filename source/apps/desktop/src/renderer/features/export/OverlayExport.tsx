@@ -23,6 +23,7 @@ import { committedAnnotationGeometry } from "../../render-engine/AnnotationGeome
 import { timelineMetricClientFor, useTimelineMetricClient } from "../timeline/TimelineMetricClient";
 import {calibrateMediaHeading, mapCourseTrack, MAP_TRAJECTORY_HZ} from "./MinimapHeading";
 import {clipOverlayDataset, sample, sampleTrail} from "./OverlayTrajectory";
+import {pinExportDatasets} from "./exportDatasetPins";
 import {frameMetricQuery, frameMetricStride} from "../../../shared/timelineMetrics";
 
 
@@ -65,7 +66,95 @@ const crfPresets = [
 const crfForFormat = (preset: typeof crfPresets[number], format: NonNullable<ExportSettings["format"]>) =>
   format === "transparent" ? preset.value : preset[format === "hdr10" ? "hevc" : format];
 
-export function OverlayExport({ dataset, movementDataset, range, apiKey, mapLanguage, scene, source = null, mediaOffsetMs = 0, active = true, previewContainer = null, previewTime = null, prepareExportDataset }: { dataset: PointDataset; movementDataset: PointDataset; range: TimeBounds; apiKey: string; mapLanguage: MapLanguage; scene: ReplayScene; source?: MediaSource|null; mediaOffsetMs?: number; active?: boolean; previewContainer?: HTMLDivElement|null; previewTime?: number|null; prepareExportDataset?: (sampleRateHz: number, signal: AbortSignal) => Promise<PointDataset|undefined> }) {
+type OverlayExportProps = { dataset: PointDataset; movementDataset: PointDataset; range: TimeBounds; apiKey: string; mapLanguage: MapLanguage; scene: ReplayScene; source?: MediaSource|null; mediaOffsetMs?: number; active?: boolean; previewContainer?: HTMLDivElement|null; previewTime?: number|null; prepareExportDataset?: (sampleRateHz: number, signal: AbortSignal) => Promise<PointDataset|undefined> };
+
+type QueueResult = {status: "已完成" | "失败" | "已取消"; message?: string};
+type ExportJob = {
+  destination: {id: string; path: string};
+  props: OverlayExportProps;
+  settings: ExportSettings;
+  release: () => void;
+  controller: AbortController;
+};
+type QueueEntry = {id: string; label: string; path: string; job?: ExportJob; result?: QueueResult};
+
+export function ExportWorkspace({current}: {current: OverlayExportProps | null}) {
+  const [entries, setEntries] = useState<QueueEntry[]>([]);
+  const [running, setRunning] = useState(false);
+  const [interactiveBusy, setInteractiveBusy] = useState(false);
+  const [progress, setProgress] = useState<number | null>(null);
+  const activeEntry = running ? entries.find(entry => entry.job) : undefined;
+  const activeJob = activeEntry?.job;
+
+  useEffect(() => {
+    if (running && !activeJob) setRunning(false);
+  }, [running, activeJob]);
+
+  const enqueue = (job: ExportJob) => {
+    const {source, range} = job.props;
+    const label = `${source?.sourceName ?? "透明叠层"} · ${new Date(range[0]).toLocaleString("zh-CN")} – ${new Date(range[1]).toLocaleTimeString("zh-CN")}`;
+    setEntries(previous => [...previous, {id: job.destination.id, label, path: job.destination.path, job}]);
+  };
+
+  const remove = (job: ExportJob) => {
+    job.release();
+    setEntries(previous => previous.filter(entry => entry.id !== job.destination.id));
+  };
+
+  const finish = (job: ExportJob, result: QueueResult) => {
+    job.release();
+    setProgress(null);
+    setEntries(previous => previous.map(entry => entry.id === job.destination.id
+      ? {...entry, job: undefined, result} : entry));
+  };
+
+  return <>
+    {current ? <OverlayExport {...current} queueRunning={running} onEnqueue={enqueue} onBusyChange={setInteractiveBusy}/>
+      : <div className="inspector-empty"><div className="inspector-icon">i</div><p>载入轨迹后可导出视频。</p></div>}
+    {entries.length > 0 && <section className="export-queue" aria-label="导出队列">
+      <div className="export-queue-actions">
+        <h3>导出队列</h3>
+        <button type="button" disabled={running || interactiveBusy || !entries.some(entry => entry.job)}
+          onClick={() => setRunning(true)}>开始队列</button>
+        {entries.some(entry => entry.result) && <button type="button"
+          onClick={() => setEntries(previous => previous.filter(entry => entry.job))}>清除记录</button>}
+      </div>
+      <ol>
+        {entries.map(entry => {
+          const isActive = entry === activeEntry;
+          const job = entry.job;
+          return <li key={entry.id}>
+            <strong>{entry.label}</strong>
+            <small title={entry.path}>{entry.path}</small>
+            <div className="export-queue-actions">
+              <span role="status">{entry.result?.status ?? (isActive
+                ? job?.controller.signal.aborted ? "正在取消…" : progress === null ? "正在准备…" : progress >= 1 ? "正在保存…" : `导出中 ${Math.min(99, Math.round(progress * 100))}%`
+                : "等待导出")}</span>
+              {job && <button type="button" disabled={job.controller.signal.aborted} onClick={() => {
+                if (isActive) { job.controller.abort(); setProgress(null); }
+                else remove(job);
+              }}>{isActive ? "取消" : "移除"}</button>}
+            </div>
+            {entry.result?.message && <small>{entry.result.message}</small>}
+          </li>;
+        })}
+      </ol>
+    </section>}
+    {activeJob && <OverlayExport key={activeJob.destination.id} {...activeJob.props} job={activeJob}
+      onJobProgress={setProgress} onJobResult={result => finish(activeJob, result)}/>}
+  </>;
+}
+
+function OverlayExport({dataset, movementDataset, range, apiKey, mapLanguage, scene, source = null,
+  mediaOffsetMs = 0, active = true, previewContainer = null, previewTime = null, prepareExportDataset,
+  job, queueRunning, onEnqueue, onBusyChange, onJobProgress, onJobResult}: OverlayExportProps & {
+    job?: ExportJob;
+    queueRunning?: boolean;
+    onEnqueue?: (job: ExportJob) => void;
+    onBusyChange?: (busy: boolean) => void;
+    onJobProgress?: (progress: number | null) => void;
+    onJobResult?: (result: QueueResult) => void;
+  }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const timelineMetrics = useTimelineMetricClient(dataset);
   const previewMetricKey = useRef(Symbol());
@@ -88,14 +177,20 @@ export function OverlayExport({ dataset, movementDataset, range, apiKey, mapLang
   const offlineSessionRef = useRef<string | null>(null);
   const gpuSessionRef = useRef<string | null>(null);
   const startingExportRef = useRef(false);
+  const offlineCancellationRef = useRef<Promise<void> | undefined>(undefined);
   const cancelActiveExport = useCallback(() => {
     cancelExportRef.current = true;
     frameWaitRef.current?.abort();
     const id = offlineSessionRef.current;
-    if (id) { offlineSessionRef.current = null; void window.replaymod?.cancelOfflineExport(id).catch(() => {}); }
+    if (id) {
+      offlineCancellationRef.current ??= window.replaymod?.cancelOfflineExport(id).catch(() => {});
+    }
     if (gpuSessionRef.current) void window.replaymod?.cancelGpuExport(gpuSessionRef.current).catch(() => {});
   }, []);
-  const [settings, setSettings] = useCachedState<ExportSettings>("export-settings", { width: 1920, height: 1080, fps: 30, bitrate: 12, showStats: true, showMap: true, followSource: false });
+  const [cachedSettings, setSettings] = useCachedState<ExportSettings>("export-settings", { width: 1920, height: 1080, fps: 30, bitrate: 12, showStats: true, showMap: true, followSource: false });
+  const settings = job?.settings ?? cachedSettings;
+  const [selectingDestination, setSelectingDestination] = useState(false);
+  const [headingLoadedFor, setHeadingLoadedFor] = useState<MediaSource | null>(null);
   const wantsPreviewHud = settings.showStats || settings.showMap;
   const [mediaHeading, setMediaHeading] = useState<{source: MediaSource; times: Float64Array; headings: Float64Array} | null>(null);
   useEffect(() => {
@@ -103,7 +198,8 @@ export function OverlayExport({ dataset, movementDataset, range, apiKey, mapLang
     let current = true;
     void window.replaymod.loadMediaHeading(source.sourcePath).then(columns => {
       if (current) setMediaHeading({source, ...columns});
-    }).catch(error => { if (current) console.warn("Video orientation unavailable", error); });
+    }).catch(error => { if (current) console.warn("Video orientation unavailable", error); })
+      .finally(() => { if (current) setHeadingLoadedFor(source); });
     return () => { current = false; };
   }, [source]);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
@@ -116,8 +212,8 @@ export function OverlayExport({ dataset, movementDataset, range, apiKey, mapLang
   const [estimating, setEstimating] = useState(false);
   const [sampleEstimate, setSampleEstimate] = useState<{dataset: PointDataset; range: TimeBounds; settings: ExportSettings; source: MediaSource | null; mediaOffsetMs: number; bytes: number} | null>(null);
   const [exportError, setExportError] = useState("");
-  const previewRef = useRef({dataset, range, settings, progress, active, previewTime});
-  previewRef.current = {dataset, range, settings, progress, active, previewTime};
+  const previewRef = useRef({dataset, range, settings, progress, active: active && !job, previewTime});
+  previewRef.current = {dataset, range, settings, progress, active: active && !job, previewTime};
   const format = settings.format ?? "h264";
   const hdr10 = format === "hdr10";
   const composite = format !== "transparent";
@@ -185,8 +281,8 @@ export function OverlayExport({ dataset, movementDataset, range, apiKey, mapLang
   );
   const browserExportMap = !nativeRequired && !gpuSelected && (!nativeMinimap || dataset.nativeDatasetId === undefined);
   const needsBrowserExportMap = browserExportMap &&
-    (isSettingsOpen || progress !== null || startingExportRef.current);
-  const needsBrowserMap = !nativeRequired && settings.showMap && (!nativePreviewAvailable || nativePreviewFailed || needsBrowserExportMap);
+    (job || isSettingsOpen || progress !== null || startingExportRef.current);
+  const needsBrowserMap = !nativeRequired && settings.showMap && (needsBrowserExportMap || !job && (!nativePreviewAvailable || nativePreviewFailed));
   const canStart = duration > 0 && !nativeExportBlocked && (hdr10 ? hdr10Ready && sourceSettings !== null : settings.showMap && browserExportMap ? isMapReady :
     transparentNative || (gpuSelected || autoNative || ffmpegNative
     ? sourceSettings !== null && (!settings.showMap || nativeMinimap || Boolean(window.replaymod?.settings.maptilerApiKey))
@@ -196,6 +292,31 @@ export function OverlayExport({ dataset, movementDataset, range, apiKey, mapLang
     ? sampleEstimate.bytes : null;
   const audioBitrate = composite ? (source?.tracks.filter(track => track.kind === "audio").length ?? 0) * 192_000 : 0;
   const estimatedSize = useConstantQuality ? currentSample : duration * (targetBitrate + audioBitrate) / 8;
+  const enqueueCurrent = async () => {
+    if (!onEnqueue || !window.replaymod || selectingDestination || !canStart) return;
+    const bridge = window.replaymod;
+    const props = {dataset, movementDataset, range: [range[0], range[1]] as TimeBounds, apiKey, mapLanguage,
+      scene: createExportScene(scene), source, mediaOffsetMs, prepareExportDataset};
+    const unpin = pinExportDatasets(dataset.nativeDatasetId, movementDataset.nativeDatasetId);
+    setSelectingDestination(true);
+    setExportError("");
+    let transferred = false;
+    try {
+      const destination = await bridge.selectExportDestination(source?.sourceName ?? "轨迹叠加", !composite);
+      if (!destination) return;
+      onEnqueue({props, settings: {...settings}, destination, controller: new AbortController(), release: () => {
+        unpin();
+        bridge.discardExportDestination(destination.id);
+      }});
+      transferred = true;
+      setIsSettingsOpen(false);
+    } catch (error) {
+      setExportError(error instanceof Error ? error.message : "无法选择保存位置。");
+    } finally {
+      if (!transferred) unpin();
+      setSelectingDestination(false);
+    }
+  };
   const updateSettings = (next: Partial<ExportSettings>) => setSettings({...settings, ...next});
   const applyFollowSource = (checked: boolean) => updateSettings({
     followSource: checked,
@@ -203,6 +324,12 @@ export function OverlayExport({ dataset, movementDataset, range, apiKey, mapLang
     rateControl: useConstantQuality ? "quality" : "bitrate",
   });
   useEffect(() => cancelActiveExport, [dataset, range, settings, source, mediaOffsetMs, cancelActiveExport]);
+  useEffect(() => {
+    if (!job) return;
+    job.controller.signal.addEventListener("abort", cancelActiveExport);
+    return () => job.controller.signal.removeEventListener("abort", cancelActiveExport);
+  }, [job, cancelActiveExport]);
+  useEffect(() => { onJobProgress?.(progress); }, [progress, onJobProgress]);
 
   const updateNavigationMap = (dataset: PointDataset, timestamp: number, value: ReturnType<typeof sample>, useBasemap = true, moveCamera = true, renderTrail = true) => {
     const map = useBasemap ? navigationMapRef.current : null;
@@ -657,8 +784,8 @@ export function OverlayExport({ dataset, movementDataset, range, apiKey, mapLang
               ? committedAnnotationGeometry(scene.current.annotationGeometry) : {type: "FeatureCollection", features: []},
             showStats: settings.showStats, showMap: settings.showMap,
             headingStart: settings.showMap ? headingStart : undefined,
-          } : null, estimate);
-          if (result && !controller.signal.aborted) {
+          } : null, estimate, job?.destination.id);
+          if (result) {
             if (estimate) {
               if (result.sampleBytes === undefined) throw new Error("原生试压未返回文件大小。");
               setSampleEstimate({dataset, range, settings, source, mediaOffsetMs,
@@ -670,7 +797,9 @@ export function OverlayExport({ dataset, movementDataset, range, apiKey, mapLang
               ` · 视频约 ${(rate / 1_000_000).toFixed(1)} Mbps（目标 ${targetBitrate / 1_000_000} Mbps）`;
             const backend = result.ffmpegHardware ? hardwareNames[result.ffmpegHardware]
               : result.encoder === "software" ? "软件编码" : result.encoder === "amf" ? "AMD AMF" : "Media Foundation";
-            setExportError(`已保存：${result.path}（${gpuPipeline} · ${backend}${bitrateText}）`);
+            const message = `已保存：${result.path}（${gpuPipeline} · ${backend}${bitrateText}）`;
+            setExportError(message);
+            return {status: "已完成", message} as const;
           }
         } finally {
           unsubscribe();
@@ -678,11 +807,11 @@ export function OverlayExport({ dataset, movementDataset, range, apiKey, mapLang
           gpuSessionRef.current = null;
           setProgress(null);
         }
-        return;
+        return {status: "已取消"} as const;
       }
       if (nativeRequired && hasOverlay) throw new Error("当前设置无法使用 C++ 渲染叠层。请检查原生组件、视频格式和轨迹。");
-      const session = await (estimate ? bridge.beginExportEstimate(plan.options, request) : bridge.beginOfflineExport(plan.options, request));
-      if (!session) { setProgress(null); return; }
+      const session = await (estimate ? bridge.beginExportEstimate(plan.options, request) : bridge.beginOfflineExport(plan.options, request, job?.destination.id));
+      if (!session) { setProgress(null); return {status: "已取消"} as const; }
       offlineSessionRef.current = session.id;
       const selectedEncoder = request ? (session.hardware ? `${hardwareNames[session.hardware]} 硬件编码` : "软件编码") : null;
       setActiveEncoder(selectedEncoder);
@@ -818,20 +947,24 @@ export function OverlayExport({ dataset, movementDataset, range, apiKey, mapLang
           setSampleEstimate({dataset, range, settings, source, mediaOffsetMs, bytes: Math.round(sampleBytes * fullPlan.totalFrames / plan.totalFrames)});
         } else if (!estimate) {
           console.info(`[offline-export] complete frames=${plan.totalFrames} elapsed_ms=${Math.round(performance.now() - exportStarted)} render_ms=${Math.round(renderMs)} map_wait_ms=${Math.round(mapWaitMs)} readback_ms=${Math.round(readbackMs)} write_ms=${Math.round(writeMs)} finalize_ms=${Math.round(finalizeMs)}`);
-          setExportError(`已保存：${paths[0]}${selectedEncoder ? `（${selectedEncoder}）` : ""}`);
+          const message = `已保存：${paths[0]}${selectedEncoder ? `（${selectedEncoder}）` : ""}`;
+          setExportError(message);
+          return {status: "已完成", message} as const;
         }
       } catch (error) {
         if (!controller.signal.aborted && !cancelExportRef.current) {
           const stage = error instanceof FrameRenderError ? error.stage : "other";
           const seconds = (Math.max(0, frameIndex) / settings.fps).toFixed(3);
           console.error(`[offline-export] failed stage=${stage} frame=${frameIndex} seconds=${seconds}`);
-          setExportError(error instanceof Error ? error.message : "离线导出失败。");
+          throw error;
         }
+        return {status: "已取消"} as const;
       } finally {
         controller.abort();
         releaseMetrics();
         try { annotationCapture?.destroy(); } catch (error) { console.error("Export renderer cleanup failed", error); }
-        await bridge.cancelOfflineExport(session.id).catch(() => {});
+        await (offlineCancellationRef.current ?? bridge.cancelOfflineExport(session.id).catch(() => {}));
+        offlineCancellationRef.current = undefined;
         if (navigationMapRef.current === navigationMap && navigationMap) {
           if (navigationPixelRatio !== undefined) navigationMap.setPixelRatio(navigationPixelRatio);
           bindNavigationScene(scene);
@@ -846,8 +979,13 @@ export function OverlayExport({ dataset, movementDataset, range, apiKey, mapLang
   };
 
   const exportVideo = async (estimate = false) => {
-    if (progress !== null || startingExportRef.current) return;
+    if (progress !== null || startingExportRef.current || (!job && queueRunning)) return;
+    if (job?.controller.signal.aborted) {
+      onJobResult?.({status: "已取消"});
+      return;
+    }
     startingExportRef.current = true;
+    onBusyChange?.(true);
     if (!estimate) setIsSettingsOpen(false);
     setEstimating(estimate);
     setActiveEncoder(null);
@@ -858,19 +996,59 @@ export function OverlayExport({ dataset, movementDataset, range, apiKey, mapLang
     const controller = new AbortController();
     frameWaitRef.current = controller;
     setExportError(""); setProgress(0);
+    let result: QueueResult | undefined;
     try {
       if (!canStart || !window.replaymod) throw new Error("无法开始导出，请检查视频、导出区间和地图状态。");
-      await exportOffline(estimate, controller);
+      result = await exportOffline(estimate, controller);
     } catch (error) {
-      if (!cancelExportRef.current) setExportError(error instanceof Error ? error.message : "导出失败。");
+      const message = error instanceof Error ? error.message : "导出失败。";
+      result = cancelExportRef.current ? {status: "已取消"} : {status: "失败", message};
+      if (result.status === "失败") setExportError(message);
       cancelActiveExport();
       setProgress(null);
     } finally {
       if (frameWaitRef.current === controller) frameWaitRef.current = null;
       startingExportRef.current = false;
       setEstimating(false);
+      onBusyChange?.(false);
+      if (job) onJobResult?.(result ?? {status: "失败", message: "未返回导出结果。"});
     }
   };
+
+  const startQueuedExport = useRef(exportVideo);
+  startQueuedExport.current = exportVideo;
+  const queuedStarted = useRef(false);
+  const waitForHeading = Boolean(job && source && window.replaymod?.loadMediaHeading &&
+    settings.showMap && browserExportMap && headingLoadedFor !== source);
+  useEffect(() => {
+    if (!job || queuedStarted.current || !canStart || waitForHeading) return;
+    // Let React finish the mount and any StrictMode effect cleanup before starting work.
+    const start = setTimeout(() => {
+      if (job.controller.signal.aborted) return;
+      queuedStarted.current = true;
+      void startQueuedExport.current();
+    }, 0);
+    return () => clearTimeout(start);
+  }, [job, canStart, waitForHeading]);
+  const jobResultRef = useRef(onJobResult);
+  jobResultRef.current = onJobResult;
+  useEffect(() => {
+    if (!job) return;
+    const cancelBeforeStart = () => {
+      if (!queuedStarted.current) jobResultRef.current?.({status: "已取消"});
+    };
+    const timeout = setTimeout(() => {
+      if (!queuedStarted.current) jobResultRef.current?.({status: "失败", message: mapFailureRef.current ?? "导出准备超时。"});
+    }, 60_000);
+    job.controller.signal.addEventListener("abort", cancelBeforeStart);
+    return () => {
+      clearTimeout(timeout);
+      job.controller.signal.removeEventListener("abort", cancelBeforeStart);
+    };
+  }, [job]);
+
+  if (job) return createPortal(<div ref={navigationContainerRef} className="navigation-map-renderer"
+    style={{width: MINIMAP_SIZE, height: MINIMAP_SIZE}} aria-hidden="true"/>, document.body);
 
   return <section className="overlay-export">
     {/* Keep fixed-size renderers outside hidden workspace pages. */}
@@ -886,14 +1064,15 @@ export function OverlayExport({ dataset, movementDataset, range, apiKey, mapLang
       data-native-hud="" aria-hidden="true" style={{visibility: "hidden"}}/>, previewContainer)}
     {previewContainer ? createPortal(<canvas ref={canvasRef} width={settings.width} height={settings.height} aria-label="仪表与小地图预览"/>,previewContainer) : <canvas ref={canvasRef} width={settings.width} height={settings.height} hidden/>}
     <button type="button" title={progress === null ? "设置输出格式、编码器和画面叠层" : "停止当前导出任务"} onClick={progress === null ? () => setIsSettingsOpen(true) : cancelActiveExport}>
-      {progress === null ? "导出..." : `取消${estimating ? "估算" : "导出"} ${Math.round(progress * 100)}%`}
+      {progress === null ? "导出..." : `取消${estimating ? "估算" : "导出"}${progress === 1 ? "" : ` ${Math.min(99, Math.round(progress * 100))}%`}`}
     </button>
     {nativeRequired && active && previewContainer && progress === null && (
       (settings.showMap && (!nativePreviewAvailable || nativePreviewFailed)) ||
       (wantsPreviewHud && (!gpuAvailable || nativeHudFailed))
     ) && <span role="status">部分叠层的 C++ 预览不可用。</span>}
     {duration > 0 && <span>{composite ? "合成视频" : "透明叠加"} {duration.toFixed(1)} 秒 · {exportSize.width}×{exportSize.height} / {settings.fps}fps · {estimatedSize !== null ? `预计 ${formatBytes(estimatedSize)}` : preferHardware ? "按画质压制" : `按画质压制 · CRF ${crf}`}</span>}
-    <p role="status">{progress !== null ? activeEncoder : exportError}</p>
+    <p role="status">{progress === 1 ? (estimating ? "正在完成试压…" : "正在收尾并保存视频…") :
+      progress !== null ? activeEncoder : exportError}</p>
     {isSettingsOpen && createPortal(<div className="export-dialog-backdrop" role="presentation" onMouseDown={() => setIsSettingsOpen(false)}>
       <div className="export-dialog" role="dialog" aria-modal="true" aria-label="导出设置" onMouseDown={(event) => event.stopPropagation()}>
         <h2>导出设置</h2>
@@ -940,9 +1119,9 @@ export function OverlayExport({ dataset, movementDataset, range, apiKey, mapLang
           <small>{useConstantQuality ? "试压区间中部最多 1 秒，按帧数推算。画面变化大时误差也会更大。" : gpuSelected
             ? "按目标码率估算，实际文件大小取决于硬件编码器。"
             : "按导出区间和目标码率估算。"}</small>
-          {useConstantQuality && <button type="button" title={estimating ? "停止当前试压" : "试压区间中的一小段，估算整段文件大小"} disabled={!estimating && (progress !== null || !canStart)}
+          {useConstantQuality && <button type="button" title={estimating ? "停止当前试压" : "试压区间中的一小段，估算整段文件大小"} disabled={!estimating && (queueRunning || progress !== null || !canStart)}
             onClick={estimating ? cancelActiveExport : () => void exportVideo(true)}>
-            {estimating ? `取消估算 ${Math.round((progress ?? 0) * 100)}%` : "试压估算"}
+            {estimating ? (progress === 1 ? "取消估算" : `取消估算 ${Math.min(99, Math.round((progress ?? 0) * 100))}%`) : "试压估算"}
           </button>}
           {useConstantQuality && (estimating ? activeEncoder : exportError) && <small role="status">{estimating ? activeEncoder : exportError}</small>}
         </div>
@@ -956,7 +1135,9 @@ export function OverlayExport({ dataset, movementDataset, range, apiKey, mapLang
           : (mapFailure || !isMapReady) && <p role="status">{mapFailure ?? "正在加载道路地图…"}</p>)}
         <div className="dialog-actions">
           <button type="button" title="关闭设置窗口，保留已选设置" onClick={() => setIsSettingsOpen(false)}>关闭</button>
-          <button type="button" title="选择保存位置，导出当前区间" disabled={progress !== null || !canStart} onClick={() => void exportVideo()}>导出</button>
+          <button type="button" title="选择保存位置，保存当前导出设置到队列"
+            disabled={selectingDestination || !canStart} onClick={() => void enqueueCurrent()}>加入队列</button>
+          <button type="button" title="选择保存位置，导出当前区间" disabled={queueRunning || selectingDestination || progress !== null || !canStart} onClick={() => void exportVideo()}>导出</button>
         </div>
       </div>
     </div>, document.body)}

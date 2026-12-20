@@ -15,12 +15,15 @@ export class GpuExportJob {
   private readonly controller = new AbortController();
   private finishing?: Promise<string>;
   stats?: Awaited<ReturnType<GpuExportEncoder["finish"]>>;
+  muxMs = 0;
+  publishMs = 0;
 
   constructor(executable: string, private readonly ffmpeg: string, private readonly sourcePath: string,
     private readonly destination: string, fps: number, frames: number, private readonly offsetSeconds: number,
     bitrate?: number, mode: "composite" | "video" | "hud" | "map" = "composite", private readonly annexBFps?: number, hasAudio = false,
     nativeMap?: NativeMapInput, onVideoFrame?: (completed: number) => void, nativeHud?: NativeHudInput,
-    software?: Omit<NativeSoftwareEncoding, "ffmpeg">, hdr10 = nativeMap?.hdr10 === true) {
+    software?: Omit<NativeSoftwareEncoding, "ffmpeg">, hdr10 = nativeMap?.hdr10 === true,
+    private readonly replaceSelectedFile = false) {
     const temporary = path.join(path.dirname(destination), `.replay-gpu-${randomUUID()}`);
     const transparent = software?.codec === "vp9";
     const extension = transparent ? "webm" : annexBFps === undefined ? "mp4" : software?.codec === "hevc" ? "hevc" : "h264";
@@ -57,14 +60,20 @@ export class GpuExportJob {
     try {
       signal.throwIfAborted();
       this.stats = await this.encoder.finish();
-      if (this.encoded.endsWith(".webm")) return await publishCompletedVideo(this.encoded, this.destination, signal);
-      if (!this.nativeMux) {
+      const transparent = this.encoded.endsWith(".webm");
+      if (!transparent && !this.nativeMux) {
+        const started = performance.now();
         await this.audio?.ready;
         await muxCompositeAudio(this.ffmpeg, this.encoded, this.muxed, {
           sourcePath: this.sourcePath, offsetSeconds: this.offsetSeconds, durationSeconds: this.durationSeconds,
         }, signal, this.annexBFps, this.audio?.path);
+        this.muxMs = performance.now() - started;
       }
-      return await publishCompletedVideo(this.muxed, this.destination, signal);
+      const started = performance.now();
+      const output = await publishCompletedVideo(transparent ? this.encoded : this.muxed,
+        this.destination, signal, this.replaceSelectedFile);
+      this.publishMs = performance.now() - started;
+      return output;
     } finally {
       this.controller.abort();
       await this.clean();

@@ -148,7 +148,9 @@ export interface DesktopBridge {
   splitAudioEdit(sourcePath: string, block: AudioBlock): Promise<AudioBlock[]>;
   exportAudioEdit(sourcePath: string, blocks: AudioBlock[]): Promise<string | null>;
   alignMediaTime(request: MediaAlignmentRequest): Promise<MediaAlignmentResult>;
-  beginOfflineExport(options: OfflineExportOptions, composite?: CompositeExportRequest): Promise<OfflineExportSession | null>;
+  selectExportDestination(sourceName: string, transparent: boolean): Promise<{id: string; path: string} | null>;
+  discardExportDestination(id: string): void;
+  beginOfflineExport(options: OfflineExportOptions, composite?: CompositeExportRequest, destinationId?: string): Promise<OfflineExportSession | null>;
   beginExportEstimate(options: OfflineExportOptions, composite?: CompositeExportRequest): Promise<OfflineExportSession | null>;
   writeOfflineExportFrame(id: string, segment: number, frame: number, rgba: Uint8Array): Promise<void>;
   gpuExportAvailable: boolean;
@@ -176,7 +178,7 @@ export interface DesktopBridge {
   closeNativeMap(id: string): void;
   amfGpuExportAvailable: boolean;
   timelineFrameGrid: boolean;
-  runGpuExport(id: string, options: OfflineExportOptions, request: CompositeExportRequest, snapshot: GpuOverlayRequest | NativeGpuOverlayRequest | null, estimate?: boolean): Promise<GpuExportResult | null>;
+  runGpuExport(id: string, options: OfflineExportOptions, request: CompositeExportRequest, snapshot: GpuOverlayRequest | NativeGpuOverlayRequest | null, estimate?: boolean, destinationId?: string): Promise<GpuExportResult | null>;
   cancelGpuExport(id: string): Promise<void>;
   onGpuExportProgress(listener: (id: string, progress: number) => void): () => void;
   onGpuOverlayStart(listener: (start: GpuOverlayStart) => void): () => void;
@@ -260,7 +262,10 @@ const bridge: DesktopBridge = Object.freeze({
   splitAudioEdit: (sourcePath: string, block: AudioBlock) => ipcRenderer.invoke("audio-edit:split", sourcePath, block),
   exportAudioEdit: (sourcePath: string, blocks: AudioBlock[]) => ipcRenderer.invoke("audio-edit:export", sourcePath, blocks),
   alignMediaTime: (request: MediaAlignmentRequest) => ipcRenderer.invoke(ALIGN_MEDIA_CHANNEL, request),
-  beginOfflineExport: (options: OfflineExportOptions, composite?: CompositeExportRequest) => ipcRenderer.invoke("export:offline-begin", options, composite),
+  selectExportDestination: (sourceName: string, transparent: boolean) => ipcRenderer.invoke("export:select-destination", sourceName, transparent),
+  discardExportDestination: (id: string) => ipcRenderer.send("export:discard-destination", id),
+  beginOfflineExport: (options: OfflineExportOptions, composite?: CompositeExportRequest, destinationId?: string) =>
+    ipcRenderer.invoke("export:offline-begin", options, composite, destinationId),
   beginExportEstimate: (options: OfflineExportOptions, composite?: CompositeExportRequest) => ipcRenderer.invoke("export:estimate-begin", options, composite),
   writeOfflineExportFrame: (id: string, segment: number, frame: number, rgba: Uint8Array) => ipcRenderer.invoke("export:offline-frame", id, segment, frame, rgba),
   gpuExportAvailable: bootstrap.gpuExportAvailable === true,
@@ -290,8 +295,8 @@ const bridge: DesktopBridge = Object.freeze({
   closeNativeMap: (id: string) => ipcRenderer.send("native-map:close", id),
   amfGpuExportAvailable: bootstrap.amfGpuExportAvailable === true,
   timelineFrameGrid: bootstrap.timelineFrameGrid === true,
-  runGpuExport: (id: string, options: OfflineExportOptions, request: CompositeExportRequest, snapshot: GpuOverlayRequest | NativeGpuOverlayRequest | null, estimate?: boolean) =>
-    ipcRenderer.invoke("export:gpu-run", id, options, request, snapshot, estimate),
+  runGpuExport: (id: string, options: OfflineExportOptions, request: CompositeExportRequest, snapshot: GpuOverlayRequest | NativeGpuOverlayRequest | null, estimate?: boolean, destinationId?: string) =>
+    ipcRenderer.invoke("export:gpu-run", id, options, request, snapshot, estimate, destinationId),
   cancelGpuExport: (id: string) => ipcRenderer.invoke("export:gpu-cancel", id),
   onGpuExportProgress: (listener: (id: string, progress: number) => void) => {
     const handler = (_event: Electron.IpcRendererEvent, id: string, progress: number) => listener(id, progress);

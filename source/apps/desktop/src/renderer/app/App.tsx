@@ -18,7 +18,8 @@ import { startTransition, useCallback, useEffect, useMemo, useRef, useState } fr
 import type { PointDataset, TimeBounds } from "../../../../../packages/data/src";
 import type { MediaSource, SubtitleTrack } from "../../../../../packages/media/src";
 import { MapTokenSetup, MapViewport } from "../features/map/MapViewport";
-import { OverlayExport } from "../features/export/OverlayExport";
+import { ExportWorkspace } from "../features/export/OverlayExport";
+import { releaseExportableDataset } from "../features/export/exportDatasetPins";
 import { SubtitleEditor } from "../features/subtitles/SubtitleEditor";
 import { MediaAlignmentPanel } from "../features/timeline/MediaAlignmentPanel";
 import { alignedMediaStart } from "../../shared/mediaAlignment";
@@ -182,7 +183,7 @@ export function App() {
   useEffect(() => {
     const previous = previousNativeDataset.current;
     previousNativeDataset.current = nativeDatasetId;
-    if (previous !== undefined && previous !== nativeDatasetId) window.replaymod?.releaseNativeDataset(previous);
+    if (previous !== undefined && previous !== nativeDatasetId) releaseExportableDataset(previous);
   }, [nativeDatasetId]);
   const [motionGps,setMotionGps]=useState<{raw:PointDataset;path:string;result:AppliedMotionResult}|null>(null);
   const previousNativeMotion = useRef<number | undefined>(undefined);
@@ -190,7 +191,7 @@ export function App() {
   useEffect(() => {
     const previous = previousNativeMotion.current;
     previousNativeMotion.current = nativeMotionId;
-    if (previous !== undefined && previous !== nativeMotionId) window.replaymod?.releaseNativeDataset(previous);
+    if (previous !== undefined && previous !== nativeMotionId) releaseExportableDataset(previous);
   }, [nativeMotionId]);
   const [derivedMotion, setDerivedMotion] = useState<{request: NonNullable<typeof motionGps>; dataset: PointDataset} | null>(null);
   useEffect(() => {
@@ -790,11 +791,11 @@ export function App() {
             </div>
             {exportRange && <code>{new Date(exportRange[0]).toLocaleString("zh-CN")}<br />— {new Date(exportRange[1]).toLocaleString("zh-CN")}</code>}
           </div>
-          {pointDataset && exportRange ? (
-            <OverlayExport dataset={pointDataset} movementDataset={rawPointDataset ?? pointDataset} range={exportRange} apiKey={maptilerKey} mapLanguage={mapLanguage} scene={replayScene} source={mediaSource} mediaOffsetMs={mediaOffsetMs} active={mediaActive} previewContainer={previewHost} previewTime={overlayPreviewTime} prepareExportDataset={prepareExportDataset} />
-          ) : (
-            <div className="inspector-empty"><div className="inspector-icon">i</div><p>载入轨迹后可导出视频。</p></div>
-          )}
+          <ExportWorkspace current={pointDataset && exportRange ? {
+            dataset: pointDataset, movementDataset: rawPointDataset ?? pointDataset, range: exportRange,
+            apiKey: maptilerKey, mapLanguage, scene: replayScene, source: mediaSource, mediaOffsetMs,
+            active: mediaActive, previewContainer: previewHost, previewTime: overlayPreviewTime, prepareExportDataset,
+          } : null}/>
           </section>
 
           </div>

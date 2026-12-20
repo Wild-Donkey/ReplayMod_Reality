@@ -125,7 +125,7 @@ export async function muxCompositeAudio(encoder: string, encodedVideo: string, o
     ...(annexBFps === undefined ? [] : ["-bsf:v",
       `h264_metadata=tick_rate=${2 * annexBFps}/1:fixed_frame_rate_flag=1,setts=pts=N:dts=N:duration=1:time_base=1/${annexBFps}`]),
     ...(preparedAudio ? ["-c:a", "copy"] : ["-c:a", "aac", "-b:a", "192k"]),
-    "-movflags", "+faststart", "-f", "mp4", output,
+    "-f", "mp4", output,
   ], {signal, maxBuffer: 1024 * 1024});
   signal?.throwIfAborted();
 }
@@ -165,7 +165,7 @@ function compositeArguments(options: RawVideoOptions, input: VideoCompositeInput
     "-filter_complex", [base, ...overlays].join(";"),
     "-map", "[video]", "-map", "1:a?", "-t", String(input.durationSeconds),
     ...encoding, ...(input.codec === "hevc" ? ["-tag:v", "hvc1"] : []),
-    "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-f", "mp4",
+    "-c:a", "aac", "-b:a", "192k", "-f", "mp4",
   ];
 }
 

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { copyFile, link, stat, unlink } from "node:fs/promises";
+import { copyFile, link, rename, stat, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { RawVideoEncoder, type VideoCompositeInput } from "../../../../packages/media/src/raw-video";
@@ -13,6 +13,7 @@ interface Session {
   readonly encoderPath: string;
   readonly paths: string[];
   readonly estimate: boolean;
+  readonly replaceSelectedFile: boolean;
   readonly composite?: Omit<VideoCompositeInput, "durationSeconds">;
   segment: number;
   frames: number;
@@ -22,7 +23,13 @@ interface Session {
   temporary: string | null;
 }
 
-export async function publishCompletedVideo(temporary: string, destination: string, signal?: AbortSignal) {
+export async function publishCompletedVideo(temporary: string, destination: string, signal?: AbortSignal, replace = false) {
+  if (replace) {
+    signal?.throwIfAborted();
+    // Export temporaries live beside the destination. Replace it in one rename.
+    await rename(temporary, destination);
+    return destination;
+  }
   const extension = path.extname(destination);
   const base = destination.slice(0, destination.length - extension.length);
   for (let collision = 0; ; collision++) {
@@ -52,12 +59,14 @@ export class OfflineExportManager {
   beginEstimate(owner: number, options: OfflineExportOptions, encoderPath: string, composite?: Session["composite"]) {
     return this.begin(owner, options, path.join(tmpdir(), "replay-estimate"), encoderPath, true, composite);
   }
-  begin(owner: number, options: OfflineExportOptions, destination: string, encoderPath: string, estimate = false, composite?: Session["composite"]) {
+  begin(owner: number, options: OfflineExportOptions, destination: string, encoderPath: string, estimate = false,
+    composite?: Session["composite"], replaceSelectedFile = false) {
     if ([...this.sessions.values()].some(session => session.owner === owner)) throw new Error("An export is already running");
     const plan = new OfflineFramePlan(options), id = randomUUID();
     if (estimate && (plan.segmentCount !== 1 || plan.totalFrames > 120 || options.crf === undefined)) throw new Error("Invalid export estimate sample");
     if (composite && plan.segmentCount !== 1) throw new Error("Composite export requires a single file");
-    this.sessions.set(id, {owner, plan, destination, encoderPath, paths: [], estimate, composite, segment: 0, frames: 0, busy: false, cancelled: false, encoder: null, temporary: null});
+    this.sessions.set(id, {owner, plan, destination, encoderPath, paths: [], estimate, composite, replaceSelectedFile,
+      segment: 0, frames: 0, busy: false, cancelled: false, encoder: null, temporary: null});
     return {id, segmentCount: plan.segmentCount, hardware: composite?.hardware};
   }
   write(owner: number, id: string, segment: number, index: number, rgba: Uint8Array) {
@@ -105,10 +114,13 @@ export class OfflineExportManager {
       const extension = path.extname(session.destination), base = session.destination.slice(0, session.destination.length - extension.length);
       const outputExtension = session.composite ? "mp4" : "webm";
       const suffix = session.plan.segmentCount > 1 ? `-${String(segment + 1).padStart(3, "0")}-of-${session.plan.segmentCount}` : "";
-      const destination = await publishCompletedVideo(session.temporary, `${base}${suffix}.${outputExtension}`);
-      if (session.cancelled) { await unlink(destination).catch(() => {}); throw new Error("Export was cancelled"); }
-      await unlink(session.temporary).catch(error => { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; });
-      if (session.cancelled) { await unlink(destination).catch(() => {}); throw new Error("Export was cancelled"); }
+      const target = `${base}${suffix}${extension.toLowerCase() === `.${outputExtension}` ? extension : `.${outputExtension}`}`;
+      const replace = session.replaceSelectedFile && target === session.destination;
+      const destination = await publishCompletedVideo(session.temporary, target, undefined, replace);
+      if (!replace) {
+        await unlink(session.temporary).catch(error => { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; });
+        if (session.cancelled) { await unlink(destination).catch(() => {}); throw new Error("Export was cancelled"); }
+      }
       const result = {path: destination, frames: session.frames};
       session.paths.push(destination); session.segment++; session.frames = 0; session.encoder = null; session.temporary = null;
       return result;

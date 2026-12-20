@@ -164,7 +164,22 @@ function load(file) {
     await manager.write(1, collision.id, 0, 0, frames[1]);
     const renamed = await manager.finishSegment(1, collision.id, 0);
     assert.notEqual(renamed.path, destination); manager.complete(1, collision.id);
-    assert.deepEqual(await fsp.readFile(destination), original, 'Existing files are never overwritten');
+    assert.deepEqual(await fsp.readFile(destination), original, 'Unconfirmed collisions preserve the existing file');
+    const replace = manager.begin(1, {...options, start: 0, end: 41}, destination, encoder, false, undefined, true);
+    await manager.write(1, replace.id, 0, 0, frames[1]);
+    assert.deepEqual(await fsp.readFile(destination), original);
+    assert.equal((await manager.finishSegment(1, replace.id, 0)).path, destination);
+    const replaced = await exec(encoder, ['-v', 'error', '-c:v', 'libvpx-vp9', '-i', destination,
+      '-f', 'rawvideo', '-pix_fmt', 'rgba', 'pipe:1'], {encoding: 'buffer'});
+    assert.equal(replaced.stdout.length, 1024);
+    const [r, g, b, a] = replaced.stdout.subarray((8 * 16 + 8) * 4);
+    assert(g > 230 && r < 20 && b < 20 && Math.abs(a - 128) <= 2);
+    assert.deepEqual(Array.from(manager.complete(1, replace.id)), [destination]);
+    const cancelledReplacement = manager.begin(1, {...options, start: 0, end: 41}, destination, encoder, false, undefined, true);
+    const completedFile = await fsp.readFile(destination);
+    await manager.write(1, cancelledReplacement.id, 0, 0, frames[0]);
+    await manager.cancel(1, cancelledReplacement.id);
+    assert.deepEqual(await fsp.readFile(destination), completedFile);
     const cancellation = manager.begin(1, {...options, end: 2000}, path.join(directory, 'cancel.webm'), encoder);
     await manager.write(1, cancellation.id, 0, 0, frames[0]); await manager.cancel(1, cancellation.id);
     assert(!(await fsp.readdir(directory)).some(name => name.includes('.part.') || name === 'cancel.webm'));

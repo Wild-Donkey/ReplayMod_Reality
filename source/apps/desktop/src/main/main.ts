@@ -113,7 +113,7 @@ function loadGpuOverlay(window: BrowserWindow) {
 
 async function runGpuExport(sender: WebContents | undefined, id: string, options: OfflineExportOptions,
   request: CompositeExportRequest, snapshot: GpuOverlayRequest | null, signal: AbortSignal,
-  diagnostic?: {destination: string; textureRows?: 1 | 2 | 4; nativeMap?: boolean; omitBasemap?: boolean; jobOutput?: string}) {
+  diagnostic?: {destination: string; textureRows?: 1 | 2 | 4; nativeMap?: boolean; omitBasemap?: boolean; jobOutput?: string}, queuedPath?: string) {
   const software = request.gpuEncoder === "software";
   const transparent = request.transparentOverlay === true;
   const hdr10 = request.hdr10 === true;
@@ -171,7 +171,8 @@ async function runGpuExport(sender: WebContents | undefined, id: string, options
   if (!existsSync(executable)) throw new Error(useAmf ? "Windows 构建未包含 AMD AMF 编码器。" : "Windows 原生 GPU 编码器不存在。");
   signal.throwIfAborted();
   const extension = transparent ? "webm" : "mp4";
-  const selection = diagnostic ? {canceled: false, filePath: diagnostic.destination} :
+  const destinationPath = queuedPath ?? diagnostic?.destination;
+  const selection = destinationPath ? {canceled: false, filePath: destinationPath} :
     await dialog.showSaveDialog({title: transparent ? "导出透明叠层" : "导出 GPU 合成 MP4",
     defaultPath: transparent ? "透明叠层.webm" : `${path.parse(request.sourcePath).name}-成片.mp4`,
     filters: [{name: extension.toUpperCase(), extensions: [extension]}]});
@@ -297,7 +298,7 @@ async function runGpuExport(sender: WebContents | undefined, id: string, options
       software ? {codec: transparent ? "vp9" : request.codec, width: options.width, height: options.height,
         crf: directAmf && quality !== undefined ? Math.round(51 - quality * 0.4) : options.crf, cpuUsed: options.cpuUsed,
         hardwareArguments: ffmpegHardware && !directAmf ? hardwareArguments(request.codec, ffmpegHardware.backend, options.bitrate, quality) : undefined}
-        : undefined, hdr10);
+        : undefined, hdr10, !destinationPath && destination === selection.filePath);
     const encoder = job;
     const captureFailure = new AbortController();
     const captureSignal = AbortSignal.any([signal, captureFailure.signal]);
@@ -406,7 +407,7 @@ async function runGpuExport(sender: WebContents | undefined, id: string, options
 }
 
 ipcMain.handle("export:gpu-run", (event, id: string, options: OfflineExportOptions,
-  request: CompositeExportRequest, snapshot: GpuOverlayRequest | NativeGpuOverlayRequest | null, estimate = false) => {
+  request: CompositeExportRequest, snapshot: GpuOverlayRequest | NativeGpuOverlayRequest | null, estimate = false, destinationId?: string) => {
   const owner = event.sender.id;
   if (gpuExports.has(owner) || offlineExports.active) throw new Error("已有导出正在运行。");
   const controller = new AbortController();
@@ -415,6 +416,8 @@ ipcMain.handle("export:gpu-run", (event, id: string, options: OfflineExportOptio
     let resolved: GpuOverlayRequest | null;
     if (snapshot && "trajectoryId" in snapshot) {
       const {trajectoryId, movementId, ...settings} = snapshot;
+    console.info("[export-gpu] finalize", JSON.stringify({encoderFinalizeMs: job.stats?.encoderFinalizeMs,
+      nativePostEncodeMs: job.stats?.nativePostEncodeMs, muxMs: job.muxMs, publishMs: job.publishMs}));
       const [trajectory, movement] = await Promise.all([
         nativeDatasets.exportSlice(trajectoryId, options.start - 61_000, options.end + 4_000, signal),
         settings.showMap && movementId !== undefined
@@ -426,7 +429,7 @@ ipcMain.handle("export:gpu-run", (event, id: string, options: OfflineExportOptio
     signal.throwIfAborted();
     return estimate
       ? estimateNativeExport(event.sender, id, options, request, resolved, signal)
-      : runGpuExport(event.sender, id, options, request, resolved, signal);
+      : runGpuExport(event.sender, id, options, request, resolved, signal, undefined, queuedPath);
   })();
   gpuExports.set(owner, {id, controller, done});
   return done.finally(() => { gpuExports.delete(owner); });
@@ -444,6 +447,7 @@ async function estimateNativeExport(sender: WebContents | undefined, id: string,
     if (!result) return null;
     return {...result, sampleBytes: (await stat(result.path)).size};
   } finally {
+    const queuedPath = takeExportDestination(owner, destinationId, request.transparentOverlay === true);
     await rm(destination, {force: true});
     await rmdir(directory);
   }
@@ -504,15 +508,16 @@ async function prepareOfflineEncoder(options: OfflineExportOptions, composite?: 
   if (!encoder) throw new Error(`未找到支持 ${codec === "h264" ? "H.264" : "H.265"} 与 AAC 的 FFmpeg。`);
   return {encoder, composite: {sourcePath, offsetSeconds, codec, overlayAtlas: compositeOverlayAtlas(options.width, options.height)}};
 }
-ipcMain.handle("export:offline-begin", async (event, options: OfflineExportOptions, composite?: CompositeExportRequest) => {
+ipcMain.handle("export:offline-begin", async (event, options: OfflineExportOptions, composite?: CompositeExportRequest, destinationId?: string) => {
   if (gpuExports.has(event.sender.id)) throw new Error("已有 GPU 导出正在运行。");
   const prepared = await prepareOfflineEncoder(options, composite);
   if (event.sender.isDestroyed()) return null;
-  const result = await dialog.showSaveDialog(composite
+  const queuedPath = takeExportDestination(event.sender.id, destinationId, !composite);
+  const result = queuedPath ? {canceled: false, filePath: queuedPath} : await dialog.showSaveDialog(composite
     ? {title: "导出合成 MP4", defaultPath: `${path.parse(composite.sourcePath).name}-成片.mp4`, filters: [{name: "MP4", extensions: ["mp4"]}]}
     : {title: "导出透明 WebM", defaultPath: "轨迹叠加.webm", filters: [{name: "WebM", extensions: ["webm"]}]});
   if (result.canceled || !result.filePath || event.sender.isDestroyed()) return null;
-  const session = offlineExports.begin(event.sender.id, options, result.filePath, prepared.encoder, false, prepared.composite);
+  const session = offlineExports.begin(event.sender.id, options, result.filePath, prepared.encoder, false, prepared.composite, !queuedPath);
   return keepExportRendererActive(event.sender, session);
 });
 ipcMain.handle("export:offline-frame", (event, id: string, segment: number, frame: number, rgba: Uint8Array) => offlineExports.write(event.sender.id, id, segment, frame, rgba));
@@ -569,6 +574,9 @@ app.setPath("userData", paths.data);
 if (!app.requestSingleInstanceLock()) process.exit(0);
 
 const storage = new AppStorage(platform, home, appData, env);
+    for (const [id, destination] of exportDestinations) {
+      if (destination.owner === owner) exportDestinations.delete(id);
+    }
 const nativeMapCachePath = path.join(storage.paths.cache, "native-map.sqlite3");
 const localSpeech = new LocalSpeech(app.getAppPath(),process.resourcesPath,app.isPackaged,storage.paths.localSpeech);
 ipcMain.handle("speech:status",()=>localSpeech.status());

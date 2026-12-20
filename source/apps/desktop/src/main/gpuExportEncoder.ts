@@ -28,6 +28,7 @@ interface GpuEncoderStats {
   nv12ConversionMs?: number;
   encoderWriteMs?: number;
   encoderFinalizeMs?: number;
+  nativePostEncodeMs?: number;
   encoderSurfaceCapacity?: number;
   encoderViewsCreated?: number;
   overlayViewsCreated?: number;
@@ -172,6 +173,7 @@ export class GpuExportEncoder {
       if (!this.autonomous) this.fail(error);
     });
     this.child.on("error", error => this.fail(error));
+    let nativeEncodedAt: number | undefined;
     createInterface({input: this.child.stdout}).on("line", line => {
       try {
         const message = JSON.parse(line) as {frame?: number; complete?: number} & Partial<GpuEncoderStats>;
@@ -189,6 +191,7 @@ export class GpuExportEncoder {
           }
         } else if (message.complete === this.frames && this.nextFrame === this.frames) {
           this.stats = {...message, complete: this.frames};
+          nativeEncodedAt = performance.now();
           if (this.autonomous) this.setMapTimeout(this.finishTimeout, "原生 GPU 编码收尾超时");
         } else throw new Error("原生 GPU 编码器返回了无效的帧确认");
       } catch (error) {
@@ -201,6 +204,8 @@ export class GpuExportEncoder {
         clearTimeout(this.mapTimeout);
         if (code !== 0 || !this.stats) {
           this.fail(new Error(this.stderr.trim() || `原生 GPU 编码中断（${code ?? "已终止"}）`));
+        } else if (nativeMux && nativeEncodedAt !== undefined) {
+          this.stats.nativePostEncodeMs = performance.now() - nativeEncodedAt;
         }
         resolve();
       });
