@@ -8,7 +8,7 @@ import type { CompositeExportRequest, OfflineExportOptions, OfflineExportSession
 import type {GpuExportResult, GpuOverlayRequest, GpuOverlayStart, NativeGpuOverlayRequest, NativeTrailInput, PreviewHudFrame} from "../shared/gpuOverlay";
 import type { DisplayHDRInfo } from "../shared/display";
 import { contextBridge, ipcRenderer, sharedTexture } from "electron";
-import type {InteractiveMapCamera, WindowsSharedFrame} from "../shared/interactiveFrame";
+import type {InteractiveFrame, InteractiveMapCamera, MacPixelFrame, WindowsSharedFrame} from "../shared/interactiveFrame";
 import type {FeatureCollection, Geometry} from "geojson";
 import type {InteractiveMapOverlay, NativeBasemapVisibility} from "../shared/nativeMapStyle";
 import {requestGPUDevice, type GPU} from "../renderer/shared/gpu";
@@ -17,7 +17,7 @@ const mapSurfaces = new WeakMap<HTMLCanvasElement, Promise<{
   device: GPU; context: GPU; width: number; height: number; format?: string;
 }>>();
 
-function acceptsNativeMapFrame(canvas: HTMLCanvasElement, {camera, inputCamera}: WindowsSharedFrame) {
+function acceptsNativeMapFrame(canvas: HTMLCanvasElement, {camera, inputCamera}: InteractiveFrame) {
   const target = canvas.dataset.nativeCameraTarget;
   if (!camera || !target) return true;
   if (canvas.dataset.nativeCameraMoving === "true") return canvas.dataset.nativeFrame !== "ready";
@@ -79,7 +79,7 @@ ipcRenderer.on("native-map:textures", (event, canvasId: string) => {
     const port = event.ports[0];
     if (!port) return;
     let latestFrame = 0;
-  port.onmessage = async ({data}: MessageEvent<WindowsSharedFrame>) => {
+  port.onmessage = async ({data}: MessageEvent<WindowsSharedFrame | MacPixelFrame>) => {
       let imported: Electron.SharedTextureImportedSubtle | undefined;
       let failure: string | undefined;
       let copyFinished = false;
@@ -89,6 +89,21 @@ ipcRenderer.on("native-map:textures", (event, canvasId: string) => {
         if (!(canvas instanceof HTMLCanvasElement)) return;
         if (!acceptsNativeMapFrame(canvas, data)) return;
         latestFrame = data.frame;
+        const publish = () => {
+          if (data.camera) canvas.dataset.frameCamera = data.camera.join(" ");
+          if (data.terrain) canvas.dataset.terrainPaint = JSON.stringify(data.terrain);
+          else delete canvas.dataset.terrainPaint;
+          canvas.dispatchEvent(new Event("native-map-frame"));
+        };
+        if ("pixels" in data) {
+          if (canvas.width !== data.width) canvas.width = data.width;
+          if (canvas.height !== data.height) canvas.height = data.height;
+          const context = canvas.getContext("2d");
+          if (!context) throw new Error("Could not open the native map canvas");
+          context.putImageData(new ImageData(data.pixels, data.width, data.height), 0, 0);
+          publish();
+          return;
+        }
         const sibling = canvas.nextElementSibling;
         const hdrOutput = sibling instanceof HTMLCanvasElement && sibling.hasAttribute("data-native-hdr-output") ? sibling : null;
         const ntHandle = Buffer.alloc(8);
@@ -135,10 +150,7 @@ ipcRenderer.on("native-map:textures", (event, canvasId: string) => {
           }
         }
         finally { frame.close(); }
-        if (data.camera) canvas.dataset.frameCamera = data.camera.join(" ");
-        if (data.terrain) canvas.dataset.terrainPaint = JSON.stringify(data.terrain);
-        else delete canvas.dataset.terrainPaint;
-        canvas.dispatchEvent(new Event("native-map-frame"));
+        publish();
       } catch (error) {
         failure = String(error);
       } finally {
@@ -152,7 +164,7 @@ ipcRenderer.on("native-map:textures", (event, canvasId: string) => {
       }
     };
 });
-contextBridge.exposeInMainWorld("replayMapTexture", {receive: () => Boolean(sharedTexture?.subtle)});
+contextBridge.exposeInMainWorld("replayMapTexture", {receive: () => process.platform === "darwin" || Boolean(sharedTexture?.subtle)});
 import { ALIGN_MEDIA_CHANNEL, type MediaAlignmentRequest, type MediaAlignmentResult } from "../shared/mediaAlignment";
 import type { AppSettings } from "../shared/settings";
 import type { ConfirmedFlightRecord, FlightGroundResume, FlightScreeningCache } from "../shared/confirmedFlight";

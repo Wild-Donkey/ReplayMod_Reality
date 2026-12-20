@@ -280,7 +280,7 @@ export function MapViewport({
     setStatus("loading");
     setErrorMessage("");
     if (nativeUnavailable) {
-      setErrorMessage("无法启动 C++ 地图渲染器。请检查 Windows 原生地图组件后重新启动。");
+      setErrorMessage("无法启动 C++ 地图渲染器。请检查原生地图组件后重新启动。");
       setStatus("error");
       return;
     }

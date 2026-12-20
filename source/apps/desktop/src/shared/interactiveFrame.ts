@@ -29,3 +29,7 @@ export interface InteractiveFrame {
 export interface WindowsSharedFrame extends InteractiveFrame {
   handle: string;
 }
+
+export interface MacPixelFrame extends InteractiveFrame {
+  pixels: Uint8ClampedArray<ArrayBuffer>;
+}

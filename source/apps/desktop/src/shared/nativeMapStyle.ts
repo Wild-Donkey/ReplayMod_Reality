@@ -13,13 +13,20 @@ export interface NativeBasemapVisibility {roads: boolean; buildings: boolean; el
 export type InteractiveMapOverlay = "cursor" | "flights" | "airports";
 export const AIRPORT_MIN_ZOOM = 10;
 
-export function styleWithNativeViewportOverlays(style: StyleSpecification): StyleSpecification {
+export function styleWithNativeViewportOverlays(style: StyleSpecification, maplibreFootprints = false): StyleSpecification {
   const cursor = "replaymod-cursor";
   const flights = "replaymod-flights";
   const airports = "replaymod-airports";
   const empty = {type: "geojson" as const, data: {type: "FeatureCollection" as const, features: []}};
-  return {...style, sources: {...style.sources, [cursor]: empty, [flights]: empty, [airports]: empty}, layers: [
+  const footprints = "replaymod-footprints";
+  const footprintLayers: LayerSpecification[] = maplibreFootprints ? [
+    {id: footprints, type: "line", source: footprints, paint: {"line-color": "#42dcff", "line-width": 2}},
+    {id: `${footprints}-points`, type: "circle", source: footprints, paint: {"circle-color": "#42dcff", "circle-radius": 2}},
+  ] : [];
+  return {...style, sources: {...style.sources, [cursor]: empty, [flights]: empty, [airports]: empty,
+    ...(maplibreFootprints ? {[footprints]: empty} : {})}, layers: [
     ...style.layers,
+    ...footprintLayers,
     {id: flights, type: "line", source: flights, filter: ["==", ["geometry-type"], "LineString"],
       layout: {"line-cap": "round", "line-join": "round"}, paint: {"line-color": "#22ebff",
         "line-width": ["interpolate", ["linear"], ["zoom"], 5, .625, 14, 2.4]}},

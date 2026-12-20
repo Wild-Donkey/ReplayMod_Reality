@@ -51,7 +51,11 @@ public:
             }
         }
         // Finish GPU reads before returning this frame to the renderer's texture ring.
+#ifdef __APPLE__
+        void* surface() const { return texture; }
+#else
         const mln_dxgi_shared_texture_frame& dxgi() const { return texture; }
+#endif
         mln_gpu_sync producer_sync() const {
             mln_gpu_sync sync{sizeof(sync)};
             mln_diagnostic diagnostic{sizeof(diagnostic)};
@@ -64,14 +68,22 @@ public:
         friend class NativeMapRenderer;
         explicit Frame(mln_acquired_frame acquired) : frame(acquired) {}
         mln_acquired_frame frame;
+#ifdef __APPLE__
+        void* texture = nullptr;
+#else
         mln_dxgi_shared_texture_frame texture{sizeof(mln_dxgi_shared_texture_frame)};
+#endif
     };
 
     NativeMapRenderer(uint32_t width, uint32_t height, double scale = 1, uint32_t textures = 2,
                       mln_map_mode mode = MLN_MAP_MODE_STATIC) {
         try {
             mln_diagnostic diagnostic{sizeof(mln_diagnostic)};
-            const wchar_t* configured_cache = _wgetenv(L"REPLAYMOD_NATIVE_MAP_CACHE");
+#ifdef _WIN32
+            const auto* configured_cache = _wgetenv(L"REPLAYMOD_NATIVE_MAP_CACHE");
+#else
+            const auto* configured_cache = std::getenv("REPLAYMOD_NATIVE_MAP_CACHE");
+#endif
             mln_runtime_options runtime_options{sizeof(mln_runtime_options)};
             std::string cache;
             if (configured_cache && *configured_cache) {
@@ -100,7 +112,11 @@ public:
             target.kind = MLN_RENDER_TARGET_KIND_EXPORTED_RING;
             target.data.exported_ring.logical_size = {width, height};
             target.data.exported_ring.texture_count = textures;
+#ifdef __APPLE__
+            target.data.exported_ring.export_kinds = MLN_GPU_EXPORT_KIND_FLAG_IO_SURFACE;
+#else
             target.data.exported_ring.export_kinds = MLN_GPU_EXPORT_KIND_FLAG_DXGI_SHARED_HANDLE;
+#endif
             mln_render_session_attach_options attach{sizeof(mln_render_session_attach_options)};
             attach.driver = MLN_RENDER_DRIVER_CORE_WORKER;
             wait("Attach native map texture target", [&](auto completion, auto error) {
@@ -270,7 +286,13 @@ private:
         check(mln_render_session_acquire_frame(session, &acquired, &diagnostic), "Acquire map frame", diagnostic.message);
         if (acquired == MLN_HANDLE_NULL) return {};
         Frame frame(acquired);
+#ifdef __APPLE__
+        mln_io_surface_frame texture{sizeof(texture)};
+        check(mln_acquired_frame_get_io_surface(acquired, &texture, &diagnostic), "Get map IOSurface", diagnostic.message);
+        frame.texture = texture.surface;
+#else
         check(mln_acquired_frame_get_dxgi_shared_texture(acquired, &frame.texture, &diagnostic), "Get map DXGI texture", diagnostic.message);
+#endif
         return frame;
     }
 

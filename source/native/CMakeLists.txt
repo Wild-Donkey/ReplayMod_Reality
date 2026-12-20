@@ -30,6 +30,17 @@ if(REPLAYMOD_NATIVE_TARGET STREQUAL "replaymod-core")
     target_compile_options(replaymod-core PRIVATE -pthread)
     target_link_options(replaymod-core PRIVATE -pthread)
   endif()
+elseif(APPLE AND REPLAYMOD_NATIVE_TARGET STREQUAL "interactive-map-mac")
+  add_executable(interactive-map-mac interactive-map-mac.cpp)
+  target_compile_options(interactive-map-mac PRIVATE -O2)
+  target_include_directories(interactive-map-mac PRIVATE "${REPLAYMOD_MAP_FRAMEWORK}/Headers")
+  find_library(IOSURFACE_FRAMEWORK IOSurface REQUIRED)
+  target_link_libraries(interactive-map-mac PRIVATE "${REPLAYMOD_MAP_FRAMEWORK}" "${IOSURFACE_FRAMEWORK}")
+  set_target_properties(interactive-map-mac PROPERTIES
+    BUILD_RPATH "@executable_path"
+    BUILD_WITH_INSTALL_RPATH TRUE
+    INSTALL_RPATH "@executable_path"
+  )
 elseif(WIN32 AND REPLAYMOD_NATIVE_TARGET MATCHES "^export-texture(-amf)?(-map)?-win$")
   set(exporter "${REPLAYMOD_NATIVE_TARGET}")
   add_executable("${exporter}" export-texture-win.cpp core/timeline_metrics.cpp)

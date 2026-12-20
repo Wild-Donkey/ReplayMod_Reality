@@ -1,10 +1,11 @@
 import {spawn} from "node:child_process";
 import {delimiter} from "node:path";
+import type {Readable} from "node:stream";
 import {createInterface} from "node:readline";
 import {MessageChannelMain, type WebFrameMain} from "electron";
 import {assertCanStartChild, trackChild} from "../../../../packages/media/src/childProcesses";
 import type {InteractiveMapOverlay} from "../shared/nativeMapStyle";
-import type {InteractiveMapCamera, WindowsSharedFrame} from "../shared/interactiveFrame";
+import type {InteractiveMapCamera, MacPixelFrame, WindowsSharedFrame} from "../shared/interactiveFrame";
 
 type TextureMessage = ({frame: null} | (Omit<WindowsSharedFrame, "pixelFormat"> & {format: number})) &
   {completed?: number};
@@ -44,13 +45,30 @@ export function openInteractiveTexture(options: TextureTarget, map?: MapTextureI
   const {executable, target, displayPid, canvasId, onError} = options;
   const {port1, port2} = new MessageChannelMain();
   target.postMessage("native-map:textures", canvasId, [port2]);
-  const args = map ? ["--interactive-map", String(map.width), String(map.height), String(map.scale), String(displayPid),
+  const macPixels = process.platform === "darwin" && Boolean(map);
+  const args = macPixels && map ? ["--interactive-map", String(map.width), String(map.height), String(map.scale), String(displayPid)]
+    : map ? ["--interactive-map", String(map.width), String(map.height), String(map.scale), String(displayPid),
     ...(map.hdrHeadroom ? ["hdr", String(map.hdrHeadroom)] : map.preview ? ["preview"] : [])]
     : ["--interactive-hud", String(displayPid)];
   const child = trackChild(spawn(executable, args, {
-    windowsHide: true, env: map ? {...process.env, PATH: `${map.libraries}${delimiter}${process.env.PATH ?? ""}`,
+    windowsHide: true,
+    ...(macPixels ? {stdio: ["pipe", "pipe", "pipe", "pipe"] as const} : {}), env: map ? {...process.env, PATH: `${map.libraries}${delimiter}${process.env.PATH ?? ""}`,
       REPLAYMOD_NATIVE_MAP_CACHE: map.cachePath ?? process.env.REPLAYMOD_NATIVE_MAP_CACHE} : undefined,
   }));
+  const pixels = macPixels ? (child.stdio[3] as Readable)[Symbol.asyncIterator]() : undefined;
+
+  async function readPixels(size: number) {
+    const output = new Uint8ClampedArray(size);
+    let offset = 0;
+    while (offset < size) {
+      const chunk = await pixels!.next();
+      if (chunk.done || chunk.value.length > size - offset) throw new Error("Incomplete native map pixels");
+      output.set(chunk.value, offset);
+      offset += chunk.value.length;
+    }
+    return output;
+  }
+
   let pending: string | undefined;
   type Update = InteractiveMapOverlay | "annotations" | "footprints" | "stations" | "transit-visibility" | "basemap-visibility" | "select-transit" | "meter-terrain" | "hdr-headroom";
   const pendingFeatures = new Map<Update, string>();
@@ -135,11 +153,13 @@ export function openInteractiveTexture(options: TextureTarget, map?: MapTextureI
     child.stdin.end();
   });
   port1.start();
-  createInterface({input: child.stdout}).on("line", line => {
-    polling = false;
+  createInterface({input: child.stdout}).on("line", async line => {
     let receiving: number | null = null;
     try {
       const message = JSON.parse(line) as TextureMessage;
+      const pixelData = macPixels && message.frame !== null && map
+        ? await readPixels(map.width * map.height * 4) : undefined;
+      polling = false;
       if (closed) {
         if (message.frame !== null) giveBack(message.frame);
         else if (!leased.size) closeTransport();
@@ -152,12 +172,14 @@ export function openInteractiveTexture(options: TextureTarget, map?: MapTextureI
       const pixelFormat = message.format === 87 ? "bgra" : message.format === 28 ? "rgba"
         : message.format === 10 ? "rgbaf16" : undefined;
       if (!pixelFormat) throw new Error(`不支持的原生地图纹理格式 ${message.format}`);
-      const shared: WindowsSharedFrame = {...message, pixelFormat};
+      const shared: WindowsSharedFrame | MacPixelFrame = pixelData
+        ? {...message, pixelFormat, pixels: pixelData} : {...message, pixelFormat};
       port1.postMessage(shared);
       if (leased.size >= maxLeases && submitted > completed) {
         acknowledge = setTimeout(() => fail(new Error("地图纹理未收到 GPU 释放确认")), 8000);
       } else schedule();
     } catch (error) {
+      polling = false;
       if (receiving !== null) giveBack(receiving);
       fail(error);
     }

@@ -13,6 +13,10 @@ const { buildCore, resource: coreResource } = requireFromSource("./scripts/nativ
   buildCore(force?: boolean): string;
   resource: string;
 };
+const {buildMacMap} = requireFromSource("./scripts/native/build-map-mac.cjs") as {
+  buildMacMap(force?: boolean): string[];
+};
+
 const windowsExifToolResources = ["../.tools/exiftool/exiftool.exe", "../.tools/exiftool/exiftool_files"];
 const buildExportTexture = requireFromSource("./scripts/native/build-export-texture.cjs") as
   { (amf?: boolean, nativeMap?: boolean): string; configureMapSdk(): string | undefined };
@@ -54,6 +58,7 @@ const config: ForgeConfig = {
     preStart: async () => {
       const rebuild = process.env.REPLAYMOD_REBUILD_NATIVE === "1";
       const core = buildCore(rebuild);
+      if (process.platform === "darwin") buildMacMap(rebuild);
       const sdk = process.platform === "win32" ? buildExportTexture.configureMapSdk() : undefined;
       if (process.platform === "win32") {
         if (!sdk) {
@@ -110,6 +115,10 @@ const config: ForgeConfig = {
         throw new Error(`Native resources must be packaged on the target platform and architecture (${platform}/${arch}).`);
       }
       buildCore();
+      if (platform === "darwin") {
+        const resources = forge.packagerConfig.extraResource as string[];
+        forge.packagerConfig.extraResource = [...new Set([...resources, ...buildMacMap()])];
+      }
       if (platform === "win32") {
         const resources = forge.packagerConfig.extraResource as string[];
         forge.packagerConfig.extraResource = [...new Set([...resources, ...buildWindowsExporters()])];

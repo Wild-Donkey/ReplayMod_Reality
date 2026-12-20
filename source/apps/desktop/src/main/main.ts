@@ -693,6 +693,15 @@ function nativeMapRuntime(amf = false) {
     ? {libraries, executable} : null;
 }
 
+function interactiveMapRuntime(preview = false) {
+  if (process.platform !== "darwin") return nativeMapRuntime();
+  if (preview) return null;
+  const libraries = path.resolve(app.isPackaged ? process.resourcesPath : "native/build");
+  const executable = path.join(libraries, "interactive-map-mac");
+  return existsSync(executable) && existsSync(path.join(libraries, "MaplibreNativeC.framework/MaplibreNativeC"))
+    ? {libraries, executable} : null;
+}
+
 let frontendReady = false;
 app.on("second-instance", () => {
   const window = BrowserWindow.getAllWindows()[0];
@@ -720,8 +729,8 @@ ipcMain.on("storage:bootstrap", event => {
       ? {...userArchive.settings, maptilerApiKey: ""} : userArchive.settings,
     gpuExportAvailable: !offscreen && gpuExportAvailable(),
     nativeRenderingRequired: !offscreen && process.platform === "win32",
-    nativeMainMapRequired: !offscreen && process.platform === "win32",
-    nativeMainMap: !offscreen && Boolean(nativeMapRuntime()),
+    nativeMainMapRequired: !offscreen && (process.platform === "win32" || process.platform === "darwin"),
+    nativeMainMap: !offscreen && Boolean(interactiveMapRuntime()),
     nativeMapExportAvailable: !offscreen && Boolean(nativeMapRuntime(process.env.REPLAYMOD_GPU_ENCODER === "amf")),
     softwareNativeMapExportAvailable: !offscreen && Boolean(nativeMapRuntime()),
     amfNativeMapExportAvailable: !offscreen && Boolean(nativeMapRuntime(true)),
@@ -740,7 +749,7 @@ ipcMain.handle("native-map:open", async (event, id: string, width: number, heigh
   annotations: FeatureCollection<Geometry>, preview = false) => {
   const sender = event.sender;
   const frame = event.senderFrame;
-  const runtime = nativeMapRuntime();
+  const runtime = interactiveMapRuntime(preview);
   const offlineProbe = launchGpuProbe && (preview ? probeMode === "interactive-video-route-only" : probeMode === "interactive-main-map-offline");
   const apiKey = offlineProbe ? "" : userArchive.settings.maptilerApiKey;
   if (!frame || frame !== sender.mainFrame || !runtime) return false;
@@ -822,7 +831,7 @@ ipcMain.handle("native-map:open", async (event, id: string, width: number, heigh
     const basemap = base ? (preview ? base.style : styleWithNativeTransit(base.style, apiKey, visibility.transit !== false))
       : preview ? provider : offlineNativeBasemapStyle;
     const withAnnotations = styleWithAnnotations(basemap, annotationVisualGeometry(annotations));
-    const style = preview ? withAnnotations : styleWithNativeViewportOverlays(withAnnotations);
+    const style = preview ? withAnnotations : styleWithNativeViewportOverlays(withAnnotations, process.platform === "darwin");
     texture = openInteractiveMapTexture({executable, libraries, width, height, scale: 1, preview,
       style: JSON.stringify(style), cachePath: nativeMapCachePath, target: frame, displayPid: sender.getOSProcessId(), canvasId: id,
       onError: error => {

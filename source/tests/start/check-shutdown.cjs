@@ -150,33 +150,47 @@ async function until(label, callback, timeout = 30000) {
   throw new Error(`Timed out waiting for ${label}`);
 }
 
-let evaluateSequence = 0;
 async function evaluate(url, expression, timeoutMs = 5000) {
-  const key = JSON.stringify(`__replayInspectorPromise${++evaluateSequence}`);
-  const retained = `(() => {
-    const result = eval(${JSON.stringify(expression)});
-    if (!result || typeof result.then !== 'function') return result;
-    return globalThis[${key}] = result.finally(() => { delete globalThis[${key}]; });
+  // Electron can collect an inspector-awaited promise while the page initializes.
+  // Record completion in the main process and query it with synchronous evaluations.
+  const initialize = `(() => {
+    const result = globalThis.__replayInspectorResult = {done: false};
+    Promise.resolve().then(() => eval(${JSON.stringify(expression)})).then(
+      value => Object.assign(result, {done: true, value}),
+      error => Object.assign(result, {done: true, error: String(error?.stack ?? error)}));
+  })()`;
+  const poll = `(() => {
+    const result = globalThis.__replayInspectorResult;
+    if (result?.done) delete globalThis.__replayInspectorResult;
+    return result;
   })()`;
   const socket = new WebSocket(url);
-  let timeout;
+  let timeout, retry;
   try {
     return await new Promise((resolve, reject) => {
       timeout = setTimeout(() => reject(new Error('Electron inspector request timed out')), timeoutMs);
-      socket.addEventListener('error', () => reject(new Error('Could not connect to Electron inspector')), { once: true });
-      socket.addEventListener('open', () => {
-        socket.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression: retained, returnByValue: true, awaitPromise: true } }));
-      }, { once: true });
+      socket.addEventListener('error', () => reject(new Error('Could not connect to Electron inspector')), {once: true});
+      const send = (id, expression) => socket.send(JSON.stringify({
+        id, method: 'Runtime.evaluate', params: {expression, returnByValue: true},
+      }));
+      socket.addEventListener('open', () => send(1, initialize), {once: true});
       socket.addEventListener('message', event => {
         const message = JSON.parse(event.data);
-        if (message.id !== 1) return;
+        if (message.id !== 1 && message.id !== 2) return;
         if (message.error || message.result.exceptionDetails) {
           reject(new Error(JSON.stringify(message.error ?? message.result.exceptionDetails)));
-        } else resolve(message.result.result.value);
+          return;
+        }
+        const result = message.result.result.value;
+        if (result?.done) {
+          if (result.error) reject(new Error(result.error));
+          else resolve(result.value);
+        } else retry = setTimeout(() => send(2, poll), 20);
       });
     });
   } finally {
     clearTimeout(timeout);
+    clearTimeout(retry);
     socket.close();
   }
 }
@@ -339,6 +353,15 @@ async function check(mode) {
 
     const started = Date.now();
     if (mode === 'window') {
+      if (process.platform === 'darwin') {
+        await until('a displayed C++ Metal map frame', () => evaluate(url, `
+          ${electron}.BrowserWindow.getAllWindows()[0].webContents.executeJavaScript(
+            '(() => { const canvas = document.querySelector("canvas[data-frame-camera]"); ' +
+            'return Boolean(window.replaymod.nativeMainMap && canvas?.getContext("2d")?.getImageData(0, 0, 1, 1).data[3]); })()')
+        `), 20000);
+        assert(tree(processes(), npm.pid).some(row => row.command.includes('interactive-map-mac --interactive-map')),
+          'Expected the C++ map subprocess');
+      }
       const imported = await evaluate(url, `
         ${electron}.BrowserWindow.getAllWindows()[0].webContents.executeJavaScript(
           '(async () => { const data = await window.replaymod.loadDefaultLocationCsv(); ' +

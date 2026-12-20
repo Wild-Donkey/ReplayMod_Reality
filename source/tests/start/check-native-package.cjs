@@ -30,6 +30,15 @@ async function check() {
     assert.equal(run.status, 0, run.stderr);
     assert.match(run.stdout, /^ready 1\r?\npong\r?\n$/);
     console.log(`Packaged ${platform}/${arch} core passed handshake, ping and EOF shutdown.`);
+    if (platform === 'darwin') {
+      const map = spawnSync(path.join(resources, 'interactive-map-mac'),
+        ['--interactive-map', '32', '32', '1', '0'], {
+          input: '{"version":8,"sources":{},"layers":[]}\n', encoding: 'utf8', timeout: 10000,
+        });
+      assert.ifError(map.error);
+      assert.equal(map.status, 0, map.stderr);
+      console.log('Packaged macOS C++ map executable loads its bundled MapLibre framework.');
+    }
     if (platform === 'win32') {
       const hdr = fs.readFileSync(path.join(resources, 'hdr-display.exe'));
       assert.equal(hdr.toString('ascii', 0, 2), 'MZ', 'Expected a packaged Windows HDR executable');
