@@ -513,6 +513,15 @@ async function checkTrajectory(executable) {
   }
   const parked = unpackMotionGpsResult(await fitNativeTrajectory(executable, [], [curved[0]], start, start + 15, 5));
   assert(parked.points.every(point => Math.abs(point.latitude) < 1e-10 && Math.abs(point.longitude) < 1e-10));
+  const stopAndGo = unpackMotionGpsResult(await fitNativeTrajectory(executable, [],
+    [[0, 0], [3, 30], [8, 30], [11, 60]].map(([time, metres]) => ({
+      timeSeconds: start + time, longitude: 100 + metres / scale, latitude: 30,
+    })), start, start + 11, 20));
+  const stop = stopAndGo.points.slice(60, 161);
+  assert(stop.every(point => point.longitude === stop[0].longitude && point.latitude === stop[0].latitude),
+    'Moving samples outside a stop must not introduce displacement or speed inside it');
+  assert(stopAndGo.points[59].longitude < stop[0].longitude);
+  assert(stopAndGo.points[161].longitude > stop[0].longitude);
   const parkedTurn = unpackMotionGpsResult(await fitNativeTrajectory(executable, [
     {timeSeconds: 0, quaternion: [1, 0, 0, 0]},
     {timeSeconds: 1, quaternion: [Math.SQRT1_2, 0, 0, Math.SQRT1_2]},

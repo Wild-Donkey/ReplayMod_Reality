@@ -25,6 +25,7 @@ constexpr int context_seconds = 4;
 using Position = std::array<double, 2>;
 struct Fix { double time; Position position; double altitude; double has_altitude; };
 struct Attitude { double time; double yaw; };
+struct Stop { double start, end; Position position; };
 struct Calibration { double sign; double offset; double weight; };
 struct Basis { std::size_t index; std::array<double, 4> weights; std::array<double, 4> derivative; };
 
@@ -271,6 +272,14 @@ int fit_trajectory(std::istream& input, std::ostream& output, const LocationColu
     std::vector<Fix> anchors, seeds;
     anchors.reserve(fixes.size());
     std::transform(fixes.begin(),fixes.end(),std::back_inserter(anchors),project);
+    std::vector<Stop> stops;
+    for (std::size_t i = 1; i < anchors.size(); ++i) {
+        const auto& a = anchors[i-1];
+        const auto& b = anchors[i];
+        if (a.position != b.position) continue;
+        if (!stops.empty() && stops.back().end == a.time) stops.back().end = b.time;
+        else stops.push_back({a.time, b.time, a.position});
+    }
     seeds.reserve(anchors.size()+baseline.points.size());
     std::vector<Fix> projected;
     projected.reserve(baseline.points.size());
@@ -285,8 +294,25 @@ int fit_trajectory(std::istream& input, std::ostream& output, const LocationColu
                   1.,static_cast<double>(fit.constraints),
                   static_cast<double>(baseline.corrected),static_cast<double>(baseline.smoothed),static_cast<double>(baseline.bridged)});
     const auto sample_point = [&](double time) -> FittedPoint {
-        const auto [east,north] = fit.at(time);
         const auto seed = seed_at(seeds,time);
+        auto position = fit.at(time);
+        const auto next = std::lower_bound(stops.begin(), stops.end(), time,
+            [](const Stop& stop, double t) { return stop.end < t; });
+        if (next != stops.end() && time >= next->start) {
+            position = next->position;
+        } else {
+            // Match the shape-preserving GPS seed at the edges of a stop.
+            // Blend over one knot to avoid a position jump at arrival or departure.
+            double distance = next == stops.end() ? 1. : next->start - time;
+            if (next != stops.begin()) distance = std::min(distance, time - (next-1)->end);
+            if (distance < 1.) {
+                const auto weight = distance*distance*(3-2*distance);
+                for (std::size_t axis = 0; axis < position.size(); ++axis) {
+                    position[axis] = seed.position[axis] + weight * (position[axis] - seed.position[axis]);
+                }
+            }
+        }
+        const auto [east,north] = position;
         return {start+time,wrap((longitude+east/longitude_scale)*radians)/radians,
                 std::clamp(latitude+north/metres,-90.,90.),seed.altitude,seed.has_altitude};
     };
