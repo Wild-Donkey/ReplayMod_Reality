@@ -2,21 +2,8 @@ const fs=require('node:fs');
 const path=require('node:path');
 const os=require('node:os');
 const assert=require('node:assert/strict');
-const ts=require('typescript');
-function load(file){const module={exports:{}};new Function('require','module','exports',ts.transpileModule(fs.readFileSync(file,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText)(require,module,module.exports);return module.exports;}
-const {refineMotionAlignment}=load('packages/media/src/motion-alignment.ts');
-const {shiftVideoTimestamps}=load('packages/media/src/video-timestamps.ts');
-const heading=t=>.4*Math.sin(t/11)+.15*Math.sin(t/4);
-const samples=Array.from({length:1801},(_,i)=>{const t=i*.05,h=heading(t);return {timeSeconds:t,quaternion:[Math.cos(h/2),0,0,Math.sin(h/2)]};});
-const gps=[];let x=0,y=0;
-for(let i=0;i<=90;i++){gps.push({timeSeconds:i+102,longitude:x,latitude:y});const h=heading(i+.5);x+=Math.sin(h)*.0002;y+=Math.cos(h)*.0002;}
-const refined=refineMotionAlignment(samples,gps,100);
-assert.equal(refined.refined,true,JSON.stringify(refined));assert.equal(refined.offsetSeconds,102);
-assert.equal(refineMotionAlignment(samples,gps.map(p=>({...p,timeSeconds:p.timeSeconds-200})),-100).offsetSeconds,-98);
-assert.equal(refineMotionAlignment(samples,gps,102).offsetSeconds,102);
-assert.equal(refineMotionAlignment([],gps,100).offsetSeconds,100);
-assert.equal(refineMotionAlignment(samples,gps.map(p=>({...p,latitude:p.timeSeconds*.0002,longitude:0})),100).refined,false);
-assert.equal(refineMotionAlignment(samples,gps,80).offsetSeconds,80,'must not jump outside the local window');
+require('../load-typescript.cjs');
+const {shiftVideoTimestamps}=require('../../packages/media/src/video-timestamps.ts');
 function atom(type,...parts){const b=Buffer.concat(parts);const h=Buffer.alloc(8);h.writeUInt32BE(b.length+8);h.write(type,4);return Buffer.concat([h,b]);}
 function dated(type,v=0){const p=Buffer.alloc(v?24:16);p[0]=v;if(v){p.writeBigUInt64BE(3900000000n,4);p.writeBigUInt64BE(3900000000n,12);}else{p.writeUInt32BE(3900000000,4);p.writeUInt32BE(3900000000,8);}return atom(type,p);}
 function fixture(drop=false){const code=Buffer.alloc(4);code.writeInt32BE(1000);const mdat=atom('mdat',code,Buffer.from('DO NOT ALTER VIDEO AUDIO OR DJI PAYLOAD'));
@@ -38,6 +25,5 @@ function fixture(drop=false){const code=Buffer.alloc(4);code.writeInt32BE(1000);
  const bad=path.join(dir,'unsupported.mp4'),badBefore=fixture(true);fs.writeFileSync(bad,badBefore);
  await assert.rejects(()=>shiftVideoTimestamps(bad,-30),/时间码格式/);assert.deepEqual(fs.readFileSync(bad),badBefore);
  await assert.rejects(()=>shiftVideoTimestamps(file,NaN));await assert.rejects(()=>shiftVideoTimestamps(file,.5));
- const real=process.argv[2];if(real){const copy=path.join(dir,'real.MP4');fs.copyFileSync(real,copy);const saved=await shiftVideoTimestamps(copy,-30);const actual=fs.readFileSync(copy),original=fs.readFileSync(real);assert.equal(actual.length,original.length);let changes=0;for(let i=0;i<actual.length;i++)if(actual[i]!==original[i])changes++;assert.ok(changes>0&&changes<200,`Unexpected ${changes} changed bytes`);assert.deepEqual(fs.readFileSync(saved.backupPath),original);console.log(`Real DJI copy: ${changes} changed bytes; size and backup verified.`);const {execFileSync}=require('node:child_process');const probe=process.env.FFPROBE||'ffprobe';const info=JSON.parse(execFileSync(probe,['-v','error','-show_entries','format_tags=creation_time:stream=index,codec_tag_string:stream_tags=timecode','-of','json',copy],{encoding:'utf8'}));assert.equal(info.format.tags.creation_time,'2026-11-01T08:43:32.000000Z');assert.equal(info.streams.find(s=>s.codec_tag_string==='tmcd').tags.timecode,'00:45:47:08');console.log('Real DJI copy: creation time and existing tmcd counter shifted by −30 seconds.');}
- console.log('Alignment passed: injected offset, local search, straight/missing fallback, date versions, timecode, byte preservation, backup and rejected format.');
+ console.log('Video timestamp shifting passed: date versions, timecode, byte preservation, backup and rejected format.');
 }finally{fs.rmSync(dir,{recursive:true,force:true});}})().catch(e=>{console.error(e);process.exitCode=1;});

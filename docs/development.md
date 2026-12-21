@@ -40,21 +40,17 @@ Windows 启动终端会实时显示构建阶段、stdout 和 stderr，并把 For
 
 运行 `Start-Windows-Debug.cmd` 可用现有配置启动性能调试。终端和日志每两秒记录 Electron 各进程的 CPU 和工作集内存。通过「视图 → 开发者工具」打开 Performance 面板，可以录制拖图、缩放和回放的帧时序。
 
-调试模式的「视图 → 检查导出 GPU 共享纹理」会生成离屏测试图。如果已有视频，测试以 60 fps 在共享纹理中绘制两帧，再由原生进程逐帧合成并编码为 H.264。最后按同一时间区间封装原片音频。控制台的 `[export-gpu]` 日志会记录结果。测试视频在检查后清除。
-
 Windows 可在 H.264 导出设置的「编码器」里选择「D3D11 · Media Foundation」或「D3D11 · AMD AMF」。两者都使用共享纹理，要求按原片分辨率和目标码率导出，且原片可由 Windows 的 D3D11 视频解码器解码。导出使用拟合轨迹和标注，日志会记录帧数、总耗时及渲染与编码耗时。
 
 构建 AMD AMF 编码器时，将 `REPLAYMOD_AMF_SDK_INCLUDE` 指向 AMD SDK 的 `amf/public/include`，在仓库根目录运行 `node source/scripts/native/build-export-texture.cjs --amf`。从 `source` 运行 `npm run package` 时，同一个环境变量会让 Windows 包包含 AMF 编码器。应用检测到编码器和 AMD 运行库后，可在导出设置中直接选用 AMD AMF。
 
-使用已保存的轨迹、视频和导出区间复测时，设置 `REPLAYMOD_GPU_EXPORT_PROBE=sequence-auto` 后运行 `Start-Windows-Debug.cmd`。可用 `REPLAYMOD_GPU_ENCODER=amf` 选择 AMF，用 `REPLAYMOD_GPU_PROBE_SECONDS` 指定诊断片段长度，用 `REPLAYMOD_GPU_PROBE_OUTPUT` 保留成片。日志分别记录共享纹理交付次数、等待时间、专用内存峰值和实际码率。
-
-Windows 开发环境配置 `REPLAYMOD_MAPLIBRE_NATIVE_SDK` 并构建对应编码器的 `--map` 版本后，GPU 导出和 `sequence-auto` 会在已配置地图且有运动轨迹时选用 C++ 地图。启用该路径时，地图在编码进程内绘制，叠层捕获耗时 `render_ms` 为 0。`sequence-native-map` 可强制检查原生地图环境，缺少组件时直接报错。
+Windows 开发环境配置 `REPLAYMOD_MAPLIBRE_NATIVE_SDK` 并构建对应编码器的 `--map` 版本后，GPU 导出会在已配置地图且有运动轨迹时选用 C++ 地图。启用该路径时，地图在编码进程内绘制，叠层捕获耗时 `render_ms` 为 0。
 
 桌面原生地图导出使用 `--stream-map-file`。桌面端一次提交地图样式、轨迹、姿态样本和导出时间网格。C++ 按帧率推进时间，计算相机和仪表，并在视频编码期间并行编码音频，随后封装 MP4。桌面端接收帧进度，在原生进程成功退出后发布成片。取消导出会关闭原生编码器和其 FFmpeg 子进程。
 
 带地形的桌面原生导出和独立导出共用主地图的陆地与海底测光。在小地图需要重绘时采样，两次采样至少相隔 200 毫秒视频时间。色阶未变时直接使用该次原生底图。
 
-天文图层的 C++ 输入包括视口采样网格、太阳方向、分类瓦片、掩膜和方位线。输出是带透明度的 RGBA 像素及曝光读数。`npm --prefix source run check:astronomy` 会对提交的 WebAssembly 检查海陆昼夜、光污染、曝光和方位像素。修改栅格器后，使用设置了 `WASI_SDK_PATH` 的环境运行 `node source/scripts/native/build-terrain-wasm.cjs` 重建模块。Windows 桌面诊断 `interactive-astronomy` 用固定海岸视口切换正午和午夜，再选择观测点并检查缩放。
+天文图层的 C++ 输入包括视口采样网格、太阳方向、分类瓦片、掩膜和方位线。输出是带透明度的 RGBA 像素及曝光读数。`npm --prefix source run check:astronomy` 会对提交的 WebAssembly 检查海陆昼夜、光污染、曝光和方位像素。修改栅格器后，使用设置了 `WASI_SDK_PATH` 的环境运行 `node source/scripts/native/build-terrain-wasm.cjs` 重建模块。
 
 地图相机、图层状态和帧尺寸及像素格式属于共用输入。Windows 的纹理句柄和释放确认由 DXGI 适配代码处理。macOS 与 Linux 可以复用相机和场景输入及天文栅格器，并各自实现纹理传输、呈现与编码。
 
@@ -62,13 +58,11 @@ Windows 开发环境配置 `REPLAYMOD_MAPLIBRE_NATIVE_SDK` 并构建对应编码
 
 Windows 启动和打包入口会使用 `REPLAYMOD_MAPLIBRE_NATIVE_SDK` 指定的 SDK，或在 `.tools/maplibre-native-ffi/v*/maplibre-native-c-windows-x64` 下查找最新的完整 SDK，再构建带原生地图的编码器。便携包将运行库和许可证放进 `resources`，运行便携版时可直接使用包内组件。
 
-Windows 的主地图、视频小地图、仪表预览和带叠层的成片导出使用 C++ 渲染。组件缺失或当前导出参数不受原生管线支持时，界面会报告对应功能不可用。主地图的足迹、照片点、标注几何、同步位置点、航线和机场均由原生地图绘制。天文视图由 C++ WebAssembly 栅格化光污染、昼夜、海陆遮罩和方位，桌面窗口显示像素结果。光污染图块共用磁盘缓存，缺失的光污染瓦片使用图集的黑瓦片。主地图与视频小地图通过 DXGI 句柄直接在沙盒显示进程导入 C++ 纹理。显示进程在 GPU 释放纹理后确认，C++ 才复用对应槽位。设置 `REPLAYMOD_GPU_EXPORT_PROBE=interactive-main-map` 可用已保存配置检查主地图首帧和缩放后的画面。原生主地图、视频小地图和 GPU 导出共用陆地高程和海底深度图层。海拔开关控制是否加载陆地 DEM 和海洋深度矢量瓦片。原生主地图会在视口停止移动 200 毫秒后，从已加载的陆地 DEM 和海底深度瓦片估算色阶。陆地采样使用 9×9 视口网格。原生主地图把 Windows 当前显示器的 HDR 余量交给 C++。C++ 执行色调转换并共享线性 FP16 纹理，窗口将纹理复制到扩展动态范围画布。HDR 开关在同一个地图会话内切换 SDR 和 FP16 输出。
+Windows 的主地图、视频小地图、仪表预览和带叠层的成片导出使用 C++ 渲染。组件缺失或当前导出参数不受原生管线支持时，界面会报告对应功能不可用。主地图的足迹、照片点、标注几何、同步位置点、航线和机场均由原生地图绘制。天文视图由 C++ WebAssembly 栅格化光污染、昼夜、海陆遮罩和方位，桌面窗口显示像素结果。光污染图块共用磁盘缓存，缺失的光污染瓦片使用图集的黑瓦片。主地图与视频小地图通过 DXGI 句柄直接在沙盒显示进程导入 C++ 纹理。显示进程在 GPU 释放纹理后确认，C++ 才复用对应槽位。原生主地图、视频小地图和 GPU 导出共用陆地高程和海底深度图层。海拔开关控制是否加载陆地 DEM 和海洋深度矢量瓦片。原生主地图会在视口停止移动 200 毫秒后，从已加载的陆地 DEM 和海底深度瓦片估算色阶。陆地采样使用 9×9 视口网格。原生主地图把 Windows 当前显示器的 HDR 余量交给 C++。C++ 执行色调转换并共享线性 FP16 纹理，窗口将纹理复制到扩展动态范围画布。HDR 开关在同一个地图会话内切换 SDR 和 FP16 输出。
 
 独立原生导出入口为 `export-texture-map-win.exe --export-map <原片> <新成片.mp4> <ffmpeg.exe> <帧率> <帧数> <原片起点，单位 100 ns> <视频码率> [场景文件]`。地图样式和场景帧可从 UTF-8 场景文件读取，省略文件时从标准输入读取。两种方式均沿用 `--stream-map` 的协议。原生进程负责绘制、编码、封装音频和发布成片。命令退出码为 0 才表示成片已写入。
 
 从源码目录上一级运行 `node source/scripts/native/export-saved-project.cjs <成片.mp4> [秒数]` 可读取当前 Windows 用户的保存项目并执行原生带地图导出。需要预先构建 `replaymod-core.exe` 和 `export-texture-map-win.exe`。SDK 的查找规则与 Windows 启动一致。Node 读取已有存档、原片和轨迹 CSV。视频和轨迹时间重叠时，入口按导出帧率调用与桌面端相同的原生轨迹拟合，并优先复用已缓存的 DJI 姿态样本。C++ 负责拟合、渲染与编码。
-
-运行 `sequence-native-map` 诊断时，可用 `REPLAYMOD_GPU_PROBE_JOB` 指定新建的任务文件。从命令行运行 `export-texture-map-win.exe --export-job <任务文件> <新成片.mp4> <ffmpeg.exe>` 即可独立重跑。将 MapLibre Native SDK 的 `bin` 放入 PATH，并可通过 `REPLAYMOD_NATIVE_MAP_CACHE` 复用保存的地图缓存。任务文件包含原片路径和地图样式，样式可能包含地图服务密钥。
 
 桌面端的原生主地图、视频预览和 GPU 导出共用应用缓存目录中的 `native-map.sqlite3`，缓存底图与 DEM 等资源。缓存读取在原生渲染进程执行，显示端保留上一张已完成的纹理。独立命令可通过 `REPLAYMOD_NATIVE_MAP_CACHE` 指定同一个数据库。未指定路径或数据库无法打开时，MapLibre 使用内存缓存。
 
@@ -76,7 +70,7 @@ Windows 的主地图、视频小地图、仪表预览和带叠层的成片导出
 
 实验主地图在 C++ 地图中绘制照片点和已提交的路线。视频小地图也在同一原生 GeoJSON 数据源绘制标注点位。数据变化更新现有数据源，底图与 DEM 会话可以继续复用。主地图的名称、点位标签和编辑手柄仍由现有界面绘制。
 
-Windows 视频预览和导出共用 C++ 仪表、罗盘、方向箭头和小地图轨迹。预览叠层通过透明共享纹理更新，独立于底图。预览启动时按区间上传一次轨迹，播放时只提交时间和相机参数。只显示仪表或小地图前景时，C++ 会按实际绘制区域裁剪纹理。`REPLAYMOD_GPU_EXPORT_PROBE=interactive-video` 可检查已保存视频项目的原生叠层。
+Windows 视频预览和导出共用 C++ 仪表、罗盘、方向箭头和小地图轨迹。预览叠层通过透明共享纹理更新，独立于底图。预览启动时按区间上传一次轨迹，播放时只提交时间和相机参数。只显示仪表或小地图前景时，C++ 会按实际绘制区域裁剪纹理。
 
 ### Windows 导出优化记录
 
@@ -92,9 +86,7 @@ Windows 视频预览和导出共用 C++ 仪表、罗盘、方向箭头和小地�
 | AMD AMF | 267.1 秒，16,026 帧，带标注 | 74.89 秒 | 底图重绘 14 次，前 8 帧均检出测试标注和指南针 |
 | Media Foundation | 60 秒，3,600 帧 | 23.78 秒 | 目标 24 Mbps，实测视频约 26.35 Mbps |
 
-这些成片的音视频时长一致。地图资源就绪、离屏纹理交付与 GPU 转换的耗时会随素材、缓存和机器负载变化。复测优先使用现有项目和保存区间。诊断默认清理测试成片，仅在需要检查输出时使用 `REPLAYMOD_GPU_PROBE_OUTPUT`。
-
-Windows 便携包也携带原生 GPU 导出器。要在便携版显示 GPU 检查菜单，在 PowerShell 中设置 `$env:REPLAYMOD_PERFORMANCE_DEBUG = "1"` 后，从同一个窗口启动 `ReplayModReality.exe`。
+这些成片的音视频时长一致。地图资源就绪、离屏纹理交付与 GPU 转换的耗时会随素材、缓存和机器负载变化。
 
 导出结束后的 `[export-gpu] memory` 日志同时记录地图重绘数 `mapFrames`、底图复用数 `reusedMapFrames` 和地图就绪累计耗时 `mapReadyMs`。该耗时包含地图初始化和标注就绪等待，适合与同次导出的离屏捕获及原生编码耗时一起查看。
 
@@ -118,7 +110,7 @@ Windows 开启「使用 HDR」后，源码版会根据窗口所在屏幕的 DXGI
 
 Windows x64 已使用测试窗口的实际句柄运行打包的 DXGI 和触控板组件。DXGI 读到了当前显示器的 HDR 状态与亮度余量。触控板组件已验证挂接 Chromium 子窗口、轮询和释放。Windows 接受了双指模拟输入，但测试窗口没有收到对应的平移或缩放事件。物理手势仍需设备实测。
 
-`source/native/build/export-texture-win.exe --map-hdr-self-test` 验证 C++ 的 D3D11 HDR 色调转换。测试通过 DXGI 在两个设备间共享 FP16 纹理，并检查高光超过 SDR 白电平、灰阶和透明度。设置 `REPLAYMOD_GPU_EXPORT_PROBE=interactive-map` 和 `REPLAYMOD_NATIVE_HDR_PROBE=1` 可额外验证沙盒窗口将原生 FP16 地图纹理复制到扩展动态范围画布，并检查画布保留超白像素。这个诊断使用固定的 3 倍余量，并验证原地图会话可以切回 SDR。
+`source/native/build/export-texture-win.exe --map-hdr-self-test` 验证 C++ 的 D3D11 HDR 色调转换。测试通过 DXGI 在两个设备间共享 FP16 纹理，并检查高光超过 SDR 白电平、灰阶和透明度。
 
 `source/native/build/export-texture-win.exe --hdr10-encoder-self-test <测试成片.mp4>` 验证 Media Foundation 能将 D3D11 P010 纹理编码为 HEVC Main 10，并写入 BT.2020 和 PQ 色彩标记。测试输入由探针在内存中生成。`--transcode-hdr10 <输入.mp4> <新输出.mp4>` 验证 PQ 原片经硬件解码后保持 P010，直接交给同一个编码器。该命令只处理视频轨道。
 
@@ -148,7 +140,7 @@ npm --prefix source run make
 
 - `check`：类型、存储、缓存、标注、时间轴、天文、渲染、地形和飞行检查。标注检查使用下述本地样本。
 - `check:shutdown`：验证子进程退出。在 macOS 和 Linux 图形会话中，还会用临时配置启动真实应用，验证关窗、Ctrl+C、超时兜底及进程回收。运行前请退出已有的开发实例。
-- `check:annotations`：JSON / KML 往返检查，需要本机 `RawData/annotations/annotations.json`。
+- `check:annotations`：使用仓库示例标注验证 JSON / KML 往返与旧格式迁移。
 - `check:media-alignment`：视频时间字段、时间码、备份与 GPS 运动处理检查。
 - `check:audio-edit`：声音 token 编排、时间范围、PCM 拼接与字幕时间检查。
 - `check:local-speech`：推理进程协议、模型发现、选择、断点下载和文件完整性检查。
@@ -161,8 +153,6 @@ npm --prefix source run make
 Windows x64 在 AMD Radeon 890M 上以默认 ANGLE D3D11 后端通过了 DPR 1、2、3 的完整拾取用例。修复前，Deck 在着色器辅助函数内读取 `gl_InstanceID` 时，拾取缓冲返回空结果。改为在调用处读取实例编号，继续使用 Deck 的颜色编码和排除规则。用例同时验证地图轨迹、标注、时间轴曲线以及 WebGL 上下文丢失后的回退和恢复。
 
 同一台机器改用 Vulkan 后，应用仍能用模拟底图导出带小地图的 H.264 成片，但 `check:terrain:gpu` 和 `check:display:gpu` 均因 WebGPU 无可用适配器而失败。默认后端通过了这两个 WebGPU 用例。
-
-设置 `REPLAY_PICK_VANILLA=1` 可单独运行 Deck 的地图单点测试，设为 `orthographic` 可测试正交视图。
 
 地图交互的 CPU 拾取通过了命中半径、照片重合优先级、倾斜视角和日期变更线两侧的测试。
 
@@ -180,11 +170,11 @@ macOS 双击 `Install-MacOS.command` 会打包并安装至 `~/Applications/Repla
 | 想清理缓存 | 从「设置」打开实际缓存目录，退出后删除；见 [存储说明](storage.md) |
 
 仅检查启动环境而不打开应用：`node source/scripts/start/launch.cjs --check`。
-Windows 软件编码支持 H.264 和 HEVC 原片的自定义输出尺寸。C++ 在 GPU 上保持原片宽高比并补黑边，再按输出尺寸绘制地图和仪表。FFmpeg 接收合成后的 NV12 帧并编码。使用已保存的项目运行 `REPLAYMOD_GPU_EXPORT_PROBE=sequence-software`，可检查 1024×768 的 HEVC 按画质导出。
+Windows 软件编码支持 H.264 和 HEVC 原片的自定义输出尺寸。C++ 在 GPU 上保持原片宽高比并补黑边，再按输出尺寸绘制地图和仪表。FFmpeg 接收合成后的 NV12 帧并编码。
 
 命令行原生导出支持 `--h264` 和 `--hevc` 软件编码，输出为 MP4。使用 `--transparent` 可生成带 Alpha 通道的 VP9 WebM。三种模式从已保存项目读取导出区间、帧率、目标码率和输出尺寸。透明模式可读取已对齐视频的姿态，也支持仅有轨迹的项目。
 
-Windows 自动编码在原生场景可用时也支持按画质和自定义尺寸导出。桌面端探测可用的 FFmpeg 硬件编码器，C++ 合成后将帧交给选中的编码器。没有可用的硬件编码器时，C++ 使用 FFmpeg 软件编码。可用 `REPLAYMOD_GPU_EXPORT_PROBE=sequence-ffmpeg-auto` 验证这条路径。
+Windows 自动编码在原生场景可用时也支持按画质和自定义尺寸导出。桌面端探测可用的 FFmpeg 硬件编码器，C++ 合成后将帧交给选中的编码器。没有可用的硬件编码器时，C++ 使用 FFmpeg 软件编码。
 
 桌面导出格式「合成 MP4 · HDR10」使用 C++ 的 P010 合成及 Media Foundation HEVC Main 10 编码。需要使用带 PQ、BT.2020 和有限范围标记的十位原片，并按原片尺寸和目标码率输出。纯视频和仅仪表可直接导出，加入轨迹小地图时需要原生地图组件。
 

@@ -1,5 +1,5 @@
 import type {PointDataset} from "../../../../../../packages/data/src";
-import {exportSliceBounds, sampleInstruments, trailStart, trailStride} from "../../shared/geography";
+import {exportSliceBounds, minimapTrailPoints, sampleInstruments} from "../../shared/geography";
 import {sortedBound} from "../../shared/sortedBounds";
 import {TrajectoryBuffer} from "../../render-engine/buffers/TrajectoryBuffer";
 
@@ -36,25 +36,8 @@ export const sample = (dataset: PointDataset, timestamp: number, speed = NaN, ma
 };
 
 export function sampleTrail(dataset: PointDataset, timestamp: number, value: ReturnType<typeof sample>) {
-  const start = trailStart(dataset.timelineTimestamps[0] ?? timestamp, timestamp, dataset.processedMotion);
-  const first = Math.max(0, sortedBound(dataset.timelineTimestamps, start));
-  const last = Math.min(dataset.timelineTimestamps.length, sortedBound(dataset.timelineTimestamps, timestamp));
-  // Interpolate both ends so the tail advances continuously, including
-  // between sparse GPS samples. Never include points ahead of the pointer.
-  const position = TrajectoryBuffer.fromPointDataset(dataset).sample(start)?.position;
-  const trail = [{
-    longitude: position?.[0] ?? dataset.timelineCoordinates[0],
-    latitude: position?.[1] ?? dataset.timelineCoordinates[1],
-    time: start,
-  }];
-  const step = trailStride(Math.max(0, last - first));
-  for (let index = first; index < last; index += step) {
-    if (dataset.timelineTimestamps[index] <= start) continue;
-    trail.push({longitude: dataset.timelineCoordinates[index * 2],
-      latitude: dataset.timelineCoordinates[index * 2 + 1], time: dataset.timelineTimestamps[index]});
-  }
-  trail.push({longitude: value.longitude, latitude: value.latitude, time: timestamp});
-  return trail;
+  return minimapTrailPoints(dataset, timestamp, value.longitude, value.latitude)
+    .map(({x, y, time}) => ({longitude: x, latitude: y, time}));
 }
 
 export function clipOverlayDataset(dataset: PointDataset, start: number, end: number, retainGps = false): PointDataset {

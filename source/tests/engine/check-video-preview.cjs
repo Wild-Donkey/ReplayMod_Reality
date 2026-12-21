@@ -1,17 +1,18 @@
 const {app,BrowserWindow,net}=require('electron');
-const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),ts=require('typescript'),assert=require('node:assert/strict');
-const root=path.resolve('apps/desktop/src'),mod={exports:{}};
-new Function('require','exports',ts.transpileModule(fs.readFileSync(path.join(root,'main/mediaPreviewProtocol.ts'),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022,esModuleInterop:true}}).outputText)(require,mod.exports);
-mod.exports.registerMediaPreviewScheme();
+const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),assert=require('node:assert/strict');
+require('../load-typescript.cjs');
+const {registerMediaPreviewScheme,installMediaPreviewProtocol}=require('../../apps/desktop/src/main/mediaPreviewProtocol.ts');
+const root=path.resolve('apps/desktop/src');
+registerMediaPreviewScheme();
 const cache=fs.mkdtempSync(path.join(os.tmpdir(),'replay-video-preview-'));app.setPath('userData',cache);
 app.whenReady().then(async()=>{
  let win;
  try{
-  const fixture=process.env.REPLAY_PREVIEW_FIXTURE || path.join(cache,'测试 预览.mp4');
+  const fixture=path.join(cache,'测试 预览.mp4');
   const ffmpegName=process.platform==='win32'?'ffmpeg.exe':'ffmpeg';
   const localFfmpeg=['ffmpeg/bin','ffmpeg','ffmpeg-native/bin'].map(directory=>path.resolve('../.tools',directory,ffmpegName)).find(file=>fs.existsSync(file));
-  if(!process.env.REPLAY_PREVIEW_FIXTURE)require('node:child_process').execFileSync(process.env.FFMPEG_PATH || localFfmpeg || ffmpegName,['-v','error','-f','lavfi','-i','color=c=red:s=320x180:r=24:d=2','-c:v','libx264','-pix_fmt','yuv420p','-y',fixture]);
-  mod.exports.installMediaPreviewProtocol(new Set([fixture]));
+  require('node:child_process').execFileSync(process.env.FFMPEG_PATH || localFfmpeg || ffmpegName,['-v','error','-f','lavfi','-i','color=c=red:s=320x180:r=24:d=2','-c:v','libx264','-pix_fmt','yuv420p','-y',fixture]);
+  installMediaPreviewProtocol(new Set([fixture]));
   const response=await net.fetch('replay-media://preview/'+encodeURIComponent(fixture),{headers:{Range:'bytes=0-31'}});
   assert.equal(response.status,206);assert.equal((await response.arrayBuffer()).byteLength,32);
   assert.equal((await net.fetch('replay-media://preview/'+encodeURIComponent(path.join(cache,'not-authorized.mp4')))).status,404);
@@ -39,16 +40,13 @@ app.whenReady().then(async()=>{
     return {black,noVideo,loaded,outside,untimed:document.querySelector('video').controls,bounds:window.videoBounds};
   })()`);
   assert.equal(result.black,'rgb(0, 0, 0)');assert(result.noVideo);
-  assert(process.env.REPLAY_PREVIEW_FIXTURE ? result.loaded.width > 0 : result.loaded.width === 320);
+  assert.equal(result.loaded.width,320);
   assert(Math.abs(result.loaded.time-.5)<.1);assert(result.loaded.overlay);
   assert.deepEqual(result.bounds,[1000000,1002000]);
   assert.deepEqual(result.outside,{controls:true,visibility:'visible',overlay:'hidden'});assert(result.untimed);
   await win.webContents.executeJavaScript(`window.showPreview(true,1000500);window.beforeAdjustment=document.querySelector('video');true`);
-  if (!process.env.REPLAY_PREVIEW_FIXTURE) {
-    // The write path replaces the file at the same pathname.
-    fs.copyFileSync(fixture, fixture+'.replacement');
-    fs.renameSync(fixture+'.replacement', fixture);
-  }
+  fs.copyFileSync(fixture, fixture+'.replacement');
+  fs.renameSync(fixture+'.replacement', fixture);
   const resumed=await win.webContents.executeJavaScript(`(async()=>{
     window.showPreview('adjusted',1001500);
     const video=document.querySelector('video');

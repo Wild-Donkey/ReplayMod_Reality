@@ -359,7 +359,7 @@ export function App() {
   const [isTranscribing, setIsTranscribing] = useState(false);
   const [subtitleStatus, setSubtitleStatus] = useState("");
   const [maptilerKey, setMaptilerKey] = useState(() => window.replaymod?.settings.maptilerApiKey ?? "");
-  const hasMapWorkspace = Boolean(maptilerKey) || window.replaymod?.nativeMainMapRequired === true || window.replaymod?.nativeMainMap === true;
+  const hasMapWorkspace = Boolean(maptilerKey) || window.replaymod?.nativeMainMapRequired === true || Boolean(window.replaymod?.nativeMapTransport);
   const [mapLanguage, setMapLanguage] = useState<MapLanguage>(() => window.replaymod?.settings.mapLanguage ?? "auto");
   const [buildingCacheLimitMB,setBuildingCacheLimitMB]=useState(()=>window.replaymod?.settings.buildingCacheLimitMB??256);
   const [cacheLimitMB, setCacheLimitMB] = useState(() => window.replaymod?.settings.cacheLimitMB ?? DEFAULT_CACHE_LIMIT_MB);

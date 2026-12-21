@@ -1,23 +1,10 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
-const vm = require('node:vm');
 const assert = require('node:assert/strict');
-const ts = require('typescript');
-
-function load(file) {
-  const module = { exports: {} };
-  const code = ts.transpileModule(fs.readFileSync(file, 'utf8'), {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
-  }).outputText;
-  vm.runInNewContext(code, { exports: module.exports, Buffer, console,
-    require: name => name.startsWith('.') ? load(path.resolve(path.dirname(file), name + '.ts')) : require(name),
-  }, { filename: file });
-  return module.exports;
-}
-
-const { AppStorage } = load(path.resolve('apps/desktop/src/main/storage/index.ts'));
-const { LocalCache } = load(path.resolve('apps/desktop/src/main/storage/snapshots.ts'));
+require('../load-typescript.cjs');
+const { AppStorage } = require('../../apps/desktop/src/main/storage/index.ts');
+const { LocalCache } = require('../../apps/desktop/src/main/storage/snapshots.ts');
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'replaymod-storage-'));
 try {
   const home = path.join(root, 'home');

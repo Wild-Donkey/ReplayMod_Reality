@@ -1,5 +1,5 @@
 const { execFileSync } = require('node:child_process');
-const { copyFileSync, mkdtempSync, rmSync } = require('node:fs');
+const { mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const path = require('node:path');
 
@@ -18,7 +18,7 @@ try {
     path.join(core, 'terrain_wasm.cpp'), path.join(core, 'terrain_tiles.cpp'),
     path.join(core, '../vendor/lodepng/lodepng.cpp'), '-o', output,
   ], {stdio: 'inherit'});
-  copyFileSync(output, path.join(target, 'terrainEngine.wasm'));
+  writeFileSync(path.join(target, 'terrainEngine.wasm'), readFileSync(output));
 } finally {
   rmSync(staging, {recursive: true, force: true});
 }

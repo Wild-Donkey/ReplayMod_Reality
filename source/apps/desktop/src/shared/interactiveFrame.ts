@@ -1,3 +1,5 @@
+export type InteractiveMapTransport = "rgba-pipe" | "dxgi";
+
 export type InteractiveMapCamera = readonly [longitude: number, latitude: number, zoom: number, bearing: number, pitch: number];
 export type NativeTerrainRamp = readonly (readonly [height: number, color: string])[];
 export interface NativeTerrainRamps {land: NativeTerrainRamp; ocean: NativeTerrainRamp}

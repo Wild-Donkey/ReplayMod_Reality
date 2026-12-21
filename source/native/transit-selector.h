@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/transit_network_geometry.h"
 #include "map-renderer.h"
 #include "native-json.h"
 #include <array>
@@ -73,8 +74,12 @@ private:
         if (!enabled) return {};
         std::string selected;
         for (auto& [key, points] : groups) {
-            points = hull(std::move(points));
-            if (!fills_viewport(renderer.project(points), width, height)) continue;
+            Coordinates boundary;
+            transit_network::hull(points.data(), points.size(), boundary,
+                [](const auto& p) { return p.longitude; }, [](const auto& p) { return p.latitude; });
+            points = std::move(boundary);
+            const auto projected = renderer.project(points);
+            if (!transit_network::fills_viewport(projected.data(), projected.size(), width, height)) continue;
             if (!selected.empty()) selected += ',';
             selected += key;
         }
@@ -317,41 +322,5 @@ private:
         }
         json << "]}";
         return json.str();
-    }
-
-    static Coordinates hull(Coordinates points) {
-        const auto less = [](auto a, auto b) { return a.longitude != b.longitude ? a.longitude < b.longitude : a.latitude < b.latitude; };
-        std::sort(points.begin(), points.end(), less);
-        points.erase(std::unique(points.begin(), points.end(), [](auto a, auto b) {
-            return a.latitude == b.latitude && a.longitude == b.longitude;
-        }), points.end());
-        if (points.size() < 3) return points;
-        const auto cross = [](auto a, auto b, auto c) {
-            return (b.longitude - a.longitude) * (c.latitude - a.latitude) - (b.latitude - a.latitude) * (c.longitude - a.longitude);
-        };
-        Coordinates boundary;
-        const auto half = [&](auto first, auto last) {
-            const auto initial = boundary.size();
-            for (; first != last; ++first) {
-                while (boundary.size() >= initial + 2 && cross(boundary[boundary.size()-2], boundary.back(), *first) <= 0)
-                    boundary.pop_back();
-                boundary.push_back(*first);
-            }
-            boundary.pop_back();
-        };
-        half(points.begin(), points.end());
-        half(points.rbegin(), points.rend());
-        return boundary;
-    }
-
-    static bool fills_viewport(const std::vector<mln_screen_point>& points, double width, double height) {
-        const double threshold = (width * width + height * height) / 4.;
-        for (size_t i = 0; i < points.size(); ++i) {
-            for (size_t j = i + 1; j < points.size(); ++j) {
-                const double x = points[i].x - points[j].x, y = points[i].y - points[j].y;
-                if (x*x + y*y >= threshold) return true;
-            }
-        }
-        return false;
     }
 };

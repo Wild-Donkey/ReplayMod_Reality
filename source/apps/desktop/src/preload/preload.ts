@@ -8,7 +8,7 @@ import type { CompositeExportRequest, OfflineExportOptions, OfflineExportSession
 import type {GpuExportResult, GpuOverlayRequest, GpuOverlayStart, NativeGpuOverlayRequest, NativeTrailInput, PreviewHudFrame} from "../shared/gpuOverlay";
 import type { DisplayHDRInfo } from "../shared/display";
 import { contextBridge, ipcRenderer, sharedTexture } from "electron";
-import type {InteractiveFrame, InteractiveMapCamera, MacPixelFrame, WindowsSharedFrame} from "../shared/interactiveFrame";
+import type {InteractiveFrame, InteractiveMapCamera, InteractiveMapTransport, MacPixelFrame, WindowsSharedFrame} from "../shared/interactiveFrame";
 import type {FeatureCollection, Geometry} from "geojson";
 import type {InteractiveMapOverlay, NativeBasemapVisibility} from "../shared/nativeMapStyle";
 import {requestGPUDevice, type GPU} from "../renderer/shared/gpu";
@@ -164,7 +164,6 @@ ipcRenderer.on("native-map:textures", (event, canvasId: string) => {
       }
     };
 });
-contextBridge.exposeInMainWorld("replayMapTexture", {receive: () => process.platform === "darwin" || Boolean(sharedTexture?.subtle)});
 import { ALIGN_MEDIA_CHANNEL, type MediaAlignmentRequest, type MediaAlignmentResult } from "../shared/mediaAlignment";
 import type { AppSettings } from "../shared/settings";
 import type { ConfirmedFlightRecord, FlightGroundResume, FlightScreeningCache } from "../shared/confirmedFlight";
@@ -205,10 +204,11 @@ export interface DesktopBridge {
   beginExportEstimate(options: OfflineExportOptions, composite?: CompositeExportRequest): Promise<OfflineExportSession | null>;
   writeOfflineExportFrame(id: string, segment: number, frame: number, rgba: Uint8Array): Promise<void>;
   gpuExportAvailable: boolean;
-  nativeRenderingRequired: boolean;
+  nativePreviewRequired: boolean;
+  nativeExportRequired: boolean;
+  nativeHudAvailable: boolean;
   nativeMainMapRequired: boolean;
-  nativeMainMap: boolean;
-  nativePreviewMap: boolean;
+  nativeMapTransport?: InteractiveMapTransport;
   nativeMapExportAvailable: boolean;
   softwareNativeMapExportAvailable: boolean;
   amfNativeMapExportAvailable: boolean;
@@ -229,7 +229,6 @@ export interface DesktopBridge {
   closeNativeHud(id: string): void;
   closeNativeMap(id: string): void;
   amfGpuExportAvailable: boolean;
-  timelineFrameGrid: boolean;
   runGpuExport(id: string, options: OfflineExportOptions, request: CompositeExportRequest, snapshot: GpuOverlayRequest | NativeGpuOverlayRequest | null, estimate?: boolean, destinationId?: string): Promise<GpuExportResult | null>;
   cancelGpuExport(id: string): Promise<void>;
   onGpuExportProgress(listener: (id: string, progress: number) => void): () => void;
@@ -322,10 +321,12 @@ const bridge: DesktopBridge = Object.freeze({
   beginExportEstimate: (options: OfflineExportOptions, composite?: CompositeExportRequest) => ipcRenderer.invoke("export:estimate-begin", options, composite),
   writeOfflineExportFrame: (id: string, segment: number, frame: number, rgba: Uint8Array) => ipcRenderer.invoke("export:offline-frame", id, segment, frame, rgba),
   gpuExportAvailable: bootstrap.gpuExportAvailable === true,
-  nativeRenderingRequired: bootstrap.nativeRenderingRequired === true,
+  nativePreviewRequired: bootstrap.nativePreviewRequired === true,
+  nativeExportRequired: bootstrap.nativeExportRequired === true,
+  nativeHudAvailable: bootstrap.gpuExportAvailable === true && Boolean(sharedTexture?.subtle),
   nativeMainMapRequired: bootstrap.nativeMainMapRequired === true,
-  nativeMainMap: bootstrap.nativeMainMap === true,
-  nativePreviewMap: bootstrap.nativePreviewMap === true,
+  nativeMapTransport: bootstrap.nativeMapTransport === "rgba-pipe" ? "rgba-pipe"
+    : bootstrap.nativeMapTransport === "dxgi" && sharedTexture?.subtle ? "dxgi" : undefined,
   nativeMapExportAvailable: bootstrap.nativeMapExportAvailable === true,
   softwareNativeMapExportAvailable: bootstrap.softwareNativeMapExportAvailable === true,
   amfNativeMapExportAvailable: bootstrap.amfNativeMapExportAvailable === true,
@@ -349,7 +350,6 @@ const bridge: DesktopBridge = Object.freeze({
   closeNativeHud: (id: string) => ipcRenderer.send("native-hud:close", id),
   closeNativeMap: (id: string) => ipcRenderer.send("native-map:close", id),
   amfGpuExportAvailable: bootstrap.amfGpuExportAvailable === true,
-  timelineFrameGrid: bootstrap.timelineFrameGrid === true,
   runGpuExport: (id: string, options: OfflineExportOptions, request: CompositeExportRequest, snapshot: GpuOverlayRequest | NativeGpuOverlayRequest | null, estimate?: boolean, destinationId?: string) =>
     ipcRenderer.invoke("export:gpu-run", id, options, request, snapshot, estimate, destinationId),
   cancelGpuExport: (id: string) => ipcRenderer.invoke("export:gpu-cancel", id),

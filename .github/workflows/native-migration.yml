@@ -44,8 +44,6 @@ jobs:
       - run: npm --prefix source run check:native-core
       - run: npm --prefix source run check:shutdown -- window
         if: runner.os == 'Windows'
-        env:
-          REPLAYMOD_NATIVE_MAIN_MAP: '0'
       - uses: astral-sh/setup-uv@v6
         if: runner.os == 'Windows'
       - run: npm --prefix source run setup:speech

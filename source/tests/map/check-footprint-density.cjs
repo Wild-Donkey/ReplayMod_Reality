@@ -14,7 +14,7 @@ app.whenReady().then(async () => {
    const color = {exports:{}};
    new Function('exports',${JSON.stringify(colorCode)})(color.exports);
    new Function('exports','require',${JSON.stringify(code)})(mod.exports,id=>id === './FootprintColor' ? color.exports : {});
-   const {FootprintDensityPass,footprintTone,footprintIntensity,footprintRadius,footprintRouteWidth} = mod.exports;
+   const {FootprintDensityPass,footprintRadius,footprintRouteWidth} = mod.exports;
    const canvas = document.createElement('canvas'); canvas.width=canvas.height=32;
    let cssWidth=32;
    Object.defineProperty(canvas,'clientWidth',{get:()=>cssWidth});
@@ -44,7 +44,6 @@ app.whenReady().then(async () => {
    };
    const counts=[0,1,2,4,16,64,256];
    const measured=counts.map(sample);
-   const expected=counts.map(n=>{const t=footprintTone(n);return [t.r,t.g,t.b,t.a];});
    // Line mode: coinciding strokes use the same convergent arctan response and
    // mint-to-white desaturation as point coverage. The clip-space segment spans
    // 16 device pixels horizontally through the centre under an identity matrix.
@@ -56,7 +55,6 @@ app.whenReady().then(async () => {
    };
    const lineCounts=[1,2,4,16];
    const lineMeasured=lineCounts.map(lineSample);
-   const lineExpected=lineCounts.map(n=>{const t=footprintTone(n);return [t.r,t.g,t.b,t.a];});
    // Homogeneous matrix scaling leaves projected positions and pixel widths
    // unchanged. Real map cameras have w far from one.
    const baseMatrix=matrix.slice();
@@ -117,7 +115,7 @@ app.whenReady().then(async () => {
    renderOnce();
    const finalViewRepaint=repaints;
    layer.destroy();
-   // Isolate geometry upload and first completed draw from CSV, IPC and map tiles.
+   // Verify that both coordinate representations produce the same first frame.
    const pointCount = 500000;
    const plain = [];
    for (let i = 0; i < pointCount; i++) {
@@ -125,7 +123,6 @@ app.whenReady().then(async () => {
    }
    const typed = Float64Array.from(plain);
    const firstFrame = coordinates => {
-     const started = performance.now();
      const pass = new FootprintDensityPass(coordinates, [], (x,y) => ({x,y}), () => {});
      try {
        pass.attach(gl);
@@ -134,58 +131,38 @@ app.whenReady().then(async () => {
        gl.bindFramebuffer(gl.FRAMEBUFFER,null);gl.viewport(0,0,32,32);
        gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT);
        pass.compositeToViewport();
-       const pixels = [[0,0], [16,16], [24,16]].map(([x,y]) => readPixel(x,y));
-       return {pixels, ms: performance.now() - started};
+       return [[0,0], [16,16], [24,16]].map(([x,y]) => readPixel(x,y));
      } finally { pass.destroy(); }
    };
-   const upload = {plain: [], typed: []};
-   let pixels;
-   for (let iteration = 0; iteration < 4; iteration++) {
-     const order = iteration % 2 ? [typed, plain] : [plain, typed];
-     const frames = order.map(firstFrame);
-     const plainFrame = frames[iteration % 2], typedFrame = frames[1 - (iteration % 2)];
-     if (iteration) {
-       upload.plain.push(plainFrame.ms);
-       upload.typed.push(typedFrame.ms);
-     }
-     if (JSON.stringify(plainFrame.pixels) !== JSON.stringify(typedFrame.pixels)) {
-       throw new Error('Typed and ordinary coordinate columns rendered different first-frame pixels');
-     }
-     pixels = typedFrame.pixels;
-   }
+   const plainPixels = firstFrame(plain);
+   const typedPixels = firstFrame(typed);
    return {
-     binaryFirstFrame: {pointCount, upload, pixels},
+     plainPixels, typedPixels,
      sparseBefore,sparseAfter,exposureBefore,exposureAfter,targetBeforeReadback,settledExposure,finalViewRepaint,
-     measured,expected,radii:[1,8,14].map(footprintRadius),
-     lineMeasured,lineExpected,scaledLine,dprWidths,hiddenLine,revealedLine,outsideStroke,noPaths,restoredPoints,bent,bentOutside,
-     restoredExpected:(()=>{const t=footprintTone(64);return [t.r,t.g,t.b,t.a];})(),singleBaseline:footprintIntensity(1),
+     measured,radii:[1,8,14].map(footprintRadius),
+     lineMeasured,scaledLine,dprWidths,hiddenLine,revealedLine,outsideStroke,noPaths,restoredPoints,bent,bentOutside,
      routeWidths:[1,8,14,15].map(footprintRouteWidth),
    };
   })()`);
   const channels=['r','g','b','a'];
-  assert.equal(result.binaryFirstFrame.pointCount, 500000);
-  assert.equal(result.binaryFirstFrame.pixels[0][3], 0, 'off-track pixel must remain clear');
-  assert(result.binaryFirstFrame.pixels[1][3] > 0, 'first frame must contain rendered track coverage');
-  const median = values => [...values].sort((a, b) => a - b)[1].toFixed(2);
-  console.log('Footprint 500k first-frame readback:', {
-    arrayMs: median(result.binaryFirstFrame.upload.plain), typedMs: median(result.binaryFirstFrame.upload.typed),
-  });
+  assert.deepEqual(result.typedPixels, result.plainPixels, 'Coordinate representations must produce the same first-frame pixels');
+  assert.equal(result.typedPixels[0][3], 0, 'off-track pixel must remain clear');
+  assert(result.typedPixels[1][3] > 0, 'first frame must contain rendered track coverage');
   const comparePixel=(actual,expected,tolerance,label)=>{
     channels.forEach((_,i)=>assert(Math.abs(actual[i]-expected[i])<tolerance,
       label+' channel '+channels[i]+' '+JSON.stringify({actual,expected})));
   };
-  result.measured.forEach((pixel,i)=>comparePixel(pixel,result.expected[i],0.015,'coverage index '+i));
+  comparePixel(result.measured[0],[0,0,0,0],0.001,'empty density pass');
+  comparePixel(result.measured[1],[70/255*.2,225/255*.2,135/255*.2,.2],0.015,'single mint point');
   assert.deepEqual(result.radii,[0.6,1.1,2]);
   // A single coverage is the just-visible baseline rather than a bright stroke.
-  assert(Math.abs(result.singleBaseline-0.20)<1e-9);
-  assert(Math.abs(result.measured[1][3]-0.20)<0.015, JSON.stringify(result.measured[1]));
   // Arctan converges: strictly increasing while the tail compresses, and very
   // heavy overlap approaches pure white in every channel instead of clipping.
   const alpha=result.measured.map(pixel=>pixel[3]);
   for(let i=1;i<alpha.length;i+=1) assert(alpha[i]>alpha[i-1],'response must be strictly increasing '+JSON.stringify(alpha));
   assert(alpha[6]-alpha[5]<alpha[2]-alpha[1],'response must converge at the tail '+JSON.stringify(alpha));
   result.measured[6].forEach(value=>assert(value>0.97,'heavy overlap must be near pure white '+JSON.stringify(result.measured[6])));
-  result.lineMeasured.forEach((pixel,i)=>comparePixel(pixel,result.lineExpected[i],0.03,'route strokes'));
+  result.lineMeasured.forEach((pixel,i)=>comparePixel(pixel,result.measured[i+1],0.03,'points and route strokes share the density response'));
   comparePixel(result.scaledLine,result.lineMeasured[0],0.015,'homogeneous projection preserves stroke width');
   assert(result.dprWidths[1]>result.dprWidths[0] && result.dprWidths[2]>result.dprWidths[1], 'DPR scales physical stroke width '+JSON.stringify(result.dprWidths));
   comparePixel(result.hiddenLine,[0,0,0,0],0.001,'hidden density pass');
@@ -207,7 +184,7 @@ app.whenReady().then(async () => {
   // miter corner; a single coverage reads near the 0.20 baseline at its centre.
   result.bent.forEach((pixel,i)=>assert(pixel[3]>0.05, 'bent ribbon gap at sample '+i+' '+JSON.stringify(pixel)));
   assert(result.bentOutside.every(value=>value<0.02), 'bent ribbon leaked outside the stroke '+JSON.stringify(result.bentOutside));
-  comparePixel(result.restoredPoints,result.restoredExpected,0.015,'points mode restore');
+  comparePixel(result.restoredPoints,result.measured[5],0.015,'points mode restore');
   assert.deepEqual(result.routeWidths,[0.7,1.4,2.4,2.4]);
   assert(result.exposureBefore[3]>0.9, 'dense reference must start bright');
   assert.equal(result.targetBeforeReadback, 0, 'metering must not update the frame that submits readback');

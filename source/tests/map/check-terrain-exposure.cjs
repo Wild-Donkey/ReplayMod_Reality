@@ -1,25 +1,14 @@
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm'),ts=require('typescript'),assert=require('node:assert/strict');
 const mod={exports:{}};
 vm.runInNewContext(ts.transpileModule(fs.readFileSync(path.resolve(__dirname,'../../apps/desktop/src/renderer/features/map/terrainExposure.ts'),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText,{exports:mod.exports});
-const {elevationRadiance,exposureFromHistogram,adaptExposure,terrainLuminance}=mod.exports;
+const {adaptExposure}=mod.exports;
 const histogram=(height,count=576)=>{const data=new Uint32Array(256);data[Math.max(0,Math.min(255,Math.floor((height+12000)/22000*256)))]=count;return data;};
-assert.equal(exposureFromHistogram(new Uint32Array(256)),null,'unloaded pixels do not alter exposure');
-assert(exposureFromHistogram(histogram(4500))<0,'plateaus darken');
-assert(exposureFromHistogram(histogram(-9000))>5,'deep sea brightens');
-assert.equal(exposureFromHistogram(histogram(4500,1)),exposureFromHistogram(histogram(4500,576)),'resolution-independent metering');
-const scene=histogram(4500);scene[255]=1;
-assert.equal(exposureFromHistogram(scene),exposureFromHistogram(histogram(4500)),'a tiny summit must not drive overall exposure');
-for(const headroom of [1,2.67,16])for(const ev of [-4,0,6,10]){
- let last=-1;
- for(let height=-11000;height<=9000;height+=100){const l=terrainLuminance(height,ev,headroom);assert(l>=last&&l<=headroom&&l>=0);last=l;}
-}
-assert(elevationRadiance(-9000)>0,'dark ocean remains recoverable before exposure');
 let one=adaptExposure(-1,6,1000),many=-1;
 for(let i=0;i<100;i++)many=adaptExposure(many,6,10);
 assert(Math.abs(one-many)<1e-12,'adaptation is independent of frame rate');
 assert(one>-1&&one<6,'adaptation never overshoots');
 assert.equal(adaptExposure(1,2,0),1);
-console.log('Terrain exposure passed: bright/dark scenes, sparse highlights, monotonic HDR shoulder, empty coverage, resolution and frame-rate invariance.');
+console.log('Terrain exposure adaptation passed: frame-rate invariance, no overshoot and zero elapsed time.');
 const {toneWindowFromHistogram,mappedTerrainLuminance,rangeFromMeter}=mod.exports;
 assert.equal(toneWindowFromHistogram(new Uint32Array(256)),null);
 const regional=histogram(4000);regional.fill(0);for(let h=4000;h<=5000;h+=10)regional[Math.floor((h+12000)/22000*256)]++;

@@ -1,5 +1,5 @@
-const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),assert=require('node:assert/strict'),cp=require('node:child_process'),ts=require('typescript');
-require.extensions['.ts']=(m,f)=>m._compile(ts.transpileModule(fs.readFileSync(f,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText,f);
+const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),assert=require('node:assert/strict'),cp=require('node:child_process');
+require('../load-typescript.cjs');
 const {audioControlBlock,audioControlLabel,audioOutputCues,validateAudioBlocks,resolveAudioBlocks,encodeAudioTokens,decodeAudioTokens,coarseAudioBlocks,refineAudioBlock,audioSequenceDuration}=require('../../packages/media/src/audio-document.ts');
 const {renderAudioEdit,saveRecordedAudio}=require('../../packages/media/src/audio-edit.ts');
 let id=0;const uid=()=>String(++id);
@@ -33,10 +33,11 @@ const coarse=coarseAudioBlocks(cues,3,uid);assert.equal(audioSequenceDuration(co
  const pcm=cp.execFileSync('ffmpeg',['-v','error','-i',output,'-ac','1','-f','s16le','-']);
  const frequency=(time,span=.08)=>{const offset=Math.floor(time*48000);let count=0;for(let i=offset+1;i<offset+Math.floor(span*48000);i++)if(pcm.readInt16LE((i-1)*2)<=0&&pcm.readInt16LE(i*2)>0)count++;return count/span;};
  for(const [time,hz] of [[.1,220],[.51,440],[.85,440],[1.2,660],[1.8,220]])assert.ok(Math.abs(frequency(time)-hz)<20,`${time}s must play ${hz}Hz`);
- for(let i=Math.floor(.62*48000);i<Math.floor(.78*48000);i++)assert.equal(pcm.readInt16LE(i*2),0,'inserted silence must be silent PCM');
+ const silence=pcm.subarray(Math.floor(.62*48000)*2,Math.floor(.78*48000)*2);
+ assert.deepEqual(silence,Buffer.alloc(silence.length),'inserted silence must be silent PCM');
  const silent=path.join(dir,'silence.wav');await renderAudioEdit(input,[control('0.2s')],4,silent);assert.ok(fs.statSync(silent).size>0,'silence-only edits export');
  const capture=path.join(dir,'capture.webm'),recorded=path.join(dir,'recorded.wav');
- cp.execFileSync('ffmpeg',['-v','error','-f','lavfi','-i','sine=frequency=880:duration=0.5:sample_rate=48000','-c:a','libopus',capture]);
+ cp.execFileSync('ffmpeg',['-v','error','-f','lavfi','-i','sine=frequency=880:duration=0.5:sample_rate=48000','-ac','2','-c:a','opus','-strict','experimental',capture]);
  await saveRecordedAudio(new Uint8Array(fs.readFileSync(capture)),recorded);
  const recordingDuration=Number(cp.execFileSync('ffprobe',['-v','error','-show_entries','format=duration','-of','default=nw=1:nk=1',recorded],{encoding:'utf8'}));assert.ok(Math.abs(recordingDuration-.5)<.002,`recording duration ${recordingDuration}`);
  const inserted={id:uid(),kind:'speech',sourcePath:recorded,sourceDuration:recordingDuration,start:0,end:.3,text:'录音'};

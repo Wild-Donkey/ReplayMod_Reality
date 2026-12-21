@@ -200,106 +200,16 @@ function signalGroup(pid, signal) {
   catch (error) { if (error.code !== 'ESRCH') throw error; }
 }
 
-async function checkTypedCsvExport(url, electron, profile, readLog, withTrajectory) {
-  const destination = path.join(profile, 'fixture.webm');
-  await evaluate(url, `{
-    ${electron}.dialog.showSaveDialog = async () => ({ canceled: false, filePath: ${JSON.stringify(destination)} });
-    globalThis.testExportRates = [];
-    ${electron}.ipcMain.on('media:post-gps', (_event, _id, request) => {
-      if (request?.precision === 'export') globalThis.testExportRates.push(request.sampleRateHz);
-    });
-    true;
-  }`);
-  const renderer = `(async () => {
-    const button = (root, label) => [...root.querySelectorAll('button')].find(item => item.textContent.trim() === label);
-    const deadline = performance.now() + 5000;
-    const until = async (name, find) => {
-      let value;
-      while (!(value = find())) {
-        if (performance.now() >= deadline) throw new Error('Missing export control: ' + name);
-        await new Promise(resolve => setTimeout(resolve, 20));
-      }
-      return value;
-    };
-    const tab = [...document.querySelectorAll('button')].find(item =>
-      item.getAttribute('aria-label') === '视频与导出' || item.textContent.trim() === '视频与导出');
-    tab?.click();
-    const opener = await until('export button', () => document.querySelector('.overlay-export button'));
-    opener.click();
-    const dialog = await until('settings dialog', () => document.querySelector('[aria-label="导出设置"]'));
-    const select = (label, value) => {
-      const control = [...dialog.querySelectorAll('label')].find(item => item.textContent.startsWith(label))?.querySelector('select');
-      if (!control) throw new Error('Missing setting: ' + label);
-      control.value = value;
-      control.dispatchEvent(new Event('change', { bubbles: true }));
-    };
-    const map = [...dialog.querySelectorAll('label')].find(item => item.textContent.includes('轨迹小地图'))?.querySelector('input');
-    if (map?.checked) map.click();
-    select('导出格式', 'transparent');
-    select('分辨率', '1280x720');
-    select('帧率', '24');
-    const start = await until('start export', () => {
-      const control = button(dialog, '导出');
-      return control && !control.disabled ? control : null;
-    });
-    start.click();
-    return true;
-  })()`;
-  await evaluate(url, `${electron}.BrowserWindow.getAllWindows()[0].webContents.executeJavaScript(${JSON.stringify(renderer)})`);
-  const timing = await until('finished transparent export', () =>
-    readLog().match(/\[offline-export\] complete frames=(\d+) elapsed_ms=(\d+) render_ms=(\d+) readback_ms=(\d+) write_ms=(\d+) finalize_ms=(\d+)/),
-  60_000);
-  if (withTrajectory) assert.deepEqual(await evaluate(url, 'globalThis.testExportRates'), [24]);
-  const { streams: [stream] } = JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-count_frames',
-    '-show_entries', 'stream=width,height,avg_frame_rate,nb_read_frames:stream_tags=alpha_mode', '-of', 'json', destination],
-  { encoding: 'utf8', timeout: 15_000 }));
-  assert.equal(stream.width, 1280);
-  assert.equal(stream.height, 720);
-  assert.equal(stream.nb_read_frames, '24');
-  assert.equal(stream.avg_frame_rate, '24/1');
-  assert.equal(stream.tags.alpha_mode, '1');
-  const decoder = [...new Set((process.env.PATH ?? '').split(path.delimiter))]
-    .filter(Boolean).map(directory => path.join(directory, 'ffmpeg'))
-    .find(file => fs.existsSync(file) &&
-      /\blibvpx-vp9\b/.test(execFileSync(file, ['-hide_banner', '-decoders'], { encoding: 'utf8', timeout: 5000 })));
-  assert(decoder, 'Select an FFmpeg with a libvpx-vp9 decoder to check encoded alpha');
-  const pixels = execFileSync(decoder, ['-v', 'error', '-c:v', 'libvpx-vp9', '-i', destination,
-    '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'rgba', 'pipe:1'],
-  { timeout: 15_000, maxBuffer: 8 * 1024 * 1024 });
-  assert.equal(pixels.length, 1280 * 720 * 4);
-  let visible = 0;
-  for (let i = 3; i < pixels.length; i += 4) if (pixels[i] > 16) visible++;
-  assert(visible > 100 && visible < 1280 * 720, 'First encoded frame should contain the visible stats and transparent background');
-  console.log(timing[0] + ` first_frame_visible_pixels=${visible}`);
-}
-
 async function check(mode) {
-  const djiVideo = mode === 'window' && process.env.REPLAYMOD_CHECK_DJI_VIDEO;
-  const djiFootprint = mode === 'window' && process.env.REPLAYMOD_CHECK_DJI_FOOTPRINT;
-  assert.equal(Boolean(djiVideo), Boolean(djiFootprint), 'Provide both DJI video and footprint paths');
-  const checkExport = mode === 'window' && process.env.REPLAYMOD_CHECK_TYPED_EXPORT === '1';
-  assert(!checkExport || !djiVideo, 'The export test uses the bundled synthetic CSV fixture');
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'replay-shutdown-test-'));
   const config = path.join(profile, '.config');
   const logRoot = process.platform === 'darwin' ? path.join(profile, 'Library', 'Application Support') : config;
   const log = path.join(logRoot, 'ReplayMod Reality', 'desktop-start.log');
-  const checkNativeTrajectory = mode === 'window' && (Boolean(djiVideo) || process.env.REPLAYMOD_CHECK_NATIVE_TRAJECTORY === '1');
-  const csvStart = checkNativeTrajectory ? 1577836800 : 0;
-  const video = djiVideo ? path.resolve(root, djiVideo) : path.join(profile, 'fixture.mp4');
-  if (checkNativeTrajectory && !djiVideo) {
-    try {
-      execFileSync('ffmpeg', ['-v', 'error', '-nostdin', '-f', 'lavfi', '-i', 'color=size=32x32:rate=10',
-        '-t', '2', '-c:v', 'mpeg4', '-metadata', 'creation_time=2020-01-01T00:00:00Z', video], { stdio: 'inherit' });
-    } catch (error) {
-      fs.rmSync(profile, { recursive: true, force: true });
-      throw error;
-    }
-  }
   if (mode === 'window') {
     const footprint = path.join(profile, 'fixture.csv');
     const photo = path.join(profile, 'photo.csv');
-    fs.writeFileSync(footprint, `dataTime,longitude,latitude,stepType\n${csvStart + 2},120,30,0\n${csvStart + 1},121,31,0\n`);
-    fs.writeFileSync(photo, `dataTime,longitude,latitude\n${csvStart + 1},122,32\n`);
+    fs.writeFileSync(footprint, 'dataTime,longitude,latitude,stepType\n2,120,30,0\n1,121,31,0\n');
+    fs.writeFileSync(photo, 'dataTime,longitude,latitude\n1,122,32\n');
     const appData = path.dirname(log);
     fs.mkdirSync(appData, { recursive: true });
     fs.writeFileSync(path.join(appData, 'user-archive.json'), JSON.stringify({
@@ -308,9 +218,7 @@ async function check(mode) {
       settings: { maptilerApiKey: '' },
       workspace: {},
       services: {},
-      lastDatasetSource: djiFootprint ? { mainFilePath: path.resolve(root, djiFootprint), photoFilePath: null }
-        : { mainFilePath: footprint, photoFilePath: photo },
-      ...(checkNativeTrajectory ? { lastMedia: { sourcePath: video } } : {}),
+      lastDatasetSource: { mainFilePath: footprint, photoFilePath: photo },
     }));
   }
   const readLog = () => fs.existsSync(log) ? fs.readFileSync(log, 'utf8') : '';
@@ -357,7 +265,7 @@ async function check(mode) {
         await until('a displayed C++ Metal map frame', () => evaluate(url, `
           ${electron}.BrowserWindow.getAllWindows()[0].webContents.executeJavaScript(
             '(() => { const canvas = document.querySelector("canvas[data-frame-camera]"); ' +
-            'return Boolean(window.replaymod.nativeMainMap && canvas?.getContext("2d")?.getImageData(0, 0, 1, 1).data[3]); })()')
+            'return Boolean(window.replaymod.nativeMapTransport && canvas?.getContext("2d")?.getImageData(0, 0, 1, 1).data[3]); })()')
         `), 20000);
         assert(tree(processes(), npm.pid).some(row => row.command.includes('interactive-map-mac --interactive-map')),
           'Expected the C++ map subprocess');
@@ -367,7 +275,7 @@ async function check(mode) {
           canvas.id = 'replay-map-preview-fixture';
           document.body.append(canvas);
           try {
-            if (!bridge.nativePreviewMap || !await bridge.openNativeMap(canvas.id, 64, 64,
+            if (!bridge.nativeMapTransport || !await bridge.openNativeMap(canvas.id, 64, 64,
               {roads: false, buildings: false, elevation: false}, {type: 'FeatureCollection', features: []}, true)) return false;
             const frame = new Promise((resolve, reject) => {
               canvas.addEventListener('native-map-frame', resolve, {once: true});
@@ -391,17 +299,12 @@ async function check(mode) {
           'return {name: data.sourceName, time: Array.from(data.timelineTimestamps.slice(0, 3)), points: Array.from(data.timelineCoordinates.slice(0, 6)), ' +
           'binary: data.timelineTimestamps instanceof Float64Array && data.timelineCoordinates instanceof Float64Array}; })()')
       `);
-      if (djiFootprint) {
-        assert.equal(imported.name, path.basename(djiFootprint));
-        assert.equal(imported.binary, true);
-      } else {
-        assert.deepEqual(imported, { name: 'fixture.csv + photo.csv', time: [1, 1, 2].map(offset => (csvStart + offset) * 1000),
-          points: [121, 31, 122, 32, 120, 30], binary: true });
-      }
+      assert.deepEqual(imported, { name: 'fixture.csv + photo.csv', time: [1000, 1000, 2000],
+        points: [121, 31, 122, 32, 120, 30], binary: true });
       await checkFootprintBridge(url, electron);
       owned = tree(processes(), npm.pid);
       assert(owned.some(row => row.command.endsWith(' --footprint-lod')), 'Expected the active footprint LOD session');
-      const metricAndFlightCheck = `(async () => {
+      const metricCheck = `(async () => {
         const bridge = window.replaymod;
         const timestamps = Float64Array.of(1000, 2000);
         const coordinates = Float64Array.of(121, 31, 120, 30);
@@ -409,79 +312,14 @@ async function check(mode) {
         const query = {start: 1000, end: 2000, count: 8};
         const speed = await bridge.queryTimelineMetrics(100000, {...query, operation: 'speed'}, {timestamps, coordinates, photos});
         const counts = await bridge.queryTimelineMetrics(100000, {...query, operation: 'photoPixels'});
-        const altitudes = Float64Array.of(100, 501), ground = Float64Array.of(0, 1);
-        const selection = await bridge.processTrajectoryColumns({kind:'select',timestamps,start:1,duration:1});
-        const merged = await bridge.processTrajectoryColumns({kind:'merge',raw:{timestamps,coordinates,altitudes},
-          result:{videoStartSeconds:1,videoEndSeconds:2,pointCount:2,
-            pointData:Float64Array.of(1,122,32,0,41,2,123,33,0,42),altitudePresent:Uint8Array.of(0)}});
-        const packed = await bridge.detectFlights(crypto.randomUUID(), coordinates, timestamps, altitudes, ground, 100);
-        const flight = new DataView(packed.buffer, packed.byteOffset, packed.byteLength);
-        return {speed: speed.length, moving: speed.every(value => value > 0), photos: Array.from(counts),
-          flightVersion: flight.getFloat64(0, true), resolved: flight.getFloat64(16, true), flying: flight.getFloat64(48, true), trips: flight.getFloat64(40, true),
-          selection, merged: Array.from(merged.timeline.coordinates), headings: Array.from(merged.processed.altitudes)};
+        return {speed: speed.length, moving: speed.every(value => value > 0), photos: Array.from(counts)};
       })()`;
-      const metricAndFlight = await evaluate(url, `
-        ${electron}.BrowserWindow.getAllWindows()[0].webContents.executeJavaScript(${JSON.stringify(metricAndFlightCheck)})
+      const metrics = await evaluate(url, `
+        ${electron}.BrowserWindow.getAllWindows()[0].webContents.executeJavaScript(${JSON.stringify(metricCheck)})
       `);
-      assert.deepEqual(metricAndFlight, {speed: 9, moving: true, photos: [0, 0, 0, 0, 0, 0, 0, 1], flightVersion: 2, resolved: 2, flying: 1, trips: 1,
-        selection: [0, 2], merged: [122, 32, 123, 33], headings: [41, 42]});
+      assert.deepEqual(metrics, {speed: 9, moving: true, photos: [0, 0, 0, 0, 0, 0, 0, 1]});
       owned = tree(processes(), npm.pid);
       assert(owned.some(row => row.command.endsWith(' --timeline-metrics')), 'Expected the active timeline metrics session');
-      if (checkNativeTrajectory) {
-        const trajectoryCheck = `(async () => {
-          const bridge = window.replaymod;
-          const media = await bridge.loadCachedMedia();
-          if (!Number.isFinite(media?.creationTimeSeconds)) throw new Error('Fixture has no creation time');
-          const {durationSeconds, creationTimeSeconds} = media;
-          const dataset = await bridge.loadDefaultLocationCsv();
-          if (!Number.isSafeInteger(dataset.nativeDatasetId)) throw new Error('Expected resident trajectory dataset');
-          const fit = (precision, sampleRateHz) => new Promise((resolve, reject) => {
-            const started = performance.now();
-            const progress = [];
-            const unsubscribeProgress = bridge.onMediaGpsProgress(update => {
-              if (update.id === 'native-fit-fixture') progress.push({ completed: update.completed, total: update.total });
-            });
-            const unsubscribe = bridge.onMediaGpsResult(update => {
-              if (update.id !== 'native-fit-fixture') return;
-              unsubscribe();
-              unsubscribeProgress();
-              if (update.error) { reject(new Error(update.error)); return; }
-              const result = update.result;
-              if (!Number.isSafeInteger(result.nativeDatasetId)) { reject(new Error('Expected resident fitted trajectory')); return; }
-              bridge.releaseNativeDataset(result.nativeDatasetId);
-              resolve({points: result.pointCount, windows: result.fittedWindows,
-                start: result.videoStartSeconds, end: result.videoEndSeconds,
-                constraints: result.attitudeConstraints,
-                expected: Math.ceil((creationTimeSeconds + durationSeconds - creationTimeSeconds) * (precision === 'preview' ? 5 : Math.min(60, sampleRateHz))) + 1,
-                progress, ms: performance.now() - started });
-            });
-            bridge.postMediaGps('native-fit-fixture', { sourcePath: media.sourcePath,
-              creationTimeSeconds, offsetSeconds: 0, precision, sampleRateHz, datasetId: dataset.nativeDatasetId });
-          });
-          const result = await fit('export', 10);
-          if (${Boolean(djiVideo)}) return result;
-          const preview = await fit('preview');
-          const highRate = await fit('export', 120);
-          return { ...result, previewPoints: preview.points, highRatePoints: highRate.points, previewProgress: preview.progress };
-        })()`;
-        const result = await evaluate(url, `
-          ${electron}.BrowserWindow.getAllWindows()[0].webContents.executeJavaScript(${JSON.stringify(trajectoryCheck)})
-        `, djiVideo ? 30_000 : 15_000);
-        assert.deepEqual(result.progress, Array.from({length: result.windows}, (_, index) => ({
-          completed: index + 1, total: result.windows,
-        })));
-        if (djiVideo) {
-          assert.equal(result.points, result.expected);
-          assert(result.points > 1 && result.constraints > 0, 'Expected a track fitted with DJI orientation');
-          console.log(`DJI IPC: ${result.points} points, ${result.constraints} attitude constraints, ${result.ms.toFixed(1)} ms from request to renderer result.`);
-        } else {
-          const { points, windows, start, end, previewPoints, highRatePoints } = result;
-          assert.deepEqual({ points, windows, start, end, previewPoints, highRatePoints },
-            { points: 21, windows: 1, start: 1577836800, end: 1577836802, previewPoints: 11, highRatePoints: 121 });
-          assert.deepEqual(result.previewProgress, [{completed: 1, total: 1}]);
-        }
-      }
-      if (checkExport) await checkTypedCsvExport(url, electron, profile, readLog, checkNativeTrajectory);
       await evaluate(url, `{
         const window = ${electron}.BrowserWindow.getAllWindows()[0];
         window.on('closed', () => process.mainModule.require('node:fs').writeFileSync(${JSON.stringify(path.join(profile, 'closed'))}, ''));

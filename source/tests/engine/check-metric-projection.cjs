@@ -1,5 +1,6 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const path = require('node:path');
 const vm = require('node:vm');
 const ts = require('typescript');
 (async () => {
@@ -7,7 +8,10 @@ const ts = require('typescript');
   const {default: maplibre} = await import('maplibre-gl');
   const load = (name) => {
     const exports = {};
-    vm.runInNewContext(ts.transpileModule(fs.readFileSync('apps/desktop/src/renderer/' + name + '.ts', 'utf8'), {compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022}}).outputText, {exports, atob, require: specifier => load(specifier === './geographyWasm' || specifier === './sortedBounds' ? 'shared/' + specifier.slice(2) : 'shared/geography')});
+    const output = ts.transpileModule(fs.readFileSync(`apps/desktop/src/renderer/${name}.ts`, 'utf8'), {
+      compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022},
+    }).outputText;
+    vm.runInNewContext(output, {exports, atob, require: specifier => load(path.posix.join(path.posix.dirname(name), specifier))});
     return exports;
   };
   const {metricSegments, metricXAt} = load('render-engine/MetricSeries');

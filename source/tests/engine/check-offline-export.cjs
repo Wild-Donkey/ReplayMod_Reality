@@ -1,24 +1,14 @@
-const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
 const {tmpdir} = require('node:os');
 const {execFile} = require('node:child_process');
 const {promisify} = require('node:util');
-const vm = require('node:vm');
 const assert = require('node:assert/strict');
-const ts = require('typescript');
-const exec = promisify(execFile), cache = new Map();
-function load(file) {
-  file = path.resolve(file);
-  if (cache.has(file)) return cache.get(file).exports;
-  const mod = {exports: {}}; cache.set(file, mod);
-  const code = ts.transpileModule(fs.readFileSync(file, 'utf8'), {compilerOptions: {target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, esModuleInterop: true}}).outputText;
-  vm.runInNewContext(code, {exports: mod.exports, module: mod, require: name => name.startsWith('.') ? load(path.resolve(path.dirname(file), name) + '.ts') : require(name), process, Buffer, console, Uint8Array, ArrayBuffer});
-  return mod.exports;
-}
+require('../load-typescript.cjs');
+const exec = promisify(execFile);
 (async () => {
-  const {findTransparentVideoEncoder, findCompositeVideoEncoder, findHardwareCompositeEncoder, encodeCompositeAudio, muxCompositeAudio} = load('packages/media/src/raw-video.ts');
-  const {OfflineExportManager, publishCompletedVideo} = load('apps/desktop/src/main/offlineExport.ts');
+  const {findTransparentVideoEncoder, findCompositeVideoEncoder, findHardwareCompositeEncoder, encodeCompositeAudio, muxCompositeAudio} = require('../../packages/media/src/raw-video.ts');
+  const {OfflineExportManager, publishCompletedVideo} = require('../../apps/desktop/src/main/offlineExport.ts');
   const encoder = await findTransparentVideoEncoder();
   assert(encoder, 'A libvpx-vp9 FFmpeg binary is required for this explicit encoder gate');
   if (process.platform === 'win32') {
@@ -74,7 +64,7 @@ function load(file) {
     assert.equal(estimateResult.sampleBytes, (await fsp.stat(qualityPath)).size);
     assert.equal(manager.complete(1, estimate.id).length, 0);
     assert(!(await fsp.readdir(tmpdir())).some(name => name.includes(estimate.id)), 'Estimate leaves no output file');
-    const {OfflineFramePlan} = load('apps/desktop/src/shared/overlayExport.ts');
+    const {OfflineFramePlan} = require('../../apps/desktop/src/shared/overlayExport.ts');
     assert.equal(new OfflineFramePlan({...options, segmentMilliseconds: undefined, end: 901_001}).segmentCount, 1);
     const h264 = await findCompositeVideoEncoder('h264');
     if (h264) {

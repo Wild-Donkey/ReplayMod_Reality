@@ -1,5 +1,5 @@
 import type maplibregl from "maplibre-gl";
-import { normalizeLongitudeDelta } from "../../shared/geography";
+import { minimapZoom, normalizeLongitudeDelta } from "../../shared/geography";
 import type { createPublicBasemap } from "../map/PublicBasemap";
 import { MINIMAP_SIZE } from "./CircularMinimap";
 import { composeNavigationFrame, waitNavigationFrame, type FrameStage } from "./NavigationFrame";
@@ -159,7 +159,7 @@ export function mountGpuOverlaySurface(root: HTMLElement) {
       if (settings.showMap && covered) {
         const mapStarted = performance.now();
         const center: [number, number] = [value.longitude, value.latitude];
-        const zoom = 16.8 - Math.min(value.mapSpeed, 140) / 42;
+        const zoom = minimapZoom(value.mapSpeed);
         const initializing = previousView === undefined;
         const map = await prepareMap(center, zoom, value.course);
         if (initializing) recordMapStage("map-init", performance.now() - mapStarted);
@@ -289,7 +289,7 @@ export function mountGpuOverlaySurface(root: HTMLElement) {
         batchStart = index;
         const count = Math.min(4096, job.frames - index);
         metricBatch = await window.replaymod.queryDatasetTimeline(id,
-          frameMetricQuery(job.start, index, job.fps, count, window.replaymod.timelineFrameGrid, operation));
+          frameMetricQuery(job.start, index, job.fps, count, operation));
         if (metricBatch.length !== count * stride) throw new Error("GPU 导出指标长度不符");
       }
       const offset = (index - batchStart) * stride;
@@ -327,7 +327,7 @@ export function mountGpuOverlaySurface(root: HTMLElement) {
         );
         const sameMap = !showMap || (
           value.longitude === old.longitude && value.latitude === old.latitude &&
-          Math.min(value.mapSpeed, 140) === Math.min(old.mapSpeed, 140) &&
+          minimapZoom(value.mapSpeed) === minimapZoom(old.mapSpeed) &&
           value.bearing === old.bearing && value.course === old.course &&
           trail.length === previous.trail.length && trail.every((point, i) => {
             const before = previous.trail[i];

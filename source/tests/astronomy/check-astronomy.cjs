@@ -1,16 +1,7 @@
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
-const vm = require("node:vm");
-const ts = require("typescript");
-
-const file = path.resolve(__dirname, "../../apps/desktop/src/renderer/features/astronomy/astronomy.ts");
-const { outputText } = ts.transpileModule(fs.readFileSync(file, "utf8"), {
-  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-});
-const exportsObject = {};
-vm.runInNewContext(outputText, { exports: exportsObject, require, Date }, { filename: file });
-const { observationDay, observationStart, minutesPerDay, solarYear, sunVector } = exportsObject;
+require("../load-typescript.cjs");
+const { observationDay, observationStart, minutesPerDay, solarYear, sunVector } =
+  require("../../apps/desktop/src/renderer/features/astronomy/astronomy.ts");
 
 assert.equal(new Date(observationStart("2026-11-10", 480)).toISOString(), "2026-11-09T16:00:00.000Z");
 assert.equal(new Date(observationStart("2026-11-10", -210)).toISOString(), "2026-11-10T03:30:00.000Z");

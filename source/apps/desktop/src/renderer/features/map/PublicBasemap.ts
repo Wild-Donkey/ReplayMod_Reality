@@ -10,7 +10,7 @@ import {addElevationGlass,TerrainGPUError} from "./elevation";
 import type {RawTerrain} from "./RawTerrain";
 import type {TerrainAppearance} from "./terrainExposure";
 
-export const publicBasemapStyle = (key: string) => `https://api.maptiler.com/maps/dataviz-dark/style.json?key=${encodeURIComponent(key)}`;
+export {publicBasemapStyle} from "../../../shared/basemapStyle";
 
 /** Both map views use these same surfaces, road composition, buildings and terrain. */
 export function createPublicBasemap(map: GLMap, key: string, signal: AbortSignal, options: {

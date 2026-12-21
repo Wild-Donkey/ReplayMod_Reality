@@ -1,5 +1,5 @@
-const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),assert=require('node:assert/strict'),crypto=require('node:crypto'),ts=require('typescript');
-require.extensions['.ts']=(m,f)=>m._compile(ts.transpileModule(fs.readFileSync(f,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022,esModuleInterop:true}}).outputText,f);
+const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),assert=require('node:assert/strict'),crypto=require('node:crypto');
+require('../load-typescript.cjs');
 const {inspectSpeechModel,discoverSpeechModels}=require('../../apps/desktop/src/main/speechModels.ts');
 const {LocalSpeech}=require('../../apps/desktop/src/main/localSpeech.ts');
 const {transfer}=require('../../resources/speech/download.cjs');

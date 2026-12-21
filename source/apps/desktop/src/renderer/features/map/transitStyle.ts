@@ -2,7 +2,7 @@ import { TRANSIT_STATION_SOURCE, TRANSIT_STATION_ZOOM, transitStationLayers } fr
 import type { Map as MapLibreMap, MapSourceDataEvent, GeoJSONSource } from "maplibre-gl";
 import { transitStationPoints, type TransitFeature } from "./transitStations";
 import { addCurrentTransit } from "./currentTransit";
-import { networkHull, networkFillsViewport, type NetworkPoint } from "./transitNetworkScale";
+import { networkHull, networkFillsViewport, type NetworkPoint } from "../../shared/geography";
 import { addTransitEntranceLayers } from "./transitEntrances";
 import { loomTransitFilter, loomTransitLineLayers, loomTransitSource, loomTransitSources } from "../../../shared/loomTransitStyle";
 

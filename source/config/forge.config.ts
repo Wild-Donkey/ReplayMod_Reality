@@ -21,7 +21,7 @@ const windowsExifToolResources = ["../.tools/exiftool/exiftool.exe", "../.tools/
 const buildExportTexture = requireFromSource("./scripts/native/build-export-texture.cjs") as
   { (amf?: boolean, nativeMap?: boolean): string; configureMapSdk(): string | undefined };
 
-function buildWindowsExporters(sdk = buildExportTexture.configureMapSdk()) {
+function buildWindowsExporters(sdk: string | undefined) {
   const amf = Boolean(process.env.REPLAYMOD_AMF_SDK_INCLUDE);
   const resources = [buildExportTexture()];
   if (amf) resources.push(buildExportTexture(true));
@@ -33,6 +33,45 @@ function buildWindowsExporters(sdk = buildExportTexture.configureMapSdk()) {
     if (existsSync(runtime)) resources.push(runtime);
   }
   return resources;
+}
+
+const platform = process.platform;
+const windows = platform === "win32";
+const mac = platform === "darwin";
+const desktopHelpers = windows || mac ? [
+  {output: windows ? "hdr-display.exe" : "hdr-display", script: "build-hdr.cjs", optionalInPackage: false},
+  {output: windows ? "scroll-input-win.node" : "scroll-input.node", script: "build-scroll-input.cjs", optionalInPackage: windows},
+] : [];
+const bundleSpeechRuntime = mac && process.arch === "arm64" || windows && process.arch === "x64";
+
+function buildDesktopHelpers(rebuild: boolean, packaging: boolean) {
+  const resources: string[] = [];
+  for (const {output, script, optionalInPackage} of desktopHelpers) {
+    const resource = path.join("native/build", output);
+    if (packaging || rebuild || !existsSync(resource)) {
+      console.log(`Building ${output}...`);
+      try {
+        requireFromSource(`./scripts/native/${script}`)(rebuild);
+      } catch (error) {
+        if (!packaging || !optionalInPackage) throw error;
+        console.warn("Windows touchpad helper could not be built", error);
+        continue;
+      }
+      console.log(`${output} ready.`);
+    }
+    resources.push(resource);
+  }
+  return resources;
+}
+
+function buildPlatformMaps(rebuild: boolean, requireMap: boolean) {
+  if (mac) return {resources: buildMacMap(rebuild)};
+  if (!windows) return {resources: []};
+  const sdk = buildExportTexture.configureMapSdk();
+  if (requireMap && !sdk) {
+    throw new Error("The Windows C++ map backend requires MapLibre Native. Set REPLAYMOD_MAPLIBRE_NATIVE_SDK to the extracted SDK.");
+  }
+  return {sdk, resources: buildWindowsExporters(sdk)};
 }
 
 class PortableZipMaker extends MakerZIP {
@@ -58,25 +97,8 @@ const config: ForgeConfig = {
     preStart: async () => {
       const rebuild = process.env.REPLAYMOD_REBUILD_NATIVE === "1";
       const core = buildCore(rebuild);
-      if (process.platform === "darwin") buildMacMap(rebuild);
-      const sdk = process.platform === "win32" ? buildExportTexture.configureMapSdk() : undefined;
-      if (process.platform === "win32") {
-        if (!sdk) {
-          throw new Error("The Windows C++ map backend requires MapLibre Native. Set REPLAYMOD_MAPLIBRE_NATIVE_SDK to the extracted SDK.");
-        }
-        buildWindowsExporters(sdk);
-      }
-      const helpers = process.platform === "win32"
-        ? [["hdr-display.exe", "build-hdr.cjs"], ["scroll-input-win.node", "build-scroll-input.cjs"]]
-        : process.platform === "darwin"
-          ? [["hdr-display", "build-hdr.cjs"], ["scroll-input.node", "build-scroll-input.cjs"]]
-          : [];
-      for (const [output, script] of helpers) {
-        if (!rebuild && existsSync(path.join("native/build", output))) continue;
-        console.log(`Building ${output}...`);
-        requireFromSource(`./scripts/native/${script}`)(rebuild);
-        console.log(`${output} ready.`);
-      }
+      const {sdk} = buildPlatformMaps(rebuild, true);
+      buildDesktopHelpers(rebuild, false);
       console.log("Checking C++ dataset service...");
       const ping = Buffer.alloc(32);
       ping.writeDoubleLE(1, 0);  // Request ID
@@ -115,32 +137,11 @@ const config: ForgeConfig = {
         throw new Error(`Native resources must be packaged on the target platform and architecture (${platform}/${arch}).`);
       }
       buildCore();
-      if (platform === "darwin") {
-        const resources = forge.packagerConfig.extraResource as string[];
-        forge.packagerConfig.extraResource = [...new Set([...resources, ...buildMacMap()])];
-      }
-      if (platform === "win32") {
-        const resources = forge.packagerConfig.extraResource as string[];
-        forge.packagerConfig.extraResource = [...new Set([...resources, ...buildWindowsExporters()])];
-      }
-      if (process.platform === "win32" && windowsExifToolResources.every(file => existsSync(file))) {
-        const resources = forge.packagerConfig.extraResource as string[];
-        forge.packagerConfig.extraResource = [...new Set([...resources, ...windowsExifToolResources])];
-      }
-      if (process.platform === "darwin" || process.platform === "win32") {
-        execFileSync(process.execPath, [path.resolve("scripts/native/build-hdr.cjs")], { stdio: "inherit" });
-      }
-      try {
-        execFileSync(process.execPath, [path.resolve("scripts/native/build-scroll-input.cjs")], { stdio: "inherit" });
-        if (process.platform === "win32") {
-          const resources = forge.packagerConfig.extraResource as string[];
-          forge.packagerConfig.extraResource = [...new Set([...resources, "native/build/scroll-input-win.node"])];
-        }
-      } catch (error) {
-        if (process.platform !== "win32") throw error;
-        console.warn("Windows touchpad helper could not be built", error);
-      }
-      if ((platform === "darwin" && arch === "arm64") || (platform === "win32" && arch === "x64")) {
+      const {resources} = buildPlatformMaps(false, false);
+      resources.push(...buildDesktopHelpers(false, true));
+      if (windows && windowsExifToolResources.every(file => existsSync(file))) resources.push(...windowsExifToolResources);
+      forge.packagerConfig.extraResource = [...new Set([...(forge.packagerConfig.extraResource as string[]), ...resources])];
+      if (bundleSpeechRuntime) {
         execFileSync(process.execPath, [path.resolve("resources/speech/bundle-runtime.cjs")], { stdio: "inherit" });
       }
     },
@@ -151,9 +152,8 @@ const config: ForgeConfig = {
     name: "ReplayMod Reality",
     appBundleId: "com.replaymod.reality",
     asar: true,
-    extraResource: process.platform === "darwin"
-      ? [coreResource, "native/build/hdr-display", "native/build/scroll-input.node", "resources/speech", ...(process.arch === "arm64" ? ["../.tools/speech-runtime"] : [])]
-      : process.platform === "win32" ? [coreResource, "native/build/hdr-display.exe", "resources/speech", ...(process.arch === "x64" ? ["../.tools/speech-runtime"] : [])] : [coreResource],
+    extraResource: [coreResource, ...(windows || mac ? ["resources/speech"] : []),
+      ...(bundleSpeechRuntime ? ["../.tools/speech-runtime"] : [])],
     executableName: process.platform === "win32" ? "ReplayModReality" : "ReplayMod Reality",
   },
   makers: [

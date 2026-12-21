@@ -1,4 +1,5 @@
 import { sortedBound } from "./sortedBounds";
+import { decodeFootprintPaths } from "../../shared/footprintLod";
 import { geographyWasm } from "./geographyWasm";
 
 type GeographyExports = WebAssembly.Exports & {
@@ -10,10 +11,17 @@ type GeographyExports = WebAssembly.Exports & {
     minDurationMs: number, minDisplacementKm: number, minMotionConsistency: number): 0 | 1;
   flight_select_untracked(intervals: number, trackedCount: number, candidates: number, count: number, accepted: number): void;
   geo_export_slice(count: number, start: number, end: number): number;
+  geo_minimap_zoom(speed: number): number;
+  geo_sample_trail(count: number, from: number, timestamp: number, longitude: number, latitude: number,
+    zoom: number, bearing: number, center: number): number;
+  geo_compile_footprint_paths(coordinates: number, times: number, count: number, output: number): number;
   geo_clip_trail(points: number, count: number, center: number, output: number): number;
   geo_trail_start(first: number, time: number, processed: number, count: number, from: number, to: number): number;
-  geo_trail_stride(count: number): number;
   geo_trail_duration(): number;
+  geo_nearest_heading(time: number, leftTime: number, leftHeading: number, rightTime: number, rightHeading: number): number;
+  geo_calibrated_heading(time: number, yaw: number, leftTime: number, leftOffset: number, rightTime: number, rightOffset: number): number;
+  geo_transit_network_hull(points: number, count: number, output: number): number;
+  geo_transit_network_fills_viewport(points: number, count: number, width: number, height: number): number;
   geo_sample_position(lonA: number, latA: number, lonB: number, latB: number, timeA: number, timeB: number, timestamp: number): number;
   geo_sample_instruments(lonA: number, latA: number, lonB: number, latB: number, timeA: number, timeB: number,
     timestamp: number, altitudeA: number, altitudeB: number, speed: number): number;
@@ -25,9 +33,13 @@ type GeographyExports = WebAssembly.Exports & {
 };
 
 const bytes = Uint8Array.from(atob(geographyWasm), character => character.charCodeAt(0));
-let exportTimestamps: ArrayLike<number> | undefined;
+let trajectoryTimestamps: ArrayLike<number> | undefined;
+let trajectoryCoordinates: ArrayLike<number> | undefined;
 const geography = new WebAssembly.Instance(new WebAssembly.Module(bytes), {
-  trajectory: {timestamp_at: (index: number) => exportTimestamps![index >>> 0]},
+  trajectory: {
+    timestamp_at: (index: number) => trajectoryTimestamps![index >>> 0],
+    coordinate_at: (index: number) => trajectoryCoordinates![index >>> 0],
+  },
 }).exports as GeographyExports;
 
 export function haversineMetres(a: readonly number[], b: readonly number[]) {
@@ -43,7 +55,69 @@ export function directionBearing(a: readonly number[], b: readonly number[]) {
 }
 
 export const normalizeLongitudeDelta = geography.geo_longitude_delta;
+export const nearestHeadingSample = geography.geo_nearest_heading;
+export const calibratedHeading = geography.geo_calibrated_heading;
 
+
+export function compileFootprintPaths(coordinates: ArrayLike<number>, times: ArrayLike<number>) {
+  const count = Math.min(times.length, Math.floor(coordinates.length / 2));
+  if (count < 2) return [];
+  // Each output point has two columns and every path header covers at least two points.
+  const size = (count * 5 + Math.floor(count / 2)) * 8;
+  if (size > 0xffff_ffff) throw new RangeError("Footprint exceeds WebAssembly address space");
+  const pointer = geography.malloc(size) >>> 0;
+  if (!pointer) throw new RangeError("Could not allocate footprint columns");
+  const timeOffset = pointer + count * 16;
+  const outputOffset = timeOffset + count * 8;
+  try {
+    const memory = geography.memory.buffer;
+    const positions = new Float64Array(memory, pointer, count * 2);
+    const timestamps = new Float64Array(memory, timeOffset, count);
+    if (coordinates.length === positions.length) positions.set(coordinates);
+    else for (let i = 0; i < positions.length; i++) positions[i] = coordinates[i];
+    if (times.length === count) timestamps.set(times);
+    else for (let i = 0; i < count; i++) timestamps[i] = times[i];
+    const length = geography.geo_compile_footprint_paths(pointer, timeOffset, count, outputOffset);
+    return decodeFootprintPaths(new Float64Array(memory, outputOffset, length));
+  } finally {
+    geography.free(pointer);
+  }
+}
+
+export type NetworkPoint = [number, number];
+
+function withNetworkPoints<T>(points: readonly NetworkPoint[], storage: number,
+  compute: (pointer: number, result: number) => T): T {
+  const bytes = points.length * 16;
+  if (bytes * storage > 0xffff_ffff) throw new RangeError("Transit network exceeds WebAssembly address space");
+  const pointer = geography.malloc(bytes * storage) >>> 0;
+  if (!pointer) throw new RangeError("Could not allocate transit network coordinates");
+  try {
+    const input = new Float64Array(geography.memory.buffer, pointer, points.length * 2);
+    for (let i = 0; i < points.length; i++) {
+      input[i * 2] = points[i][0];
+      input[i * 2 + 1] = points[i][1];
+    }
+    return compute(pointer, pointer + bytes);
+  } finally {
+    geography.free(pointer);
+  }
+}
+
+export function networkHull(points: readonly NetworkPoint[]): NetworkPoint[] {
+  if (points.length < 2) return [...points];
+  return withNetworkPoints(points, 3, (pointer, output) => {
+    const size = geography.geo_transit_network_hull(pointer, points.length, output);
+    const boundary = new Float64Array(geography.memory.buffer, output, size * 2);
+    return Array.from({length: size}, (_, i) => [boundary[i * 2], boundary[i * 2 + 1]]);
+  });
+}
+
+export function networkFillsViewport(points: readonly NetworkPoint[], width: number, height: number): boolean {
+  if (points.length < 2) return false;
+  return withNetworkPoints(points, 1, pointer =>
+    geography.geo_transit_network_fills_viewport(pointer, points.length, width, height) === 1);
+}
 
 export function fillTrajectoryColumns(positions: Float64Array, distances: Float64Array, headings: Float32Array) {
   const length = distances.length;
@@ -125,7 +199,34 @@ export function sampleInstruments(coordinates: ArrayLike<number>, timestamps: Ar
 export interface TrailPoint {x: number; y: number; time: number}
 
 export const MINIMAP_TRAIL_MILLISECONDS = geography.geo_trail_duration();
-export const trailStride = geography.geo_trail_stride;
+
+export const minimapZoom = geography.geo_minimap_zoom;
+
+export function minimapTrailPoints(dataset: {
+  timelineCoordinates: ArrayLike<number>;
+  timelineTimestamps: ArrayLike<number>;
+  processedMotion?: Parameters<typeof trailStart>[2];
+}, timestamp: number, longitude: number, latitude: number,
+  projection?: {zoom: number; bearing: number; size: number}): TrailPoint[] {
+  const {timelineCoordinates, timelineTimestamps, processedMotion} = dataset;
+  const count = Math.min(timelineTimestamps.length, Math.floor(timelineCoordinates.length / 2));
+  if (!count) return [];
+  const from = trailStart(timelineTimestamps[0], timestamp, processedMotion);
+  const previousTimestamps = trajectoryTimestamps;
+  const previousCoordinates = trajectoryCoordinates;
+  trajectoryTimestamps = timelineTimestamps;
+  trajectoryCoordinates = timelineCoordinates;
+  try {
+    const pointer = geography.geo_sample_trail(count, from, timestamp, longitude, latitude,
+      projection?.zoom ?? 0, projection?.bearing ?? 0, (projection?.size ?? 0) / 2);
+    const [length] = new Float64Array(geography.memory.buffer, pointer, 1);
+    const values = new Float64Array(geography.memory.buffer, pointer + 8, length * 3);
+    return Array.from({length}, (_, i) => ({x: values[i * 3], y: values[i * 3 + 1], time: values[i * 3 + 2]}));
+  } finally {
+    trajectoryTimestamps = previousTimestamps;
+    trajectoryCoordinates = previousCoordinates;
+  }
+}
 
 export function clipTrail(points: readonly TrailPoint[], size: number) {
   const segments: [TrailPoint, TrailPoint][] = [];
@@ -233,13 +334,13 @@ export function selectUntrackedFlights(tracked: readonly {startTime: number; end
 export function exportSliceBounds(times: ArrayLike<number>, start: number, end: number): [number, number] {
   if (times.length > 0xffff_ffff) throw new RangeError("Export timestamps exceed WebAssembly address space");
   // The native binary search reads only the timestamps it compares.
-  const previous = exportTimestamps;
-  exportTimestamps = times;
+  const previous = trajectoryTimestamps;
+  trajectoryTimestamps = times;
   try {
     const result = geography.geo_export_slice(times.length, start, end);
     const view = new Float64Array(geography.memory.buffer, result, 2);
     return [view[0], view[1]];
   } finally {
-    exportTimestamps = previous;
+    trajectoryTimestamps = previous;
   }
 }

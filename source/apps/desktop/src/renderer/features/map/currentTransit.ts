@@ -1,5 +1,5 @@
 import type { Map as GLMap } from "maplibre-gl";
-import { networkHull, networkFillsViewport, type NetworkPoint } from "./transitNetworkScale";
+import { networkHull, networkFillsViewport, type NetworkPoint } from "../../shared/geography";
 import { currentTransitStationPoints, operationalTransit } from "./currentTransitStations";
 import type { TransitFeature } from "./transitStations";
 

@@ -17,33 +17,6 @@ export const DEFAULT_FLIGHT_THRESHOLD_METERS = 100;
  * 连续点串直接当航班。
  */
 export const DEFAULT_TRIP_BRIDGE_GAP_MS = 30 * 60 * 1000;
-export const DEFAULT_CRUISE_BRIDGE_GAP_MS = 90 * 60 * 1000;
-
-export interface FlightSample {
-  /** 时间线索引，与 PointDataset.timeline* 数组对齐。 */
-  readonly index: number;
-  readonly coordinate: MapCoordinate;
-  readonly timestamp: number;
-  /** 打点（GPS）海拔，NaN 表示原始数据缺失。 */
-  readonly altitude: number;
-  /** DEM 地面海拔，NaN 表示采样缺失。 */
-  readonly groundElevation: number;
-  /** altitude - groundElevation，任一缺失时为 NaN。 */
-  readonly heightAboveGround: number;
-  /** 两侧海拔均有效、可以判定。 */
-  readonly resolvable: boolean;
-  /** 可判定且离地高度严格大于阈值。 */
-  readonly flying: boolean;
-}
-
-export interface FlightSegment {
-  readonly startIndex: number;
-  readonly endIndex: number;
-  readonly startTime: number;
-  readonly endTime: number;
-  readonly pointCount: number;
-  readonly maxHeightAboveGround: number;
-}
 
 /**
  * 一趟独立飞行：飞行点按时间间隙聚类的结果（允许中间穿插不可判定点或
@@ -88,16 +61,6 @@ interface FlightCounts {
   readonly peakHeightAboveGround: number;
 }
 
-export interface FlightDetectionResult extends FlightCounts {
-  /** 与时间线逐点对齐的识别结果。 */
-  readonly samples: readonly FlightSample[];
-  readonly flyingIndexes: readonly number[];
-  /** 连续飞行点合并出的原始区段，孤立高点也单独成段（未做时间桥接）。 */
-  readonly segments: readonly FlightSegment[];
-  /** 飞行点按时间间隙聚类出的一趟趟独立飞行（桥接巡航断档）。 */
-  readonly trips: readonly FlightTrip[];
-}
-
 export interface FlightSummary extends FlightCounts {
   readonly trips: readonly (FlightTrip & {readonly leg: FlightLeg})[];
   readonly untrackedLegs: readonly FlightLeg[];
@@ -107,52 +70,6 @@ export const EMPTY_FLIGHT_SUMMARY: FlightSummary = {
   thresholdMeters: DEFAULT_FLIGHT_THRESHOLD_METERS, totalCount: 0, resolvableCount: 0, flyingCount: 0,
   peakHeightAboveGround: NaN, trips: [], untrackedLegs: [],
 };
-
-const HEADER_BYTES = 6 * 8;
-const SAMPLE_BYTES = 2 * 8;
-const SEGMENT_BYTES = 6 * 8;
-const TRIP_BYTES = 10 * 8;
-
-export function unpackFlightDetection(output: Uint8Array, coordinates: Float64Array, times: Float64Array,
-    altitudes: Float64Array, ground: Float64Array | undefined, threshold: number): FlightDetectionResult {
-  const frame = new DataView(output.buffer, output.byteOffset, output.byteLength);
-  const count = times.length;
-  if (output.byteLength < HEADER_BYTES || frame.getFloat64(0, true) !== 1 || frame.getFloat64(8, true) !== count) {
-    throw new Error("Invalid native flight detection header");
-  }
-  const resolvableCount = frame.getFloat64(16, true), peakHeightAboveGround = frame.getFloat64(24, true);
-  const segmentCount = frame.getFloat64(32, true), tripCount = frame.getFloat64(40, true);
-  if (![resolvableCount, segmentCount, tripCount].every(value => Number.isSafeInteger(value) && value >= 0 && value <= count) ||
-      output.byteLength !== HEADER_BYTES + count * SAMPLE_BYTES + segmentCount * SEGMENT_BYTES + tripCount * TRIP_BYTES) {
-    throw new Error("Invalid native flight detection response size");
-  }
-  let offset = HEADER_BYTES;
-  const read = () => {
-    const value = frame.getFloat64(offset, true);
-    offset += 8;
-    return value;
-  };
-  const flyingIndexes: number[] = [];
-  const samples: FlightSample[] = Array.from({length: count}, (_, index) => {
-    const heightAboveGround = read(), flags = read();
-    if (flags !== 0 && flags !== 1 && flags !== 2) throw new Error("Invalid native flight sample");
-    if (flags === 2) flyingIndexes.push(index);
-    return { index, coordinate: [coordinates[index * 2], coordinates[index * 2 + 1]],
-      timestamp: times[index], altitude: altitudes[index], groundElevation: ground?.[index] ?? altitudes[index] - heightAboveGround,
-      heightAboveGround, resolvable: flags !== 0, flying: flags === 2 };
-  });
-  const segments: FlightSegment[] = Array.from({length: segmentCount}, () => ({
-    startIndex: read(), endIndex: read(), startTime: read(), endTime: read(), pointCount: read(), maxHeightAboveGround: read(),
-  }));
-  const trips: FlightTrip[] = Array.from({length: tripCount}, () => ({
-    startIndex: read(), endIndex: read(), startTime: read(), endTime: read(), flyingPointCount: read(),
-    maxHeightAboveGround: read(), p90HeightAboveGround: read(), cruisePointCount: read(), displacementKm: read(),
-    motionConsistency: read(),
-  }));
-  return { thresholdMeters: threshold, totalCount: count, resolvableCount, peakHeightAboveGround,
-    flyingCount: flyingIndexes.length, flyingIndexes, samples, segments, trips };
-}
-
 
 /** Airport matching inputs and screening summaries shared by both IPC paths. */
 export function unpackFlightSummary(output: Uint8Array, thresholdMeters: number): FlightSummary {

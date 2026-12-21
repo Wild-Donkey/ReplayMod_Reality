@@ -32,13 +32,13 @@ async function startTerrainFixture() {
 // Runs in the sandboxed renderer without a preload bridge or native subprocess.
 function terrainWorkerFixture() {
   const worker = new Worker('/terrain-worker.js', {type: 'module'});
-  return async (query, profile) => await new Promise((resolve, reject) => {
+  return async query => await new Promise((resolve, reject) => {
     worker.onmessage = ({data}) => {
       if (data.error) reject(new Error(data.error));
-      else resolve(profile ? {tile: data.result, stages: data.stages} : data.result);
+      else resolve(data.result);
     };
     worker.onerror = reject;
-    worker.postMessage({query, profile});
+    worker.postMessage({query});
   });
 }
 

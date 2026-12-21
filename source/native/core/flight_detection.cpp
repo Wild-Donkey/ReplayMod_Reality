@@ -27,7 +27,6 @@ struct Sample {
     bool flying = false;
 };
 
-using Segment = std::array<double, 6>;
 using Trip = std::array<double, 10>;
 
 using binary_columns::read;
@@ -94,20 +93,13 @@ std::vector<Trip> cluster(const std::vector<Sample>& samples, const std::vector<
     return trips;
 }
 template<class ReadSample>
-bool detect(std::ostream& output, std::size_t count, double threshold, double bridge, ReadSample read_sample, bool compact = false) {
+bool detect(std::ostream& output, std::size_t count, double threshold, double bridge, ReadSample read_sample) {
     std::vector<Sample> samples;
     samples.reserve(static_cast<std::size_t>(count));
     std::vector<std::size_t> flying, grounded;
-    std::vector<Segment> segments;
     std::vector<std::array<double, 7>> gaps;
-    std::size_t resolved = 0, segment_start = 0;
-    auto peak = missing_height, segment_peak = missing_height;
-    const auto close_segment = [&](std::size_t end) {
-        if (std::isnan(segment_peak)) return;
-        segments.push_back({double(segment_start), double(end), samples[segment_start].time,
-                            samples[end].time, double(end - segment_start + 1), segment_peak});
-        segment_peak = missing_height;
-    };
+    std::size_t resolved = 0;
+    auto peak = missing_height;
 
     for (std::size_t index = 0; index < count; ++index) {
         const auto sample_value = read_sample(index);
@@ -121,7 +113,7 @@ bool detect(std::ostream& output, std::size_t count, double threshold, double br
             sample.flying = sample.height > threshold;
         }
         if (!sample.flying) {
-            if (compact && std::isfinite(sample.height)) {
+            if (std::isfinite(sample.height)) {
                 grounded.push_back(index);
                 if (index && grounded.size() > 1 && grounded[grounded.size() - 2] == index - 1) {
                     const auto& before = samples[index - 1];
@@ -135,52 +127,38 @@ bool detect(std::ostream& output, std::size_t count, double threshold, double br
                     }
                 }
             }
-            close_segment(index - 1);
             continue;
         }
         flying.push_back(index);
-        if (index && sample.time - samples[index - 1].time > bridge) close_segment(index - 1);
-        if (std::isnan(segment_peak)) segment_start = index;
-        segment_peak = std::isnan(segment_peak) ? sample.height : std::max(segment_peak, sample.height);
     }
-    if (!samples.empty()) close_segment(samples.size() - 1);
     const auto trips = cluster(samples, flying, bridge);
-    if (compact) {
-        write(output, std::array<double, 7>{2, double(count), double(resolved), peak,
-            double(gaps.size()), double(trips.size()), double(flying.size())});
-        for (const auto& trip : trips) {
-            const auto first = static_cast<std::size_t>(trip[0]);
-            const auto last = static_cast<std::size_t>(trip[1]);
-            const auto left = std::lower_bound(grounded.begin(), grounded.end(), first);
-            const auto right = std::upper_bound(grounded.begin(), grounded.end(), last);
-            const auto& before = samples[left == grounded.begin() ? first : *(left - 1)];
-            const auto& after = samples[right == grounded.end() ? last : *right];
-            write(output, trip);
-            write(output, std::array<double, 7>{before.time, before.lon, before.lat, after.time, after.lon, after.lat,
-                distance_km(before, after)});
-        }
-        for (const auto& gap : gaps) write(output, gap);
-        return bool(output);
+    write(output, std::array<double, 7>{2, double(count), double(resolved), peak,
+        double(gaps.size()), double(trips.size()), double(flying.size())});
+    for (const auto& trip : trips) {
+        const auto first = static_cast<std::size_t>(trip[0]);
+        const auto last = static_cast<std::size_t>(trip[1]);
+        const auto left = std::lower_bound(grounded.begin(), grounded.end(), first);
+        const auto right = std::upper_bound(grounded.begin(), grounded.end(), last);
+        const auto& before = samples[left == grounded.begin() ? first : *(left - 1)];
+        const auto& after = samples[right == grounded.end() ? last : *right];
+        write(output, trip);
+        write(output, std::array<double, 7>{before.time, before.lon, before.lat, after.time, after.lon, after.lat,
+            distance_km(before, after)});
     }
-    write(output, std::array<double, 6>{1, double(count), double(resolved), peak, double(segments.size()), double(trips.size())});
-    for (const auto& sample : samples) {
-        write(output, std::array<double, 2>{sample.height, sample.flying ? 2. : std::isfinite(sample.height) ? 1. : 0.});
-    }
-    for (const auto& segment : segments) write(output, segment);
-    for (const auto& trip : trips) write(output, trip);
+    for (const auto& gap : gaps) write(output, gap);
     return bool(output);
 }
 } // namespace
 
 bool detect_dataset_flights(const LocationColumns& timeline, std::size_t offset, const double* ground, std::size_t count,
-                            double threshold, std::ostream& output, bool compact) {
+                            double threshold, std::ostream& output) {
     if (offset > timeline.timestamps.size() || count != timeline.timestamps.size() - offset ||
         !std::isfinite(threshold) || threshold < 0) return false;
     return detect(output, count, threshold, default_bridge, [&](std::size_t index) -> std::optional<Sample> {
         const auto row = offset + index;
         return Sample{timeline.coordinates[row * 2], timeline.coordinates[row * 2 + 1],
                       timeline.timestamps[row], timeline.altitudes[row], ground[index]};
-    }, compact);
+    });
 }
 
 int detect_flights_stream() {
@@ -191,14 +169,14 @@ int detect_flights_stream() {
     std::array<double, 4> header;
     if (!read(std::cin, header)) return 2;
     const auto [version, count, threshold, bridge] = header;
-    if ((version != 1 && version != 2) || !(count >= 0 && count <= 20'000'000 && count == std::floor(count)) ||
+    if (version != 2 || !(count >= 0 && count <= 20'000'000 && count == std::floor(count)) ||
         !std::isfinite(threshold) || threshold < 0 || !std::isfinite(bridge) || bridge < 0) return 2;
 
     const auto ok = detect(std::cout, static_cast<std::size_t>(count), threshold, bridge, [](std::size_t) -> std::optional<Sample> {
         std::array<double, 5> row;
         if (!read(std::cin, row)) return {};
         return Sample{row[0], row[1], row[2], row[3], row[4]};
-    }, version == 2);
+    });
     if (!ok || std::cin.peek() != std::char_traits<char>::eof()) return 2;
     return std::cout.flush() ? 0 : 1;
 }

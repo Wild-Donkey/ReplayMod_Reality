@@ -4,33 +4,8 @@ import {FOOTPRINT_RGB} from "./FootprintColor";
 // through arctan towards 1 without a hard saturation plateau. k is derived from
 // the single-coverage baseline: k = 1 / tan(0.20 · π/2).
 const SINGLE_COVERAGE_INTENSITY = 0.20;
-export const FOOTPRINT_ARCTAN_K = 1 / Math.tan((SINGLE_COVERAGE_INTENSITY * Math.PI) / 2);
-// Exposure compresses additional overlap, preserving one traversal and its
-// antialiased edges. Multiplying all coverage by exposure erased sparse routes.
-export const footprintIntensity = (count: number, exposure = 0) => {
-  const coverage = Math.max(0, count);
-  const scale = 2 ** Math.min(0, exposure);
-  const exposed = Math.min(coverage, 1) + Math.max(coverage - 1, 0) * scale;
-  return (2 / Math.PI) * Math.atan(exposed / FOOTPRINT_ARCTAN_K);
-};
-const FOOTPRINT_MINT = FOOTPRINT_RGB.map(channel => channel / 255);
+const FOOTPRINT_ARCTAN_K = 1 / Math.tan((SINGLE_COVERAGE_INTENSITY * Math.PI) / 2);
 const WHITE_START = 0.72;
-const smoothStep = (edge0: number, edge1: number, value: number) => {
-  const t = Math.min(1, Math.max(0, (value - edge0) / (edge1 - edge0)));
-  return t * t * (3 - 2 * t);
-};
-// Premultiplied RGB plus alpha, matching the composite shader exactly. Heavy
-// overlap desaturates the mint tint towards pure white instead of plateauing.
-export const footprintTone = (count: number, exposure = 0) => {
-  const intensity = footprintIntensity(count, exposure);
-  const whiteMix = smoothStep(WHITE_START, 1, intensity);
-  return {
-    r: (FOOTPRINT_MINT[0] + (1 - FOOTPRINT_MINT[0]) * whiteMix) * intensity,
-    g: (FOOTPRINT_MINT[1] + (1 - FOOTPRINT_MINT[1]) * whiteMix) * intensity,
-    b: (FOOTPRINT_MINT[2] + (1 - FOOTPRINT_MINT[2]) * whiteMix) * intensity,
-    a: intensity,
-  };
-};
 // Empty map pixels do not steer metering. Preserve isolated-point brightness
 // and keep the bright one percent near four effective overlaps.
 export function footprintExposure(samples: Float32Array): number {

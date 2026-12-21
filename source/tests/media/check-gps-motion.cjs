@@ -1,12 +1,11 @@
-const fs=require('node:fs'),ts=require('typescript'),assert=require('node:assert/strict');
-function load(file){const exports={};new Function('exports','require',ts.transpileModule(fs.readFileSync(file,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText)(exports,id=>id.startsWith('.')?load(require('node:path').join(require('node:path').dirname(file),id+'.ts')):require(id));return exports;}
+const assert=require('node:assert/strict');
 require('../load-typescript.cjs');
 const {buildCore}=require('../../scripts/native/build-core.cjs');
 const {processNativeTrajectoryColumns}=require('../../apps/desktop/src/main/nativeTrajectoryColumns.ts');
 const {NativeTimelineMetrics}=require('../../apps/desktop/src/main/nativeTimelineMetrics.ts');
 const {withProcessedTrajectory,motionInputPoints}=require('../../apps/desktop/src/renderer/features/timeline/processedTrajectory.ts');
-const {alignedMediaStart,splitAlignmentOffset,validAlignmentOffset}=load('apps/desktop/src/shared/mediaAlignment.ts');
-const {packMotionGpsResult,unpackMotionGpsResult}=load('apps/desktop/src/shared/motionGpsWire.ts');
+const {alignedMediaStart,splitAlignmentOffset,validAlignmentOffset}=require('../../apps/desktop/src/shared/mediaAlignment.ts');
+const {packMotionGpsResult,unpackMotionGpsResult}=require('../../apps/desktop/src/shared/motionGpsWire.ts');
 const R=6371000,rad=Math.PI/180,base=1800000000,v=10,w=.2;
 const point=t=>({timeSeconds:base+t,longitude:116+v/w*(1-Math.cos(w*t))/(R*Math.cos(40*rad))/rad,latitude:40+v/w*Math.sin(w*t)/R/rad});
 function fixture(start, end, first = start, last = end) {
@@ -78,7 +77,7 @@ async function checkTrajectory() {
 }
 
 async function checkLatestJobQueue() {
-  const {LatestJobQueue}=load('apps/desktop/src/main/latestJobQueue.ts');
+  const {LatestJobQueue}=require('../../apps/desktop/src/main/latestJobQueue.ts');
   const started=[],published=[],failures=[],release=new Map(),signals=new Map();
   const queue=new LatestJobQueue(async (job,isCurrent,signal)=>{
     started.push(job);

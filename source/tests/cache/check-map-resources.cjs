@@ -3,7 +3,6 @@ const path = require('node:path');
 const os = require('node:os');
 const vm = require('node:vm');
 const {createHash} = require('node:crypto');
-const {performance} = require('node:perf_hooks');
 const ts = require('typescript');
 const assert = require('node:assert/strict');
 
@@ -292,31 +291,6 @@ async function checkFlightTerrainFile() {
   }
 }
 
-async function benchmarkReuse() {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'replay-map-resource-bench-'));
-  try {
-    const disk = new ResourceCache(directory, 16 * 1024 * 1024, async () => {});
-    const urls = Array.from({length: 128}, (_, index) => url('bench-' + index));
-    for (const address of urls) await disk.write('maps', key(address), {at: Date.now(), data: new Uint8Array(64 * 1024)});
-    let reads = 0;
-    const resources = new MapResources({
-      readMapTile: tile => {reads++; return disk.readMapTile(tile);},
-      write: (...args) => disk.write(...args),
-    }, async () => {throw Error('Warm cache must not download');});
-    await Promise.all(urls.map(address => resources.load(address)));
-    const repeated = [...urls, ...urls, ...urls];
-    const before = performance.now();
-    await Promise.all(repeated.map(address => disk.readMapTile(key(address))));
-    const diskMs = performance.now() - before;
-    const warm = performance.now();
-    await Promise.all(repeated.map(address => resources.load(address)));
-    const memoryMs = performance.now() - warm;
-    assert.equal(reads, urls.length);
-    console.log('Warm tile reuse benchmark (384 requests, 64 KiB each):', {diskMs: +diskMs.toFixed(1), memoryMs: +memoryMs.toFixed(1), repeatedDiskReads: 0});
-    await disk.drain();
-  } finally {fs.rmSync(directory, {recursive: true, force: true});}
-}
-
 (async () => {
   await checkSharing();
   await checkAstronomyAtlas();
@@ -326,6 +300,5 @@ async function benchmarkReuse() {
   await checkSlowDownloadTiming();
   await checkDiskIndexIsolation();
   await checkFlightTerrainFile();
-  await benchmarkReuse();
   console.log('Map resources passed: memory reuse, shared consumers, active/queued cancellation, provider isolation, stale refresh, nonblocking writes and bounded LRU.');
 })().catch(error => {console.error(error); process.exitCode = 1;});

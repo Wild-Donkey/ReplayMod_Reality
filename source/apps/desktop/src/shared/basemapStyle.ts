@@ -1,5 +1,7 @@
 import type { ExpressionSpecification, LayerSpecification, Map } from "maplibre-gl";
 
+export const publicBasemapStyle = (key: string) => `https://api.maptiler.com/maps/dataviz-dark/style.json?key=${encodeURIComponent(key)}`;
+
 // Public cartography is achromatic. Colour is reserved for user-owned data.
 export const BUILDING_HEIGHT_SCALE = 10;
 export const BUILDING_OPACITY_STOPS = [
@@ -11,21 +13,12 @@ export const ROAD_OPACITY_SCALE = 0.36;
 type RoadLevel = 1 | 2 | 3 | 4 | 5;
 
 // L1–L3 share a gray value; widths carry their hierarchy. L3–L5 step down in brightness.
-const ROAD_APPEARANCE: Record<RoadLevel, {opacity: number; width: number; compositeColor: string}> = {
-  1: {opacity: 0.65, width: 7.0, compositeColor: "#b8b8b8"},
-  2: {opacity: 0.65, width: 5.0, compositeColor: "#b8b8b8"},
-  3: {opacity: 0.65, width: 2.6, compositeColor: "#b8b8b8"},
-  4: {opacity: 0.40, width: 1.2, compositeColor: "#858585"},
-  5: {opacity: 0.22, width: 0.55, compositeColor: "#5c5c5c"},
-};
-
-const roadLevel = (layer: LayerSpecification): RoadLevel => {
-  const name = `${layer.id} ${"source-layer" in layer ? layer["source-layer"] ?? "" : ""}`.toLowerCase();
-  if (/motorway|freeway|trunk|highway|expressway/.test(name)) return 1;
-  if (/primary|major|arterial/.test(name)) return 2;
-  if (/secondary|tertiary/.test(name)) return 3;
-  if (/minor|residential|street|service|living/.test(name)) return 4;
-  return 5;
+const ROAD_APPEARANCE: Record<RoadLevel, {width: number; compositeColor: string}> = {
+  1: {width: 7.0, compositeColor: "#b8b8b8"},
+  2: {width: 5.0, compositeColor: "#b8b8b8"},
+  3: {width: 2.6, compositeColor: "#b8b8b8"},
+  4: {width: 1.2, compositeColor: "#858585"},
+  5: {width: 0.55, compositeColor: "#5c5c5c"},
 };
 
 export const isRoadLayer = (layer: LayerSpecification) => {
@@ -46,20 +39,6 @@ const zoomWidth = (width: number): ExpressionSpecification => [
   18, width,
   22, width * 1.55,
 ];
-
-export function styleRoadLayers(map: Map, composite = false) {
-  for (const layer of map.getStyle().layers ?? []) {
-    if (!isRoadLayer(layer)) continue;
-    const level = roadLevel(layer);
-    const appearance = ROAD_APPEARANCE[level];
-    const tunnel = /tunnel/i.test(layer.id);
-    const bridge = /bridge/i.test(layer.id);
-    map.setPaintProperty(layer.id, "line-color", composite ? appearance.compositeColor : "#ffffff");
-    map.setPaintProperty(layer.id, "line-opacity", composite ? 1 : Math.max(0.04, appearance.opacity * ROAD_OPACITY_SCALE * (tunnel ? 0.55 : bridge ? 1.08 : 1)));
-    map.setPaintProperty(layer.id, "line-width", zoomWidth(appearance.width));
-    map.setPaintProperty(layer.id, "line-dasharray", null);
-  }
-}
 
 // Draw directly from the transportation source instead of restyling provider
 // line layers. Provider styles also contain road-area outlines, casings and
@@ -97,12 +76,6 @@ export function compositeRoadLayers(layers: readonly LayerSpecification[], opaci
       },
     } satisfies LayerSpecification;
   });
-}
-
-export function addCompositeRoadLayers(map: Map) {
-  const layers = compositeRoadLayers(map.getStyle().layers ?? []);
-  for (const layer of layers) map.addLayer(layer);
-  return layers.length > 0;
 }
 
 export function hideRoadLayers(map: Map) {

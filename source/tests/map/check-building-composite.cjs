@@ -9,7 +9,7 @@ const ts = require('typescript');
 const userData = app.commandLine.hasSwitch('user-data-dir') ? null : fs.mkdtempSync(path.join(os.tmpdir(), 'replay-building-test-'));
 if (userData) app.setPath('userData', userData);
 const root = path.resolve(__dirname, '../../apps/desktop/src/renderer/features/map');
-const sources = Object.fromEntries(['BuildingHeightOverlay', 'BuildingRasterTiles', 'buildingRasterData', 'basemapStyle', 'nearestMapPoint'].map(name => [name,
+const sources = Object.fromEntries(['BuildingHeightOverlay', 'BuildingRasterTiles', 'buildingRasterData', 'basemapStyle'].map(name => [name,
   ts.transpileModule(fs.readFileSync(path.join(root, name === 'basemapStyle' ? '../../../shared/basemapStyle.ts' : name + '.ts'), 'utf8'), {
     compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true},
   }).outputText.replace('import.meta.url', 'location.href'),
@@ -17,7 +17,6 @@ const sources = Object.fromEntries(['BuildingHeightOverlay', 'BuildingRasterTile
 
 sources['../../../shared/basemapStyle'] = sources.basemapStyle;
 
-sources['../../shared/geography'] = ts.transpileModule(fs.readFileSync(path.resolve(root, '../../shared/geography.ts'), 'utf8'), {compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022}}).outputText;
 
 sources['../../render-engine/MapFrameBarrier'] = ts.transpileModule(fs.readFileSync(path.resolve(root, '../../render-engine/MapFrameBarrier.ts'), 'utf8'), {compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022}}).outputText;
 
@@ -87,7 +86,6 @@ app.whenReady().then(async () => {
         return exports;
       }
       const {BuildingHeightOverlay} = load('BuildingHeightOverlay');
-      const {findNearestMapPoint} = load('nearestMapPoint');
       const tiles = ${JSON.stringify(tiles)};
       const requested = new Set();
       const batches = [];
@@ -213,7 +211,6 @@ app.whenReady().then(async () => {
       reopened.dispose();
       map.jumpTo({center:[180.01,30],zoom:14,bearing:47,pitch:45});
       const hitPoint=map.project([180.01,30]);
-      const nearest=findNearestMapPoint(map,{x:hitPoint.x+6,y:hitPoint.y-5},{footprintCoordinates:[-179.99,30],footprintTimestamps:[1000],photoCoordinates:[],photoTimestamps:[]});
       map.addSource('annotation-pick-fixture',{type:'geojson',data:{type:'Feature',properties:{id:'sample-route'},geometry:{type:'LineString',coordinates:[[180.009,30],[180.011,30]]}}});
       map.addLayer({id:'annotation-pick-fixture',type:'line',source:'annotation-pick-fixture',paint:{'line-width':3,'line-opacity':0}});
       const annotationAtPointer=()=>map.queryRenderedFeatures([[hitPoint.x-5,hitPoint.y-5],[hitPoint.x+5,hitPoint.y+5]],{layers:['annotation-pick-fixture']})[0]?.properties?.id;
@@ -223,8 +220,9 @@ app.whenReady().then(async () => {
       }
       const annotation=annotationAtPointer();
       map.remove();
-      return {current, intermediate, coarse, cached, rasterMode, rasterMoved, noSynchronousMask, far, farCameraHeld, returned, hidden, restored, withoutCache, vectorMode, disposed, reopenedOffline, nearest, annotation, tiny};
-    })()`);
+      return {current, intermediate, coarse, cached, rasterMode, rasterMoved, noSynchronousMask, far, farCameraHeld, returned, hidden, restored, withoutCache, vectorMode, disposed, reopenedOffline, annotation, tiny};
+    })().catch(error => ({error: error?.stack || String(error)}))`);
+    if (result.error) throw new Error(result.error);
     assert(Math.abs(result.current[0] - 18) <= 1, 'original opacity for a low building');
     assert(Math.abs(result.current[3] - 87) <= 1, 'original opacity for a tall building');
     assert.equal(result.current[4], 0, 'background stays transparent');
@@ -251,7 +249,6 @@ app.whenReady().then(async () => {
     assert.deepEqual(result.withoutCache, result.current, 'the active provider footprints render with no memory budget');
     assert.deepEqual(result.disposed, result.hidden);
     assert.deepEqual(result.reopenedOffline, result.cached, 'saved footprints restore without provider tiles');
-    assert.deepEqual(result.nearest,{timestamp:1000,coordinate:[-179.99,30]},'CPU picker hits the repeated world on a pitched and rotated map');
     assert.equal(result.annotation,'sample-route','MapLibre can still pick an annotation when the visible Deck layer owns drawing');
     console.log('Building composite passed:', result);
   } finally {

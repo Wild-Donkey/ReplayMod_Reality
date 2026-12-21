@@ -3,6 +3,7 @@
 #include "core/geography.h"
 
 #include "core/map_rotation.h"
+#include "core/media_heading.h"
 #include "core/minimap_trail_geometry.h"
 #include <algorithm>
 #include <array>
@@ -33,15 +34,13 @@ public:
     double bearing(double timestamp, double fallback) const {
         if (yaw.empty() || anchors.empty()) return fallback;
         const double time = timestamp - start;
-        auto [a, b] = bracket(yaw, time);
-        if (std::abs(a->time - time) > std::abs(b->time - time)) std::swap(a, b);
-        const auto valid = [&](const Sample& sample) { return sample.value && std::abs(sample.time - time) <= 250.; };
-        if (!valid(*a)) a = b;
-        if (!valid(*a)) return fallback;
+        const auto [a, b] = bracket(yaw, time);
+        const double missing = std::numeric_limits<double>::quiet_NaN();
+        const auto heading = media_heading::nearest(time, a->time, a->value.value_or(missing),
+                                                    b->time, b->value.value_or(missing));
+        if (!std::isfinite(heading)) return fallback;
         const auto [left, right] = bracket(anchors, time);
-        const auto fraction = geography::position_fraction(left->time, right->time, time);
-        const double angle = *a->value + *left->value + fraction * (*right->value - *left->value);
-        return std::fmod(std::fmod(angle, 360.) + 360., 360.);
+        return media_heading::calibrated(time, heading, left->time, *left->value, right->time, *right->value);
     }
 
 private:
@@ -109,10 +108,7 @@ public:
             [](const TrailPoint& point, double value) { return point.time < value; });
         const auto right = std::min(bound, std::prev(timeline.end()));
         const auto left = right == timeline.begin() ? right : std::prev(right);
-        double position[2];
-        const auto fraction = geography::position_fraction(left->time, right->time, time);
-        geography::interpolate_position(left->x, left->y, right->x, right->y, fraction, position);
-        return {position[0], position[1], time};
+        return minimap_trail::interpolate(*left, *right, time);
     }
 
     std::array<double, 3> metrics(double time, const std::vector<double>& altitudes) const {
@@ -142,32 +138,17 @@ public:
         if (timeline.empty()) return;
         const double start = minimap_trail::start(timeline.front().time, timestamp, processed.data(),
                                                    processed.size(), processed_bounds[0], processed_bounds[1]);
-        const auto bound = [&](double time) {
-            return std::lower_bound(timeline.begin(), timeline.end(), time, [](const auto& point, double value) { return point.time < value; });
-        };
-        const auto first = bound(start), last = bound(timestamp);
-        const TrailPoint head = position(start);
-
-        constexpr double radians = .017453292519943295;
-        const double center_y = geography::mercator_northing(center_lat), scale = 512. * std::exp2(zoom) / (360. * radians);
-        const double cosine = std::cos(bearing * radians), sine = std::sin(bearing * radians);
-        const auto project = [&](TrailPoint p) {
-            const double x = std::remainder(p.x - center_lon, 360.) * radians * scale;
-            const double y = (center_y - geography::mercator_northing(p.y)) * scale;
-            return TrailPoint{x * cosine + y * sine, y * cosine - x * sine, p.time};
-        };
-        auto previous = project(head);
-        const auto add = [&](TrailPoint point) {
-            const auto current = project(point);
-            TrailSegment segment;
-            if (minimap_trail::clip(previous, current, 0., 180., false, segment)) segments.push_back(segment);
-            previous = current;
-        };
-        const auto step = static_cast<std::ptrdiff_t>(minimap_trail::stride(last - first));
-        for (auto index = first - timeline.begin(); index < last - timeline.begin(); index += step) {
-            if (timeline[index].time > start) add(timeline[index]);
-        }
-        add({longitude, latitude, timestamp});
+        const auto project = minimap_trail::projector(center_lon, center_lat, zoom, bearing);
+        std::optional<TrailPoint> previous;
+        minimap_trail::sample(timeline.size(), start, {longitude, latitude, timestamp},
+            [this](std::size_t i) { return timeline[i].time; },
+            [this](std::size_t i) { return timeline[i]; },
+            [&](TrailPoint point) {
+                const auto current = project(point);
+                TrailSegment segment;
+                if (previous && minimap_trail::clip(*previous, current, 0., 180., false, segment)) segments.push_back(segment);
+                previous = current;
+            });
     }
 
 private:

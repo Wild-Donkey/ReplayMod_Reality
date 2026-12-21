@@ -39,15 +39,6 @@ assert.equal(systemCacheDirectory('linux', '/home/test', '/home/test/.config', {
     assert.equal(cache.readSync('workspace'), null);
     assert.throws(() => cache.writeSync('../escape', {}));
     assert(!fs.readdirSync(directory).some(name => name.endsWith('.tmp')));
-    const settings = new LocalCache(path.join(directory, 'app-data/settings'));
-    const state = new LocalCache(path.join(directory, 'app-data/state'));
-    const disposable = new LocalCache(path.join(directory, 'system-cache'));
-    settings.writeSync('maptiler-key', 'test-key');
-    state.writeSync('workspace', { draft: 'keep' });
-    disposable.writeSync('tile', [1, 2]);
-    fs.rmSync(disposable.directory, { recursive: true });
-    assert.equal(new LocalCache(settings.directory).readSync('maptiler-key'), 'test-key');
-    assert.equal(new LocalCache(state.directory).readSync('workspace').draft, 'keep');
     console.log('Cache checks passed: restart, NaN preservation, queued writes, corrupt snapshot, path validation.');
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

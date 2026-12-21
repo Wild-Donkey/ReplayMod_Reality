@@ -140,11 +140,11 @@ export class GpuOverlayWindow {
   }
 }
 
-export function createGpuOverlaySurface(width: number, rowHeight: number, requested: 1 | 2 | 4, allowFallback: boolean) {
+export function createGpuOverlaySurface(width: number, rowHeight: number, requested: 1 | 2 | 4) {
   let textureRows = requested;
   for (;;) {
     const surface = new GpuOverlayWindow(width, rowHeight * textureRows);
-    if (textureRows === 1 || !allowFallback) return {surface, textureRows};
+    if (textureRows === 1) return {surface, textureRows};
     const [actualWidth, actualHeight] = surface.window.getContentSize();
     if (actualWidth === width && actualHeight === rowHeight * textureRows) return {surface, textureRows};
     surface.close();

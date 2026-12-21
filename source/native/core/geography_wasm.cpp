@@ -1,6 +1,9 @@
 #include "geography.h"
+#include "footprint_geometry.h"
+#include "media_heading.h"
 #include "minimap_trail_geometry.h"
 #include "trajectory_range.h"
+#include "transit_network_geometry.h"
 
 #include <cstddef>
 
@@ -14,6 +17,16 @@ extern "C" double geo_bearing(double lon_a, double lat_a, double lon_b, double l
 
 extern "C" double geo_longitude_delta(double longitude, double reference) {
     return geography::longitude_delta(longitude, reference);
+}
+
+extern "C" double geo_nearest_heading(double time, double left_time, double left_heading,
+                                      double right_time, double right_heading) {
+    return media_heading::nearest(time, left_time, left_heading, right_time, right_heading);
+}
+
+extern "C" double geo_calibrated_heading(double time, double yaw, double left_time, double left_offset,
+                                         double right_time, double right_offset) {
+    return media_heading::calibrated(time, yaw, left_time, left_offset, right_time, right_offset);
 }
 
 extern "C" void geo_trajectory_columns(const double* positions, std::size_t length,
@@ -110,20 +123,80 @@ extern "C" double geo_trail_start(double first, double time, const double* proce
     return minimap_trail::start(first, time, processed, count, processed_start, processed_end);
 }
 
-extern "C" std::size_t geo_trail_stride(std::size_t count) {
-    return minimap_trail::stride(count);
-}
-
 extern "C" double geo_trail_duration() {
     return minimap_trail::duration_ms;
 }
 
 extern "C" __attribute__((import_module("trajectory"), import_name("timestamp_at")))
-double export_timestamp_at(std::size_t index);
+double trajectory_timestamp_at(std::size_t index);
+
+extern "C" __attribute__((import_module("trajectory"), import_name("coordinate_at")))
+double trajectory_coordinate_at(std::size_t index);
+
+extern "C" double geo_minimap_zoom(double speed) {
+    return minimap_trail::zoom(speed);
+}
+
+extern "C" const double* geo_sample_trail(std::size_t count, double from, double time, double lon, double lat,
+                                           double zoom, double bearing, double center) {
+    static double result[1 + minimap_trail::max_points * 3];
+    std::size_t length = 0;
+    const auto project = minimap_trail::projector(lon, lat, zoom, bearing);
+    minimap_trail::sample(count, from, {lon, lat, time}, trajectory_timestamp_at,
+        [](std::size_t i) {
+            return minimap_trail::Point{trajectory_coordinate_at(i * 2), trajectory_coordinate_at(i * 2 + 1),
+                                        trajectory_timestamp_at(i)};
+        },
+        [&](minimap_trail::Point point) {
+            if (center > 0.) {
+                point = project(point);
+                point.x += center;
+                point.y += center;
+            }
+            auto* output = result + 1 + length++ * 3;
+            output[0] = point.x;
+            output[1] = point.y;
+            output[2] = point.time;
+        });
+    result[0] = static_cast<double>(length);
+    return result;
+}
+
+namespace {
+template<class T>
+struct ArrayOutput {
+    T* values;
+    std::size_t length = 0;
+
+    std::size_t size() const { return length; }
+    void push_back(T value) { values[length++] = value; }
+    void pop_back() { --length; }
+    T& operator[](std::size_t index) { return values[index]; }
+};
+}
+
+extern "C" std::size_t geo_compile_footprint_paths(const double* coordinates, const double* times, std::size_t count,
+                                                     double* output) {
+    ArrayOutput<double> packed{output};
+    footprint_geometry::append_paths(packed, coordinates, times, count);
+    return packed.size();
+}
+
+struct TransitPoint { double x, y; };
+
+extern "C" std::size_t geo_transit_network_hull(TransitPoint* points, std::size_t count, TransitPoint* output) {
+    ArrayOutput<TransitPoint> boundary{output};
+    transit_network::hull(points, count, boundary, [](const auto& p) { return p.x; }, [](const auto& p) { return p.y; });
+    return boundary.size();
+}
+
+extern "C" int geo_transit_network_fills_viewport(const TransitPoint* points, std::size_t count, double width, double height) {
+    return transit_network::fills_viewport(points, count, width, height);
+}
 
 extern "C" const double* geo_export_slice(std::size_t count, double start, double end) {
     static double result[2];
-    const auto slice = trajectory_range::with_neighbors(count, start, end, export_timestamp_at);
+    const auto slice = trajectory_range::with_neighbors(count, start, end, trajectory_timestamp_at);
     result[0] = static_cast<double>(slice.begin);
     result[1] = static_cast<double>(slice.end);
     return result;

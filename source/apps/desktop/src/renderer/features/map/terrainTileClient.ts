@@ -110,20 +110,6 @@ export async function locateTerrainSamples(zoom: number, coordinates: Float64Arr
   return result;
 }
 
-export async function prepareLightPollutionTile(image: Uint8Array, palette: Float64Array, signal: AbortSignal) {
-  const result = await requestTile({kind: "light-pollution", image, palette}, signal);
-  if (!(result instanceof Uint8Array)) throw new Error("光污染瓦片响应类型无效");
-  return result;
-}
-
-export async function measureLightPollutionExposure(samples: Uint8Array, target: number, peak: number, signal: AbortSignal) {
-  const result = await requestTile({kind: "light-pollution-exposure", samples, target, peak}, signal);
-  if (!(result instanceof Float64Array) || result.length !== 1 || !Number.isFinite(result[0]) || result[0] < 0) {
-    throw new Error("光污染曝光响应无效");
-  }
-  return result[0] || null;
-}
-
 export async function renderTwilightMask(query: Extract<TerrainTileQuery, {kind: "twilight"}>, signal: AbortSignal) {
   const result = await requestTile(query, signal);
   if (!(result instanceof Uint8Array)) throw new Error("昼夜遮罩响应无效");
@@ -142,11 +128,16 @@ export async function cacheAstronomyTile(query: Extract<TerrainTileQuery, {kind:
 
 export async function renderAstronomyFrame(query: Extract<TerrainTileQuery, {kind: "astronomy-frame"}>, signal: AbortSignal) {
   const result = await requestTile(query, signal);
-  if (!(result instanceof Uint8Array) || result.length !== 8 + query.width * query.height * 4) {
+  const bytes = query.width * query.height * 4;
+  const [originX, originY] = query.layout.subarray(3);
+  const separate = query.separateDirections && originX >= 0 && originY >= 0 &&
+    originX <= 2 * query.width && originY <= 2 * query.height;
+  if (!(result instanceof Uint8Array) || result.length !== 8 + bytes * (separate ? 2 : 1)) {
     throw new Error("天文叠层响应无效");
   }
   return {
     exposure: new DataView(result.buffer, result.byteOffset, 8).getFloat64(0, true),
-    pixels: new Uint8ClampedArray(result.buffer, result.byteOffset + 8, result.length - 8),
+    pixels: new Uint8ClampedArray(result.buffer, result.byteOffset + 8, bytes),
+    directions: separate ? new Uint8ClampedArray(result.buffer, result.byteOffset + 8 + bytes, bytes) : undefined,
   };
 }

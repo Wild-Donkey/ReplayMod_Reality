@@ -5,17 +5,8 @@ const os = require('node:os');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const { Worker } = require('node:worker_threads');
-const ts = require('typescript');
 
-function installLoader(fs, ts) {
-  require.extensions['.ts'] = (module, file) => {
-    const code = ts.transpileModule(fs.readFileSync(file, 'utf8'), {
-      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-    }).outputText;
-    module._compile(code, file);
-  };
-}
-installLoader(fs, ts);
+require('../load-typescript.cjs');
 
 const { runChild, stopChildren, killChildren } = require('../../packages/media/src/childProcesses.ts');
 
@@ -30,7 +21,7 @@ setInterval(() => {}, 1000);
 `, {mode: 0o700});
   const entry = require.resolve('../../apps/desktop/src/main/trajectoryWorker.ts');
   const worker = new Worker(`
-    (${installLoader})(require('node:fs'), require(${JSON.stringify(require.resolve('typescript'))}));
+    require(${JSON.stringify(require.resolve('../load-typescript.cjs'))});
     require(${JSON.stringify(entry)});
   `, {eval: true, workerData: executable});
   const exited = once(worker, 'exit', {signal: AbortSignal.timeout(10000)});

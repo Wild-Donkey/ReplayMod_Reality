@@ -1,13 +1,12 @@
 import { isEditableTarget } from "../../shared/keyboard";
 import {createPublicBasemap, publicBasemapStyle} from "./PublicBasemap";
 import {attachNativeViewport} from "./NativeViewport";
-import { addLightPollutionLayer, defaultLightPollutionExposure, lightPollutionColorKey, lightPollutionGray, lightPollutionSource, lightPollutionZones, type LightPollutionMeter } from "../astronomy/lightPollution";
+import { defaultLightPollutionExposure, lightPollutionColorKey, lightPollutionGray, lightPollutionZones } from "../astronomy/lightPollution";
 import { AstronomyOverlay } from "../astronomy/AstronomyOverlay";
-import { NativeAstronomyOverlay } from "../astronomy/NativeAstronomyOverlay";
 import type { AstronomyMapState, ObservationPoint } from "../astronomy/astronomy";
 import { nativeFootprintGeometry, type FootprintDensityData } from "../../render-engine/FootprintDensityPass";
 import { FootprintDensity, footprintRadius } from "./footprintDensity";
-import { FOOTPRINT_BREAK_DURATION, footprintPathsInView } from "../../render-engine/FootprintGeometry";
+import { compileFootprintPaths } from "../../shared/geography";
 import { FootprintLodQueue } from "./FootprintLodQueue";
 import type { FootprintLod } from "../../../shared/footprintLod";
 import { cachedMapRequest, readCached, writeCached } from "../../shared/cache";
@@ -15,7 +14,7 @@ import { loadMapBytes } from "../../shared/mapResource";
 import { AnnotationLabels } from "../annotations/AnnotationLabels";
 import type { AnnotationProject, MapCoordinate } from "../../../../../../packages/data/src";
 import type { FeatureCollection, Geometry } from "geojson";
-import {AIRPORT_MIN_ZOOM} from "../../../shared/nativeMapStyle";
+import {AIRPORT_MIN_ZOOM, annotationLayers} from "../../../shared/nativeMapStyle";
 import type {NativeTerrainLegendData} from "../../../shared/interactiveFrame";
 import { visibleAnnotations } from "../annotations/annotations";
 import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
@@ -107,44 +106,6 @@ const toMultiPoint = (flatCoordinates: ArrayLike<number>) => {
   };
 };
 
-// Gap-split, 0.25/0.5/0.25 smoothed footprint paths, shared by the GPU
-// density layer and its no-float-target MapLibre fallback.
-const toFootprintRoutePaths = (
-  flatCoordinates: ArrayLike<number>,
-  timestamps: ArrayLike<number>,
-): [number, number][][] => {
-  const count = Math.min(timestamps.length, Math.floor(flatCoordinates.length / 2));
-  const rawSegments: [number, number][][] = [];
-  let segment: [number, number][] = [];
-
-  for (let index = 0; index < count; index += 1) {
-    if (
-      index > 0 &&
-      timestamps[index] - timestamps[index - 1] > FOOTPRINT_BREAK_DURATION
-    ) {
-      if (segment.length > 1) rawSegments.push(segment);
-      segment = [];
-    }
-    segment.push([
-      flatCoordinates[index * 2],
-      flatCoordinates[index * 2 + 1],
-    ]);
-  }
-  if (segment.length > 1) rawSegments.push(segment);
-
-  return rawSegments.map(points => points.map((point, index) => {
-    if (index === 0 || index === points.length - 1) return point;
-    const previous = points[index - 1];
-    const next = points[index + 1];
-    return [
-      previous[0] * 0.25 + point[0] * 0.5 + next[0] * 0.25,
-      previous[1] * 0.25 + point[1] * 0.5 + next[1] * 0.25,
-    ] as [number, number];
-  }));
-};
-
-
-
 const pickMapAnnotationId = (map: maplibregl.Map, point: {x: number; y: number}, scene: ReplayScene, routesOnly = false): string | null => {
   if (!scene.current.visibility.annotations) return null;
   const bounds = map.getCanvas().getBoundingClientRect();
@@ -206,7 +167,6 @@ export function MapViewport({
 }: MapViewportProps) {
   const astronomyActive = astronomy !== null;
   const [lightPollutionExposure, setLightPollutionExposure] = useState(defaultLightPollutionExposure);
-  const lightPollutionMeter = useRef<LightPollutionMeter>({}).current;
   const restoreCameraRef = useRef(Boolean(readCached("map-camera", null)));
   const [terrainAppearance,setTerrainAppearance] = useState<TerrainAppearance | null>(null);
   const [nativeTerrainRamps, setNativeTerrainRamps] = useState<NativeTerrainLegendData | null>(null);
@@ -217,7 +177,7 @@ export function MapViewport({
   const footprintLodRef = useRef<FootprintLod>("points");
   const buildingOverlayRef=useRef<BuildingHeightOverlay|null>(null);
   const buildingCacheLimitRef=useRef(buildingCacheLimitMB);
-  const nativeBasemap = window.replaymod?.nativeMainMap === true;
+  const nativeBasemap = Boolean(window.replaymod?.nativeMapTransport);
   const nativeFootprint = nativeBasemap && pointDataset?.nativeDatasetId !== undefined;
   const renderedFootprint = useMemo(() => {
     if (nativeFootprint) return {coordinates: [], timestamps: []};
@@ -398,29 +358,6 @@ export function MapViewport({
       map.remove();
     };
   }, [apiKey, mapLanguage, nativeBasemap, nativeUnavailable, onMapViewStateChange, scene]);
-
-  useEffect(() => {
-    const map = mapRef.current;
-    if (!map || status !== "ready" || !astronomyActive || nativeBasemap) return;
-    const stopExposure = addLightPollutionLayer(map, setLightPollutionExposure, lightPollutionMeter);
-    // Let terrain show through the light pollution tiles when both are enabled.
-    let opacity: number | undefined;
-    const syncOpacity = () => {
-      const next = scene.current.visibility.elevation ? 0.65 : 1;
-      if (opacity === next) return;
-      map.setPaintProperty(lightPollutionSource, "color-relief-opacity", next);
-      opacity = next;
-    };
-    const unsubscribe = scene.subscribe(syncOpacity);
-    syncOpacity();
-    return () => {
-      unsubscribe();
-      stopExposure();
-      if (mapRef.current !== map) return;
-      if (map.getLayer(lightPollutionSource)) map.removeLayer(lightPollutionSource);
-      if (map.getSource(lightPollutionSource)) map.removeSource(lightPollutionSource);
-    };
-  }, [astronomyActive, nativeBasemap, status, lightPollutionMeter, scene]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -635,14 +572,13 @@ export function MapViewport({
     const update = (snapshot: typeof scene.current) => {
       if (mapRef.current !== map) return;
       const features = legacyMapAnnotationGeometry(snapshot.annotationGeometry);
-    const source=map.getSource("annotations") as maplibregl.GeoJSONSource|undefined;
-    if(source)source.setData(features);
-    else {
-      map.addSource("annotations",{type:"geojson",data:features});
-      map.addLayer({id:"annotation-routes",type:"line",source:"annotations",filter:["==",["geometry-type"],"LineString"],layout:{"line-cap":"round","line-join":"round"},paint:{"line-color":["get","color"],"line-width":["case",["==",["get","selected"],true],3,2],"line-opacity":1}});
-      map.addLayer({id:"annotation-points",type:"circle",source:"annotations",filter:["==",["geometry-type"],"Point"],paint:{"circle-color":["get","color"],"circle-radius":["case",["==",["get","selected"],true],4,2.5],"circle-stroke-width":0.75,"circle-stroke-color":"#fff","circle-opacity":1}});
-    }
-    applyRenderer();
+      const source = map.getSource("annotations") as maplibregl.GeoJSONSource | undefined;
+      if (source) source.setData(features);
+      else {
+        map.addSource("annotations", {type: "geojson", data: features});
+        for (const layer of annotationLayers("annotations", "annotation", false)) map.addLayer(layer);
+      }
+      applyRenderer();
     };
     let previous = scene.current.annotationGeometry;
     update(scene.current);
@@ -755,7 +691,7 @@ export function MapViewport({
       return;
     }
 
-    const routePaths = toFootprintRoutePaths(
+    const routePaths = nativeBasemap ? [] : compileFootprintPaths(
       renderedFootprint.coordinates,
       renderedFootprint.timestamps,
     );
@@ -876,7 +812,7 @@ export function MapViewport({
     };
 
     let appliedLod: FootprintLod | null = null;
-    const applyFootprintLod = (lod: FootprintLod, coordinates?: Float64Array, paths?: [number, number][][]) => {
+    const applyFootprintLod = (lod: FootprintLod, coordinates?: Float64Array, nativePaths?: [number, number][][]) => {
       if (lod === appliedLod && !coordinates && !(lod === "line" && nativeBasemap)) return;
       const previousLod = appliedLod;
       appliedLod = lod;
@@ -884,8 +820,6 @@ export function MapViewport({
       const mode = lod === "line" ? "line" : "points";
       const displayCoordinates = coordinates ?? renderedFootprint.coordinates;
       const coarse = lod === "coarse";
-      const bounds = mode === "line" && nativeBasemap ? map.getBounds() : null;
-      const nativePaths = paths ?? (bounds ? footprintPathsInView(routePaths, bounds.getWest(), bounds.getEast(), bounds.getSouth(), bounds.getNorth()) : undefined);
       const nextFootprint = {mode, coarse, coordinates: displayCoordinates, paths: routePaths, nativePaths} as const;
       setFootprint(previous => previous?.mode === mode && previous.coarse === coarse && previous.coordinates === displayCoordinates && previous.paths === routePaths
         && previous.nativePaths === nativePaths ? previous : nextFootprint);
@@ -911,16 +845,17 @@ export function MapViewport({
     const sessionId = ++nextFootprintSessionId;
     let started = false;
     const queue = desktop?.evaluateFootprintLod && new FootprintLodQueue(async view => {
+      const query = {...view, nativePaths: nativeBasemap};
       if (pointDataset.nativeDatasetId !== undefined) {
-        return desktop.queryDatasetFootprint(pointDataset.nativeDatasetId, {...view, nativePaths: nativeFootprint},
+        return desktop.queryDatasetFootprint(pointDataset.nativeDatasetId, query,
           flightRouteSegments.map(segment => [segment.startTime, segment.endTime]));
       }
-      if (started) return desktop.evaluateFootprintLod(sessionId, view);
+      if (started) return desktop.evaluateFootprintLod(sessionId, query);
       started = true;
       const count = Math.min(renderedFootprint.timestamps.length, Math.floor(renderedFootprint.coordinates.length / 2));
       const column = (values: ArrayLike<number>, length: number) =>
         (values instanceof Float64Array ? values : Float64Array.from(values)).subarray(0, length);
-      return desktop.evaluateFootprintLod(sessionId, view, {
+      return desktop.evaluateFootprintLod(sessionId, query, {
         coordinates: column(renderedFootprint.coordinates, count * 2),
         timestamps: column(renderedFootprint.timestamps, count),
       });
@@ -1507,11 +1442,10 @@ export function MapViewport({
         <canvas ref={nativeCanvas} className="map-container native-map-canvas" aria-hidden="true" />
         <canvas className="map-container native-map-hdr" data-native-hdr-output data-native-map-presentation hidden aria-hidden="true" />
       </>}
-      {nativeBasemap && astronomy && status === "ready" && mapRef.current &&
-        <NativeAstronomyOverlay map={mapRef.current} state={astronomy} scene={scene} onExposure={setLightPollutionExposure}/>}
+      {astronomy && status === "ready" && mapRef.current &&
+        <AstronomyOverlay map={mapRef.current} state={astronomy} scene={scene} nativeBasemap={nativeBasemap}
+          onExposure={setLightPollutionExposure}/>}
       <div ref={containerRef} className={astronomyActive ? "map-container astronomy-basemap" : "map-container"} />
-      {!nativeBasemap && astronomy && status === "ready" && mapRef.current &&
-        <AstronomyOverlay map={mapRef.current} state={astronomy} exposure={lightPollutionExposure} meter={lightPollutionMeter}/>}
       {/* Labels must share the map's gesture container so wheel/drag events reach its handlers. */}
       {status === "ready" && mapRef.current && createPortal(<AnnotationLabels
         map={mapRef.current}

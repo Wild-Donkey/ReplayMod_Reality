@@ -1,6 +1,5 @@
 import { checkVisibleReplayLayers, checkElevationVisualHandoff, checkAnnotationVisualHandoff, checkFootprintVisualHandoff } from "./visible-render-harness";
-import { Deck, MapView, OrthographicView, WebMercatorViewport } from "@deck.gl/core";
-import { ScatterplotLayer } from "@deck.gl/layers";
+import { WebMercatorViewport } from "@deck.gl/core";
 import { Map as MapLibreMap } from "maplibre-gl";
 import { installMapScrollInput } from "../../apps/desktop/src/renderer/features/map/mapScrollInput";
 import { ReplayScene } from "../../apps/desktop/src/renderer/render-engine/ReplayScene";
@@ -61,25 +60,6 @@ import type { PointDataset } from "../../packages/data/src";
     container.remove();
     Reflect.deleteProperty(window,"replaymod");
   }
-};
-
-(globalThis as any).runVanillaPickingProbe = async (mode = "1") => {
-  const host = document.createElement("div");
-  document.body.append(host);
-  const orthographic = mode === "orthographic";
-  const view = orthographic ? new OrthographicView({id:"map"}) : new MapView({id:"map"});
-  const initialViewState = orthographic ? {target:[0,0,0],zoom:0} : {longitude:0,latitude:0,zoom:8};
-  const deck = new Deck({parent:host,width:320,height:240,views:[view],initialViewState,layers:[
-    new ScatterplotLayer({id:"point",data:[{position:[0,0]}],pickable:true,radiusUnits:"pixels",getRadius:8,getFillColor:[255,0,0,255]}),
-  ]});
-  try {
-    const deadline=performance.now()+5000;
-    do {
-      await new Promise(resolve=>setTimeout(resolve, 16));
-      if(deck.isInitialized&&deck.pickObject({x:160,y:120,radius:12})?.picked)return true;
-    } while(performance.now()<deadline);
-    return false;
-  } finally {deck.finalize();host.remove();}
 };
 
 (globalThis as any).runTrajectoryPickingCheck = async () => {

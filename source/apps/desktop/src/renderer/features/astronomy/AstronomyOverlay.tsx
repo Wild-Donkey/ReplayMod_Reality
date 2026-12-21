@@ -1,423 +1,306 @@
-import { useLayoutEffect, useRef } from "react";
-import type { CustomLayerInterface, Map as MapLibreMap } from "maplibre-gl";
-import { daylightDisplayZones, skyObjects, twilightBands, type AstronomyMapState } from "./astronomy";
+import {useLayoutEffect, useRef, useState} from "react";
+import type {Map as GLMap} from "maplibre-gl";
+import {lightPollutionCoverage, lightPollutionMaxZoom, lightPollutionRasterTiles} from "../../../shared/lightPollutionAtlas";
+import type {TerrainTilePosition} from "../../../shared/terrainTiles";
+import type {ReplayScene} from "../../render-engine/ReplayScene";
+import type {LayerVisibility} from "../../render-engine/LayerVisibility";
+import {loadMapBytes} from "../../shared/mapResource";
+import {cacheAstronomyTile, renderAstronomyFrame, renderAstronomyWaterMask, renderTwilightMask} from "../map/terrainTileClient";
+import {setAstronomyWaterMaskEnabled} from "../map/water";
+import {captureViewport, reprojectViewport} from "../map/ViewportReprojection";
+import {daylightDisplayZones, twilightBands, type AstronomyMapState} from "./astronomy";
+import {projectAstronomyDirections, projectWaterRings, sampleAstronomyViewport, twilightThresholds} from "./AstronomyProjection";
+import {defaultLightPollutionExposure, lightPollutionGrayRamp, lightPollutionZoneCode, tilePalette} from "./lightPollution";
 
-import { renderAstronomyWaterMask, renderTwilightMask } from "../map/terrainTileClient";
-import { setAstronomyWaterMaskEnabled } from "../map/water";
-import { lightPollutionMeterGrid, lightPollutionSource, lightPollutionZoneCode, lightPollutionZoneGray, type LightPollutionMeter } from "./lightPollution";
+const zones = Float64Array.from([
+  ...twilightBands.slice(0, 4).map(band => lightPollutionZoneCode(band.zone)),
+  lightPollutionZoneCode(daylightDisplayZones.land),
+  lightPollutionZoneCode(daylightDisplayZones.water),
+]);
 
-const daylightLayerId = "astronomy-daylight";
-const radians = Math.PI / 180;
-export function sampleAstronomyViewport(map: MapLibreMap, width: number, height: number, includeMercator = false) {
-  const step = Math.max(8, Math.ceil(Math.max(width, height) / 1024), Math.ceil(Math.sqrt(width * height / 190_000)));
-  const columns = Math.ceil(width / step);
-  const rows = Math.ceil(height / step);
-  const dx = width / columns;
-  const dy = height / rows;
-  const stride = columns + 1;
-  const vectors = new Float64Array(stride * (rows + 1) * 3);
-  const mercator = includeMercator ? new Float64Array(stride * (rows + 1) * 2) : undefined;
-  for (let row = 0; row <= rows; row++) {
-    for (let column = 0; column <= columns; column++) {
-      const { lng, lat } = map.unproject([column * dx, row * dy]);
-      const longitude = lng * radians;
-      const latitude = lat * radians;
-      const index = (row * stride + column) * 3;
-      vectors[index] = Math.cos(latitude) * Math.cos(longitude);
-      vectors[index + 1] = Math.cos(latitude) * Math.sin(longitude);
-      vectors[index + 2] = Math.sin(latitude);
-      if (mercator) {
-        const cell = (row * stride + column) * 2;
-        const projectedLatitude = Math.max(-85.05112878, Math.min(85.05112878, lat)) * radians;
-        mercator[cell] = (lng + 180) / 360;
-        mercator[cell + 1] = (1 - Math.asinh(Math.tan(projectedLatitude)) / Math.PI) / 2;
-      }
-    }
+function skyOpacity(visibility: LayerVisibility, nativeBasemap: boolean) {
+  return (nativeBasemap ? Object.values(visibility).some(Boolean) : visibility.elevation) ? .65 : 1;
+}
+
+function waterSources(map: GLMap) {
+  const style = map.getStyle();
+  return new Set(style?.layers.flatMap(layer =>
+    layer.type === "fill" && layer["source-layer"] === "water" && style.sources[layer.source]?.type === "vector"
+      ? [layer.source] : []));
+}
+
+async function loadAtlasTile(file: string, signal: AbortSignal) {
+  const url = `${lightPollutionRasterTiles}/${file}`;
+  if (window.replaymod) return loadMapBytes(url, signal);
+  let response = await fetch(url, {signal});
+  if (response.status === 404) response = await fetch(`${lightPollutionRasterTiles}/black.png`, {signal});
+  if (!response.ok) throw new Error(`光污染瓦片加载失败 (${response.status})`);
+  return new Uint8Array(await response.arrayBuffer());
+}
+
+function atlasTiles(map: GLMap) {
+  const tiles = new Map<string, TerrainTilePosition>([["0/0/0", {z: 0, x: 0, y: 0}]]);
+  for (const tile of map.coveringTiles({tileSize: 1024, minzoom: 0, maxzoom: lightPollutionMaxZoom, roundZoom: true})) {
+    const {z, x, y} = tile.canonical;
+    const latitude = (edge: number) => Math.atan(Math.sinh(Math.PI * (1 - 2 * edge / 2 ** z))) * 180 / Math.PI;
+    if (latitude(y + 1) >= lightPollutionCoverage[3] || latitude(y) <= lightPollutionCoverage[1]) continue;
+    tiles.set(`${z}/${x}/${y}`, {z, x, y});
   }
-  return { columns, rows, dx, dy, vectors, mercator };
+  return tiles;
 }
 
-export const twilightThresholds = Float64Array.from(twilightBands.slice(0, -1), band => Math.sin(band.minAltitude * radians));
-
-export function projectWaterRings(map: MapLibreMap, sources: ReadonlySet<string>) {
-  const rings: Float64Array[] = [];
-  const bounds = map.getBounds();
-  for (const source of sources) {
-    for (const { geometry } of map.querySourceFeatures(source, { sourceLayer: "water" })) {
-      const polygons = geometry.type === "Polygon" ? [geometry.coordinates]
-        : geometry.type === "MultiPolygon" ? geometry.coordinates : [];
-      for (const polygon of polygons) {
-        let west = Infinity;
-        let east = -Infinity;
-        for (const [longitude] of polygon[0] ?? []) {
-          west = Math.min(west, longitude);
-          east = Math.max(east, longitude);
-        }
-        for (let wrap = Math.ceil((bounds.getWest() - east) / 360); wrap <= Math.floor((bounds.getEast() - west) / 360); wrap++) {
-          for (const ring of polygon) {
-            if (ring.length < 3) continue;
-            const projected = new Float64Array(ring.length * 2);
-            ring.forEach(([longitude, latitude], index) => {
-              const { x, y } = map.project([longitude + wrap * 360, latitude]);
-              projected[index * 2] = x;
-              projected[index * 2 + 1] = y;
-            });
-            rings.push(projected);
-          }
-        }
-      }
-    }
-  }
-  return rings;
-}
-
-function createDaylightLayer(map: MapLibreMap, getSun: () => AstronomyMapState["sun"], getExposure: () => number, meter: LightPollutionMeter): CustomLayerInterface {
-  let program: WebGLProgram;
-  let texture: WebGLTexture;
-  let waterTexture: WebGLTexture;
-  let daylightPass: WebGLUniformLocation | null;
-  let waterGray: WebGLUniformLocation | null;
-  let daylightGray: WebGLUniformLocation | null;
-  let landGray: WebGLUniformLocation | null;
-  let mask: { pixels: Uint8Array<ArrayBuffer>; width: number; height: number } | undefined;
-  let maskChanged = false;
-  let tracing = false;
-  const controller = new AbortController();
-  let waterMask: { pixels: Uint8Array<ArrayBuffer>; width: number; height: number } | undefined;
-  let waterChanged = false;
-  let waterPending = false;
-  let waterRevision = 0;
-  let requestedWaterRevision = -1;
-  let twilightWeights: WebGLUniformLocation | null;
-  const waterSources = () => new Set(map.getStyle().layers.flatMap(layer =>
-    layer.type === "fill" && layer["source-layer"] === "water" ? [layer.source] : []
-  ));
-  let grid: ReturnType<typeof sampleAstronomyViewport> | null = null;
-  let requestedSun: AstronomyMapState["sun"] | undefined;
-  let cameraChanged = true;
-  const invalidateCamera = () => { cameraChanged = true; waterRevision++; };
-  const updateWater = (event: { sourceId?: string }) => {
-    if (event.sourceId && waterSources().has(event.sourceId)) waterRevision++;
-  };
-
-  return {
-    id: daylightLayerId,
-    type: "custom",
-    renderingMode: "2d",
-    onAdd: (_, gl) => {
-      const vertex = gl.createShader(gl.VERTEX_SHADER)!;
-      gl.shaderSource(vertex, `#version 300 es
-        out vec2 uv;
-        void main() {
-          uv = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
-          gl_Position = vec4(uv * vec2(2., -2.) + vec2(-1., 1.), 0., 1.);
-        }`);
-      const fragment = gl.createShader(gl.FRAGMENT_SHADER)!;
-      gl.shaderSource(fragment, `#version 300 es
-        precision mediump float;
-        uniform sampler2D mask;
-        uniform sampler2D waterMask;
-        uniform vec4 twilightWeights;
-        uniform bool daylightPass;
-        uniform float waterGray;
-        uniform float landGray;
-        uniform float daylightGray;
-        in vec2 uv;
-        out vec4 color;
-        void main() {
-          vec4 sampleColor = texture(mask, uv);
-          if (daylightPass) {
-            float water = texture(waterMask, uv).r * sampleColor.r;
-            float land = sampleColor.r - water;
-            color = vec4(vec3(landGray * land + waterGray * water), land + water);
-          } else {
-            float brightness = dot(sampleColor, twilightWeights);
-            color = vec4(vec3(brightness), brightness / max(daylightGray, 0.001));
-          }
-        }`);
-      gl.compileShader(vertex);
-      gl.compileShader(fragment);
-      program = gl.createProgram()!;
-      gl.attachShader(program, vertex);
-      gl.attachShader(program, fragment);
-      gl.linkProgram(program);
-      gl.deleteShader(vertex);
-      gl.deleteShader(fragment);
-      daylightPass = gl.getUniformLocation(program, "daylightPass");
-      landGray = gl.getUniformLocation(program, "landGray");
-      waterGray = gl.getUniformLocation(program, "waterGray");
-      daylightGray = gl.getUniformLocation(program, "daylightGray");
-      twilightWeights = gl.getUniformLocation(program, "twilightWeights");
-      texture = gl.createTexture()!;
-      waterTexture = gl.createTexture()!;
-      gl.useProgram(program);
-      gl.uniform1i(gl.getUniformLocation(program, "mask"), 0);
-      gl.uniform1i(gl.getUniformLocation(program, "waterMask"), 1);
-      for (const [unit, surface] of [texture, waterTexture].entries()) {
-        gl.activeTexture(gl.TEXTURE0 + unit);
-        gl.bindTexture(gl.TEXTURE_2D, surface);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
-      }
-      gl.activeTexture(gl.TEXTURE0);
-      cameraChanged = true;
-      map.on("move", invalidateCamera);
-      map.on("resize", invalidateCamera);
-      map.on("sourcedata", updateWater);
-    },
-    render: gl => {
-      const { clientWidth: width, clientHeight: height } = map.getContainer();
-      if (!width || !height) return;
-      const sun = getSun();
-      const exposure = getExposure();
-      gl.useProgram(program);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, texture);
-      if (!tracing && (cameraChanged || !grid || requestedSun !== sun)) {
-        if (cameraChanged || !grid) grid = sampleAstronomyViewport(map, width, height);
-        const sampled = grid;
-        cameraChanged = false;
-        requestedSun = sun;
-        tracing = true;
-        const scale = Math.min(1, 4096 / Math.max(width, height));
-        const maskWidth = Math.max(1, Math.floor(width * scale));
-        const maskHeight = Math.max(1, Math.floor(height * scale));
-        void renderTwilightMask({
-          kind: "twilight", columns: sampled.columns, rows: sampled.rows,
-          width: maskWidth, height: maskHeight,
-          vectors: sampled.vectors, sun: Float64Array.from(sun), thresholds: twilightThresholds
-        }, controller.signal)
-          .then(pixels => {
-            if (controller.signal.aborted || cameraChanged || getSun() !== sun) return;
-            mask = { pixels, width: maskWidth, height: maskHeight };
-            maskChanged = true;
-            map.getContainer().dataset.twilightReady = "true";
-          }).catch(error => {
-            if (!controller.signal.aborted) console.warn("昼夜轮廓计算失败", error);
-          }).finally(() => {
-            tracing = false;
-            if (!controller.signal.aborted) map.triggerRepaint();
-          });
-      }
-      if (!waterPending && requestedWaterRevision !== waterRevision) {
-        const revision = waterRevision;
-        requestedWaterRevision = revision;
-        waterPending = true;
-        const rings = projectWaterRings(map, waterSources());
-        const scale = Math.min(1, 4096 / Math.max(width, height));
-        const maskWidth = Math.max(1, Math.floor(width * scale));
-        const maskHeight = Math.max(1, Math.floor(height * scale));
-        void renderAstronomyWaterMask({
-          kind: "astronomy-water", width: maskWidth, height: maskHeight,
-          viewWidth: width, viewHeight: height, rings
-        }, controller.signal)
-          .then(pixels => {
-            if (controller.signal.aborted || revision !== waterRevision) return;
-            waterMask = { pixels, width: maskWidth, height: maskHeight };
-            waterChanged = true;
-            map.getContainer().dataset.astronomyWaterReady = "true";
-          }).catch(error => {
-            if (!controller.signal.aborted) console.warn("天文水域遮罩计算失败", error);
-          }).finally(() => {
-            waterPending = false;
-            if (!controller.signal.aborted) map.triggerRepaint();
-          });
-      }
-      gl.activeTexture(gl.TEXTURE1);
-      gl.bindTexture(gl.TEXTURE_2D, waterTexture);
-      if (waterMask && waterChanged) {
-        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-        gl.texImage2D(gl.TEXTURE_2D, 0, WebGL2RenderingContext.R8, waterMask.width, waterMask.height, 0,
-          WebGL2RenderingContext.RED, gl.UNSIGNED_BYTE, waterMask.pixels);
-        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
-      }
-      gl.activeTexture(gl.TEXTURE0);
-      if (mask && maskChanged) {
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, mask.width, mask.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, mask.pixels);
-      }
-      if (mask && (waterChanged || maskChanged)) {
-        const { width: columns, height: rows } = lightPollutionMeterGrid;
-        const pixels = new Uint8ClampedArray(rows * columns * 4);
-        const bands = [
-          lightPollutionZoneCode(daylightDisplayZones.land),
-          ...twilightBands.slice(1, -1).map(band => lightPollutionZoneCode(band.zone)),
-        ];
-        const waterCode = lightPollutionZoneCode(daylightDisplayZones.water);
-        for (let y = 0; y < rows; y++) {
-          for (let x = 0; x < columns; x++) {
-            const u = (x + .5) / columns;
-            const v = (y + .5) / rows;
-            const offset = (Math.floor(v * mask.height) * mask.width + Math.floor(u * mask.width)) * 4;
-            const band = bands.findIndex((_, index) => mask!.pixels[offset + index] >= 128);
-            const water = waterMask ? waterMask.pixels[Math.floor(v * waterMask.height) * waterMask.width + Math.floor(u * waterMask.width)] : 0;
-            pixels[(y * columns + x) * 4] = band === 0 && water >= 128 ? waterCode : bands[band] ?? 0;
-          }
-        }
-        meter.ambient = pixels;
-        meter.refresh?.();
-      }
-      waterChanged = maskChanged = false;
-      // Compare daylight with the pollution brightness already drawn underneath.
-      gl.uniform1i(daylightPass, 0);
-      const brightness = twilightBands.map(band => lightPollutionZoneGray(band.zone, exposure));
-      gl.uniform4f(twilightWeights, brightness[0] - brightness[1], brightness[1] - brightness[2],
-        brightness[2] - brightness[3], brightness[3] - brightness[4]);
-      gl.uniform1f(daylightGray, brightness[0]);
-      gl.blendEquation(WebGL2RenderingContext.MAX);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
-      gl.blendEquation(gl.FUNC_ADD);
-      // Daylight wins the max pass, then uses the same reduced grades as the exposure meter.
-      gl.uniform1i(daylightPass, 1);
-      gl.uniform1f(landGray, lightPollutionZoneGray(daylightDisplayZones.land, exposure));
-      gl.uniform1f(waterGray, lightPollutionZoneGray(daylightDisplayZones.water, exposure));
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
-    },
-    onRemove: (_, gl) => {
-      controller.abort();
-      delete map.getContainer().dataset.twilightReady;
-      delete map.getContainer().dataset.astronomyWaterReady;
-      map.off("move", invalidateCamera);
-      map.off("resize", invalidateCamera);
-      map.off("sourcedata", updateWater);
-      delete meter.ambient;
-      gl.deleteTexture(texture);
-      gl.deleteTexture(waterTexture);
-      gl.deleteProgram(program);
-    },
-  };
-}
-
-export function projectAstronomyDirections(map: MapLibreMap, state: AstronomyMapState, viewport: HTMLElement | null) {
-  const { point, directions, events } = state;
-  if (!point || !directions) return;
-  const [longitude, latitude] = point;
-  const wrappedLongitude = longitude + 360 * Math.round((map.getCenter().lng - longitude) / 360);
-  const origin = map.project([wrappedLongitude, latitude]);
-  const mapRect = map.getContainer().getBoundingClientRect();
-  const visible = viewport?.getBoundingClientRect() ?? mapRect;
-  const left = visible.left - mapRect.left;
-  const right = visible.right - mapRect.left;
-  const top = visible.top - mapRect.top;
-  const bottom = visible.bottom - mapRect.top;
-  if (origin.x < left || origin.x > right || origin.y < top || origin.y > bottom) return;
-
-  // Project a short local tangent so compass rays follow the map's bearing and pitch.
-  const step = Math.min(0.01, 2 ** -map.getZoom());
-  const northStep = latitude > 84.9 ? -step : step;
-  const north = map.project([wrappedLongitude, latitude + northStep]).sub(origin).mult(step / northStep);
-  const east = map.project([wrappedLongitude + step / Math.cos(latitude * radians), latitude]).sub(origin);
-
-  const rays: { x: number; y: number; color: string; opacity: number }[] = [];
-  const ray = (azimuth: number, color: string, opacity: number) => {
-    const angle = azimuth * radians;
-    const dx = Math.sin(angle) * east.x + Math.cos(angle) * north.x;
-    const dy = Math.sin(angle) * east.y + Math.cos(angle) * north.y;
-    if (!(Math.hypot(dx, dy) > 0)) return;
-    const xLimit = dx === 0 ? Infinity : ((dx > 0 ? right : left) - origin.x) / dx;
-    const yLimit = dy === 0 ? Infinity : ((dy > 0 ? bottom : top) - origin.y) / dy;
-    const limit = Math.min(xLimit, yLimit);
-    if (Number.isFinite(limit)) rays.push({ x: origin.x + dx * limit, y: origin.y + dy * limit, color, opacity });
-  };
-
-  for (const { color, value } of events) {
-    if (value) ray(value.azimuth, color, .82);
-  }
-  for (const { id, color } of skyObjects) ray(directions[id].azimuth, color, 1);
-  return { origin, rays };
-}
-
-function drawDirections(context: CanvasRenderingContext2D, map: MapLibreMap, state: AstronomyMapState, viewport: HTMLElement | null) {
-  const projected = projectAstronomyDirections(map, state, viewport);
-  if (!projected) return;
-  const { origin, rays } = projected;
-  context.lineWidth = 1.5;
-  for (const { x, y, color, opacity } of rays) {
-    context.strokeStyle = color;
-    context.globalAlpha = opacity;
-    context.beginPath();
-    context.moveTo(origin.x, origin.y);
-    context.lineTo(x, y);
-    context.stroke();
-  }
-  context.globalAlpha = 1;
-
-  context.beginPath();
-  context.arc(origin.x, origin.y, 4, 0, 2 * Math.PI);
-  context.strokeStyle = "#121212";
-  context.fillStyle = "#fff";
-  context.fill();
-  context.stroke();
-}
-
-export function AstronomyOverlay({ map, state, exposure, meter }: { map: MapLibreMap; state: AstronomyMapState; exposure: number; meter: LightPollutionMeter }) {
-  const overlay = useRef<HTMLCanvasElement>(null);
+export function AstronomyOverlay({map, state, scene, nativeBasemap, onExposure}: {
+  map: GLMap; state: AstronomyMapState; scene: ReplayScene; nativeBasemap: boolean; onExposure: (value: number) => void;
+}) {
+  const surface = useRef<HTMLCanvasElement>(null);
+  const [failed, setFailed] = useState(false);
   const latest = useRef(state);
-  const latestExposure = useRef(exposure);
-  const repaint = useRef<(() => void) | null>(null);
+  const repaint = useRef<() => void>(null);
 
   useLayoutEffect(() => {
-    const canvas = overlay.current;
-    const context = canvas?.getContext("2d");
-    if (!canvas || !context) return;
-    const viewport = document.querySelector<HTMLElement>(".map-interaction-area");
-    let frame = 0;
-
-    const draw = () => {
-      frame = 0;
-      const { clientWidth: width, clientHeight: height } = map.getContainer();
-      if (!width || !height) return;
-      const pixelRatio = window.devicePixelRatio;
-      const pixelWidth = Math.round(width * pixelRatio);
-      const pixelHeight = Math.round(height * pixelRatio);
-      if (canvas.width !== pixelWidth) canvas.width = pixelWidth;
-      if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
-
-      context.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
-      context.clearRect(0, 0, width, height);
-      drawDirections(context, map, latest.current, viewport);
+    const output = surface.current;
+    if (!output) return;
+    const canvas = nativeBasemap ? output : document.createElement("canvas");
+    const context = canvas.getContext("2d");
+    const directionsContext = nativeBasemap ? null : output.getContext("2d");
+    if (!context || (!nativeBasemap && !directionsContext)) return;
+    const alignSky = () => {
+      const mapCanvas = map.getCanvas();
+      if (canvas.nextElementSibling !== mapCanvas) mapCanvas.before(canvas);
     };
+    if (!nativeBasemap) {
+      canvas.setAttribute("aria-hidden", "true");
+      canvas.dataset.astronomySky = "";
+      Object.assign(canvas.style, {position: "absolute", inset: "0", transformOrigin: "0 0", pointerEvents: "none"});
+      alignSky();
+      map.on("render", alignSky);
+      setAstronomyWaterMaskEnabled(map, true);
+    }
+    const container = map.getContainer();
+    const viewport = document.querySelector<HTMLElement>(".map-interaction-area");
+    const controller = new AbortController();
+    const {signal} = controller;
+    let animation = 0;
+    let pending = false;
+    let dirty = true;
+    let cameraRevision = 0;
+    let presentedViewport: ReturnType<typeof captureViewport> | undefined;
+    let waterRevision = 0;
+    let sources = waterSources(map);
+    let grid: {revision: number; value: ReturnType<typeof sampleAstronomyViewport>} | undefined;
+    let water: {revision: number; pixels: Uint8Array<ArrayBuffer>; present: boolean} | undefined;
+    let twilight: {revision: number; sun: AstronomyMapState["sun"]; pixels: Uint8Array<ArrayBuffer>} | undefined;
+    let wanted = new Map<string, TerrainTilePosition>();
+    const loaded = new Set<string>();
+    const downloading = new Set<string>();
+    const retryAt = new Map<string, number>();
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    let exposure = defaultLightPollutionExposure;
+    let target = exposure;
+    let presented = exposure;
+    let lastAnimation = performance.now();
+    let opacity = skyOpacity(scene.current.visibility, nativeBasemap);
+    onExposure(exposure);
 
     const schedule = () => {
-      if (!frame) frame = requestAnimationFrame(draw);
+      if (!animation && !signal.aborted && (!presentedViewport || !map.isMoving())) animation = requestAnimationFrame(update);
     };
-    const addDaylight = () => {
-      if (!map.getLayer(lightPollutionSource) || map.getLayer(daylightLayerId)) return;
-      const layers = map.getLayersOrder();
-      map.addLayer(createDaylightLayer(map, () => latest.current.sun, () => latestExposure.current, meter),
-        layers[layers.indexOf(lightPollutionSource) + 1]);
-      setAstronomyWaterMaskEnabled(map, true);
+    const invalidate = () => { dirty = true; schedule(); };
+
+    const fetchNextTiles = () => {
+      if (signal.aborted) return;
+      clearTimeout(retryTimer);
+      for (const [key, tile] of wanted) {
+        if (downloading.size >= 4) break;
+        if (loaded.has(key) || downloading.has(key) || (retryAt.get(key) ?? 0) > performance.now()) continue;
+        downloading.add(key);
+        if (retryAt.size >= 128) retryAt.delete(retryAt.keys().next().value!);
+        retryAt.set(key, Infinity);
+        const file = `tile_${tile.z}_${tile.x}_${tile.y}.png`;
+        void loadAtlasTile(file, signal).then(image => {
+          if (!wanted.has(key)) return;
+          return cacheAstronomyTile({kind: "astronomy-tile", image, palette: tilePalette, tile}, signal).then(() => {
+            if (loaded.size >= 48) loaded.delete(loaded.keys().next().value!);
+            loaded.add(key);
+            invalidate();
+          });
+        }).then(() => retryAt.delete(key)).catch(error => {
+          if (signal.aborted) return;
+          console.warn("光污染瓦片载入失败", error);
+          retryAt.set(key, performance.now() + 30_000);
+        }).finally(() => { downloading.delete(key); fetchNextTiles(); });
+      }
+      if (downloading.size >= 4) return;
+      const nextRetry = Math.min(...Array.from(wanted.keys(), key => retryAt.get(key) ?? Infinity));
+      if (Number.isFinite(nextRetry)) retryTimer = setTimeout(fetchNextTiles, Math.max(1, nextRetry - performance.now()));
     };
-    map.on("styledata", addDaylight);
-    addDaylight();
-    repaint.current = schedule;
+    const updateTiles = () => {
+      wanted = atlasTiles(map);
+      for (const key of wanted.keys()) if (loaded.delete(key)) loaded.add(key);
+      fetchNextTiles();
+    };
+    const paintCamera = () => {
+      if (!presentedViewport) return;
+      const transform = reprojectViewport(map.transform, presentedViewport);
+      canvas.style.transform = output.style.transform = transform;
+    };
+    const invalidateCamera = () => {
+      paintCamera();
+      cameraRevision++;
+      waterRevision++;
+      invalidate();
+    };
+    const settleCamera = () => {
+      updateTiles();
+      invalidate();
+    };
+    const updateWater = (event: {sourceId?: string}) => {
+      if (!event.sourceId || !sources.has(event.sourceId)) return;
+      waterRevision++;
+      invalidate();
+    };
+    const updateWaterSources = () => {
+      const next = waterSources(map);
+      if (next.size === sources.size && Array.from(next).every(source => sources.has(source))) return;
+      sources = next;
+      waterRevision++;
+      invalidate();
+    };
+    const releaseScene = scene.subscribe(({visibility}) => {
+      const next = skyOpacity(visibility, nativeBasemap);
+      if (next === opacity) return;
+      opacity = next;
+      invalidate();
+    });
+
+    const renderFrame = async () => {
+      const {clientWidth: viewWidth, clientHeight: viewHeight} = container;
+      if (!viewWidth || !viewHeight) return;
+      const scale = Math.min(1, 4096 / Math.max(viewWidth, viewHeight));
+      const width = Math.max(1, Math.floor(viewWidth * scale)), height = Math.max(1, Math.floor(viewHeight * scale));
+      const revision = cameraRevision, waterAt = waterRevision;
+      const frameViewport = captureViewport(map.transform);
+      const state = latest.current;
+      const zoom = Math.min(lightPollutionMaxZoom, Math.max(0, Math.round(map.getZoom() - 1)));
+      if (grid?.revision !== revision) grid = {revision, value: sampleAstronomyViewport(map, viewWidth, viewHeight)};
+      const {columns, rows, vectors, mercator} = grid.value;
+      const projection = projectAstronomyDirections(map, state, viewport);
+      const rays = Float64Array.from(projection?.rays.flatMap(({x, y, color, opacity}) =>
+        [x * width / viewWidth, y * height / viewHeight, Number.parseInt(color.slice(1), 16), opacity]) ?? []);
+      const [twilightPixels, waterPixels] = await Promise.all([
+        twilight?.revision === revision && twilight.sun === state.sun ? twilight.pixels :
+          renderTwilightMask({kind: "twilight", columns, rows, width, height, vectors,
+            sun: Float64Array.from(state.sun), thresholds: twilightThresholds}, signal),
+        water?.revision === waterAt ? water.pixels :
+          renderAstronomyWaterMask({kind: "astronomy-water", width, height, viewWidth, viewHeight,
+            rings: projectWaterRings(map, sources)}, signal),
+      ]);
+      twilight = {revision, sun: state.sun, pixels: twilightPixels};
+      if (water?.pixels !== waterPixels)
+        water = {revision: waterAt, pixels: waterPixels, present: waterPixels.some(value => value >= 128)};
+      const layout = Float64Array.of(opacity, viewWidth / width, viewHeight / height,
+        projection ? projection.origin.x * width / viewWidth : -1,
+        projection ? projection.origin.y * height / viewHeight : -1);
+      const result = await renderAstronomyFrame({kind: "astronomy-frame", separateDirections: !nativeBasemap,
+        width, height, columns, rows, zoom, layout, grid: mercator, ramp: lightPollutionGrayRamp(presented), zones, twilight: twilightPixels, water: waterPixels, rays}, signal);
+      if (presentedViewport && (revision !== cameraRevision || map.isMoving() ||
+          waterAt !== waterRevision || state !== latest.current)) return;
+      if (signal.aborted || width !== Math.floor(container.clientWidth * scale) || height !== Math.floor(container.clientHeight * scale)) return;
+      const paint = (surface: HTMLCanvasElement, target: CanvasRenderingContext2D, pixels?: Uint8ClampedArray<ArrayBuffer>) => {
+        if (surface.width !== width) surface.width = width;
+        if (surface.height !== height) surface.height = height;
+        if (pixels) target.putImageData(new ImageData(pixels, width, height), 0, 0);
+        else target.clearRect(0, 0, width, height);
+        surface.style.width = `${viewWidth}px`;
+        surface.style.height = `${viewHeight}px`;
+      };
+      paint(canvas, context, result.pixels);
+      if (directionsContext) paint(output, directionsContext, result.directions);
+      presentedViewport = frameViewport;
+      canvas.style.transform = output.style.transform = revision === cameraRevision ? "" : reprojectViewport(map.transform, frameViewport);
+      setFailed(false);
+      output.dataset.astronomyFrame = "ready";
+      output.dataset.atlasReady = String(loaded.size !== 0);
+      output.dataset.waterPresent = String(water?.present === true);
+      container.dataset.twilightReady = "true";
+      container.dataset.astronomyWaterReady = "true";
+      if (result.exposure > 0) target = result.exposure;
+    };
+
+    function update(now: number) {
+      animation = 0;
+      if (signal.aborted || pending || (presentedViewport && map.isMoving())) return;
+      exposure += (target - exposure) * (1 - Math.exp(-Math.min(50, Math.max(0, now - lastAnimation)) / 350));
+      lastAnimation = now;
+      if (Math.abs(target - exposure) < .01) exposure = target;
+      const quantized = exposure === target ? target : Math.round(exposure * 50) / 50;
+      if (quantized !== presented) {
+        presented = quantized;
+        onExposure(presented);
+        dirty = true;
+      }
+      if (!dirty) {
+        if (exposure !== target) schedule();
+        return;
+      }
+      pending = true;
+      dirty = false;
+      void renderFrame().catch(error => {
+        if (!signal.aborted) {
+          setFailed(true);
+          console.warn("C++ 天文画面渲染失败", error);
+        }
+      }).finally(() => {
+        pending = false;
+        if (dirty || exposure !== target) schedule();
+      });
+    }
+    repaint.current = invalidate;
+    map.on("move", invalidateCamera);
+    map.on("moveend", settleCamera);
+    map.on("resize", invalidateCamera);
+    map.on("resize", updateTiles);
+    map.on("sourcedata", updateWater);
+    map.on("styledata", updateWaterSources);
+    const resize = new ResizeObserver(invalidate);
+    if (viewport) resize.observe(viewport);
+    updateTiles();
     schedule();
-    const resizeObserver = new ResizeObserver(schedule);
-    if (viewport) resizeObserver.observe(viewport);
-    map.on("move", schedule);
-    map.on("resize", schedule);
     return () => {
       repaint.current = null;
-      cancelAnimationFrame(frame);
-      resizeObserver.disconnect();
-      map.off("move", schedule);
-      map.off("resize", schedule);
-      map.off("styledata", addDaylight);
-      setAstronomyWaterMaskEnabled(map, false);
-      if (!map.getStyle()) return;
-      if (map.getLayer(daylightLayerId)) map.removeLayer(daylightLayerId);
-
+      controller.abort();
+      cancelAnimationFrame(animation);
+      clearTimeout(retryTimer);
+      releaseScene();
+      resize.disconnect();
+      map.off("move", invalidateCamera);
+      map.off("moveend", settleCamera);
+      map.off("resize", invalidateCamera);
+      map.off("resize", updateTiles);
+      map.off("sourcedata", updateWater);
+      map.off("styledata", updateWaterSources);
+      if (!nativeBasemap) {
+        map.off("render", alignSky);
+        setAstronomyWaterMaskEnabled(map, false);
+        canvas.remove();
+      }
+      output.getContext("2d")?.clearRect(0, 0, output.width, output.height);
+      output.style.transform = output.style.width = output.style.height = "";
+      delete output.dataset.astronomyFrame;
+      delete output.dataset.atlasReady;
+      delete output.dataset.waterPresent;
+      delete container.dataset.twilightReady;
+      delete container.dataset.astronomyWaterReady;
     };
-  }, [map, meter]);
+  }, [map, nativeBasemap, onExposure, scene]);
 
   useLayoutEffect(() => {
     latest.current = state;
-    latestExposure.current = exposure;
     repaint.current?.();
-    map.triggerRepaint();
-  }, [map, state, exposure]);
+  }, [state]);
 
-  return <canvas className="astronomy-map-overlay" ref={overlay} aria-hidden="true" />;
+  return <>
+    <canvas className={nativeBasemap ? "map-container native-astronomy-canvas" : "astronomy-map-overlay"} ref={surface} style={{transformOrigin: "0 0"}} aria-hidden="true"/>
+    {failed && <div className="map-message map-error" role="status">C++ 天文叠层暂不可用。</div>}
+  </>;
 }

@@ -946,32 +946,46 @@ assert.ok(Math.abs(scene.current.cursor.coordinate[0] - 0.0025) < 1e-12);
 
 // --- Footprint LOD policy ------------------------------------------------
 {
-  const {compileFootprintPaths,footprintPathsInView,FOOTPRINT_BREAK_DURATION}=load('FootprintGeometry');
+  const {compileFootprintPaths} = geography;
   const raw=[0,0,2,4,4,0,8,0,10,0];
-  const paths=compileFootprintPaths(raw,[0,1000,2000,FOOTPRINT_BREAK_DURATION+3000,FOOTPRINT_BREAK_DURATION+4000]);
+  const paths=compileFootprintPaths(raw,[0,1000,2000,303000,304000]);
   assert.equal(paths.length,2);
   assert.deepEqual([...paths[0][1]],[2,2]);
   assert.deepEqual([...paths[0][0]],[0,0]);
   assert.equal(raw[3],4);
   const crossing=compileFootprintPaths([179.9,0,-179.9,0],[0,1000]);
   assert(Math.abs(crossing[0][1][0]-180.1)<1e-9);
-  const visible=footprintPathsInView([...crossing,[[0,0],[1,0]]],179.95,-179.95,-1,1);
-  assert.equal(visible.length,1);
-  assert.equal(visible[0].length,2);
-  assert.equal(footprintPathsInView(paths,30,31,-1,1).length,0);
   const invalid=compileFootprintPaths([0,0,1,0,NaN,0,2,0,3,0],[0,1,2,3,4]);
   assert.equal(invalid.length,2);
   assert.equal(invalid[0].length,2);
+  const wrapped = compileFootprintPaths(Float64Array.of(179.9, 0, -179.9, 4, -179.7, 0), Float64Array.of(0, 1000, 2000));
+  assert(Math.abs(wrapped[0][1][0] - 180.1) < 1e-9, 'Smoothing takes place in the same world copy');
+  assert.equal(wrapped[0][1][1], 2);
 }
 function checkMinimapTrail() {
   const {visibleTrail,MINIMAP_TRAIL_MILLISECONDS}=loadModule(path.join('apps','desktop','src','renderer','features','export','MinimapTrail.ts'));
   assert.equal(MINIMAP_TRAIL_MILLISECONDS,60000);
-  const {trailStart, trailStride} = loadModule(path.resolve('apps/desktop/src/renderer/shared/geography.ts'));
+  const {trailStart, minimapTrailPoints, minimapZoom} = loadModule(path.resolve('apps/desktop/src/renderer/shared/geography.ts'));
   assert.equal(trailStart(0, 100000), 40000);
   assert.equal(trailStart(0, 100000, {timeBounds: [0, 120000], footprintTimestamps: []}), 40000);
   assert.equal(trailStart(0, 100000, {timeBounds: [0, 120000], footprintTimestamps: [30000, 41000, 90000, 95000, 100000, 100000]}), 90000);
   assert.equal(trailStart(0, 100000, {timeBounds: [50000, 120000], footprintTimestamps: [35000, 42000, 49000]}), 50000);
-  assert.equal(trailStride(501), 2);
+  assert.equal(minimapZoom(140), minimapZoom(200), 'The camera zoom stops changing above the maximum map speed');
+  const track = {timelineCoordinates: [179.8, 0, -179.8, 0, -179.6, 0], timelineTimestamps: [0, 40000, 80000]};
+  const samples = minimapTrailPoints(track, 70000, -179.65, 0);
+  assert.equal(samples.length, 3, 'Start and end are interpolated without drawing a future point');
+  assert.equal(samples[0].time, 10000);
+  assert(Math.abs(samples[0].x - 179.9) < 1e-9, 'Trail interpolation uses the short arc across the antimeridian');
+  assert.equal(samples[1].time, 40000);
+  assert.equal(samples[2].time, 70000);
+  const projected = minimapTrailPoints(track, 70000, -179.65, 0, {zoom: 7, bearing: 90, size: 360});
+  assert(Math.abs(projected[0].x - 180) < 1e-9 && projected[0].y > 180, 'East-up projection wraps the visible world');
+  assert.equal(projected[2].x, 180);
+  assert.equal(projected[2].y, 180);
+  const dense = {timelineCoordinates: new Float64Array(12004), timelineTimestamps: Float64Array.from({length: 6002}, (_, i) => i * 10)};
+  const bounded = minimapTrailPoints(dense, 60010, 0, 0);
+  assert(bounded.length <= 502, 'A dense trail fits in the bounded output buffer');
+  assert.equal(bounded.at(-1).time, 60010);
   const stationary = visibleTrail([{x:180,y:180,time:10},{x:180,y:180,time:20}],360);
   assert.equal(stationary.segments.length, 1);
   assert.equal(stationary.newest, 20);
@@ -993,6 +1007,10 @@ function checkMinimapHeading() {
   assert.equal(nearestAbsoluteHeading(times,headings,149),10,'Absolute attitude must use the nearest sample without angle interpolation');
   assert.equal(nearestAbsoluteHeading(times,headings,151),30);
   assert.equal(nearestAbsoluteHeading(times,headings,451),null,'Stale attitude must fall back to velocity heading');
+  assert.equal(nearestAbsoluteHeading(times,headings,150),10,'Equidistant samples prefer the earlier heading');
+  assert.equal(nearestAbsoluteHeading(times,[350,NaN,30],110),30,'Missing attitude uses the valid neighbouring sample');
+  const {calibratedHeading}=loadModule(path.join('apps','desktop','src','renderer','shared','geography.ts'));
+  assert.equal(calibratedHeading(100,350,0,0,200,40),10,'Calibration interpolates the offset and wraps the result');
 }
 checkMinimapHeading();
 

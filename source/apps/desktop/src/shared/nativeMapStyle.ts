@@ -170,13 +170,27 @@ export function nativeViewportBasemapStyle(provider: StyleSpecification, visibil
   return {style: {...style, layers}, layersByGroup};
 }
 
+export function annotationLayers(source: string, prefix: string, includePhotos: boolean): LayerSpecification[] {
+  const color: ExpressionSpecification = ["to-color", ["get", "color"], "#55cfff"];
+  const selected: ExpressionSpecification = ["boolean", ["get", "selected"], false];
+  return [
+    {id: `${prefix}-routes`, type: "line", source, filter: ["==", ["geometry-type"], "LineString"],
+      layout: {"line-cap": "round", "line-join": "round"},
+      paint: {"line-color": color, "line-width": ["case", selected, 3, 2]}},
+    {id: `${prefix}-points`, type: "circle", source,
+      filter: includePhotos
+        ? ["all", ["==", ["geometry-type"], "Point"], ["!=", ["get", "role"], "photo"]]
+        : ["==", ["geometry-type"], "Point"],
+      paint: {"circle-color": color, "circle-radius": ["case", selected, 4, 2.5],
+        "circle-stroke-color": "#fff", "circle-stroke-width": 0.75}},
+  ];
+}
+
 export function styleWithAnnotations(style: StyleSpecification, annotations: FeatureCollection<Geometry>): StyleSpecification {
   const source = "replaymod-annotations";
   if (Object.hasOwn(style.sources, source) || style.layers.some(({id}) => id.startsWith(`${source}-`))) {
     throw new Error("底图样式已占用标注图层标识。");
   }
-  const color: ExpressionSpecification = ["to-color", ["get", "color"], "#55cfff"];
-  const selected: ExpressionSpecification = ["boolean", ["get", "selected"], false];
   return {
     ...style,
     sources: {...style.sources, [source]: {type: "geojson", data: annotations}},
@@ -184,13 +198,7 @@ export function styleWithAnnotations(style: StyleSpecification, annotations: Fea
       {id: `${source}-photos`, type: "circle", source, filter: ["==", ["get", "role"], "photo"],
         paint: {"circle-color": "#ffe36e", "circle-opacity": .82, "circle-radius": ["interpolate", ["linear"], ["zoom"], ...photoPointRadiusStops],
           "circle-blur": .15}},
-      {id: `${source}-routes`, type: "line", source, filter: ["==", ["geometry-type"], "LineString"],
-        layout: {"line-cap": "round", "line-join": "round"},
-        paint: {"line-color": color, "line-width": ["case", selected, 3, 2]}},
-      {id: `${source}-points`, type: "circle", source,
-        filter: ["all", ["==", ["geometry-type"], "Point"], ["!=", ["get", "role"], "photo"]],
-        paint: {"circle-color": color, "circle-radius": ["case", selected, 4, 2.5],
-          "circle-stroke-color": "#fff", "circle-stroke-width": 0.75}},
+      ...annotationLayers(source, source, true),
     ],
   };
 }

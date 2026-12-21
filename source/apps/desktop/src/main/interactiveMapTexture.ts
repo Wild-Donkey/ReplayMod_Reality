@@ -5,7 +5,7 @@ import {createInterface} from "node:readline";
 import {MessageChannelMain, type WebFrameMain} from "electron";
 import {assertCanStartChild, trackChild} from "../../../../packages/media/src/childProcesses";
 import type {InteractiveMapOverlay} from "../shared/nativeMapStyle";
-import type {InteractiveMapCamera, MacPixelFrame, WindowsSharedFrame} from "../shared/interactiveFrame";
+import type {InteractiveMapCamera, InteractiveMapTransport, MacPixelFrame, WindowsSharedFrame} from "../shared/interactiveFrame";
 
 type TextureMessage = ({frame: null} | (Omit<WindowsSharedFrame, "pixelFormat"> & {format: number})) &
   {completed?: number};
@@ -14,8 +14,8 @@ type TextureTarget = {
   executable: string;
   target: WebFrameMain; displayPid: number; canvasId: string; onError: (error: unknown) => void;
 };
-type MapTextureInput = {libraries: string; width: number; height: number; scale: number; style: string; cachePath?: string;
-  preview?: boolean; hdrHeadroom?: number};
+type MapTextureInput = {transport: InteractiveMapTransport; libraries: string; width: number; height: number; scale: number; style: string; cachePath?: string;
+  preview?: boolean};
 
 export function openInteractiveMapTexture(options: TextureTarget & MapTextureInput) {
   const stream = openInteractiveTexture(options, options);
@@ -36,7 +36,7 @@ export function openInteractiveMapTexture(options: TextureTarget & MapTextureInp
     selectTransit() { stream.updateFeatures("select-transit", "1", lastCamera); },
     meterTerrain() { stream.updateFeatures("meter-terrain", "1", lastCamera); },
     setHdrHeadroom(headroom: number) {
-      if (process.platform === "win32") stream.updateFeatures("hdr-headroom", String(headroom), lastCamera);
+      if (options.transport === "dxgi") stream.updateFeatures("hdr-headroom", String(headroom), lastCamera);
     },
     close: stream.close,
   };
@@ -47,11 +47,11 @@ export function openInteractiveTexture(options: TextureTarget, map?: MapTextureI
   const {executable, target, displayPid, canvasId, onError} = options;
   const {port1, port2} = new MessageChannelMain();
   target.postMessage("native-map:textures", canvasId, [port2]);
-  const macPixels = process.platform === "darwin" && Boolean(map);
+  const macPixels = map?.transport === "rgba-pipe";
   const args = macPixels && map ? ["--interactive-map", String(map.width), String(map.height), String(map.scale),
     ...(map.preview ? ["preview"] : [])]
     : map ? ["--interactive-map", String(map.width), String(map.height), String(map.scale), String(displayPid),
-    ...(map.hdrHeadroom ? ["hdr", String(map.hdrHeadroom)] : map.preview ? ["preview"] : [])]
+    ...(map.preview ? ["preview"] : [])]
     : ["--interactive-hud", String(displayPid)];
   const child = trackChild(spawn(executable, args, {
     windowsHide: true,

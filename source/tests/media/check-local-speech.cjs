@@ -1,5 +1,5 @@
-const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),assert=require('node:assert/strict'),cp=require('node:child_process'),ts=require('typescript');
-require.extensions['.ts']=(m,f)=>m._compile(ts.transpileModule(fs.readFileSync(f,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText,f);
+const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),assert=require('node:assert/strict'),cp=require('node:child_process');
+require('../load-typescript.cjs');
 const {LocalQwen,validateLocalTranscript}=require('../../packages/media/src/local-qwen.ts');
 const cue={startTimeSeconds:0,endTimeSeconds:.5,text:'中文'};
 assert.equal(validateLocalTranscript({sentences:[cue],words:[cue]},1).words[0].text,'中文');

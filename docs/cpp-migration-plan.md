@@ -154,8 +154,6 @@ macOS 实机使用带创建时间的合成 MP4，验证了媒体缓存恢复、r
 
 同一段素材也通过了 macOS 完整 Electron 链路验收。一次实测从 renderer 发起请求到收到结果用时 893.7 ms，返回 691 个点并应用 68 条姿态约束。原生拟合没有回退，关窗后整个测试进程树均已退出。此用时不含初次读取足迹或媒体探测，不以它和独立 ExifTool 提取用时相减。
 
-从 `source/` 执行 `node tests/start/check-shutdown.cjs window` 时，同时设置 `REPLAYMOD_CHECK_DJI_VIDEO` 和 `REPLAYMOD_CHECK_DJI_FOOTPRINT` 即可复验。路径可以是绝对路径，或相对于 `source/` 的路径。验证使用隔离应用配置并读取本地素材。
-
 第 1 版同批合成输入取六次中位数。测量涵盖拟合及输出打包，C++ 侧另含子进程启动和输入输出传输。姿态输入已经提取，数据从 worker 内开始计时。
 
 | 片段和输出采样率 | TypeScript | C++ 试点 |
@@ -193,9 +191,9 @@ macOS arm64 已在临时目录完成 Forge 打包。直接运行包内 `Contents
 
 `cpp-migration` 分支的 GitHub Actions 已在 Windows x64 和 Linux x64 上通过类型检查、C++ 核心对照和 Forge 打包握手。检查对应代码提交 `618366a`。[Native migration checks](https://github.com/Wild-Donkey/ReplayMod_Reality/actions/runs/45811262217)
 
-用 `npm --prefix source run bench:native` 可重跑 CSV、10 Hz 拟合和时间轴抽样测试。追加 `-- csv`、`-- trajectory` 或 `-- timeline` 可单独测量。脚本使用仓库样本和临时合成输入，计时从一轮预热后开始。
+用 `npm --prefix source run bench:native` 可重跑 CSV、10 Hz 拟合和时间轴抽样测试。追加 `-- csv`、`-- trajectory` 或 `-- timeline` 可单独测量。脚本使用仓库样本和临时合成输入，计时从一轮预热后开始。CSV 基准使用与桌面一致的数据集服务，每轮导入后释放数据集。
 
-macOS 开发环境已通过 `npm --prefix source run check`、原生核心对照和打包检查。带 FFmpeg/FFprobe 的 macOS 或 Linux 图形环境可设置 `REPLAYMOD_CHECK_NATIVE_TRAJECTORY=1` 后，从 `source/` 执行 `node tests/start/check-shutdown.cjs window`，重跑合成 MP4 的完整轨迹链路。
+macOS 开发环境已通过 `npm --prefix source run check`、原生核心对照和打包检查。
 
 ### 数据集缓存和 IPC 表示
 
@@ -212,17 +210,15 @@ macOS arm64 打包版另用同一份 50 万点合成足迹对照 TypeScript 与 
 | 进程启动到 renderer 经 IPC 收到数据 | 1,050.3 ms | 722.5 ms |
 | 此期间进程树采样 RSS 峰值 | 756.7 MiB | 670.4 MiB |
 
-耗时包含应用启动、页面加载、导入和 IPC，测量端点是 renderer 成功收到定宽数据。每约 25 ms 加总进程树 RSS，可能重复计入共享页，也可能漏过采样间的瞬时峰值。每轮均验证收到 50 万点、使用新的隔离应用配置，并正常退出。macOS 可运行 `npm --prefix source run check:native-package -- --benchmark-csv` 复核。
+耗时包含应用启动、页面加载、导入和 IPC，测量端点是 renderer 成功收到定宽数据。每约 25 ms 加总进程树 RSS，可能重复计入共享页，也可能漏过采样间的瞬时峰值。每轮均验证收到 50 万点、使用新的隔离应用配置，并正常退出。
 
-在独立 Electron WebGL 2 窗口中，用 32 × 32 足迹渲染目标和 50 万点对照首次绘制。每次创建足迹层，计时包含着色器与缓冲初始化、坐标上传、绘制和同步像素读回。预热一次后交替各跑三次，中位数为普通数组 85.90 ms、Float64Array 86.30 ms，采样像素一致。此测试未包含网络底图、全尺寸窗口或 Electron 数据导入。可用 `npm --prefix source run check:footprint:gpu` 复核。
+在独立 Electron WebGL 2 窗口中，用 32 × 32 足迹渲染目标和 50 万点对照首次绘制。每次创建足迹层，计时包含着色器与缓冲初始化、坐标上传、绘制和同步像素读回。预热一次后交替各跑三次，中位数为普通数组 85.90 ms、Float64Array 86.30 ms，采样像素一致。此测试未包含网络底图、全尺寸窗口或 Electron 数据导入。当前 `npm --prefix source run check:footprint:gpu` 比较两种输入的首帧像素。
 
 `npm --prefix source run check:picking:gpu` 另以 18 万定宽轨迹点验证了 DPR 1、2、3 下的地图与时间轴拾取。渲染轨迹的坐标和时间戳直接使用输入数组的底层缓冲。
 
 ### 导出链路验收
 
 macOS 使用独立应用配置，以 C++ 导入合成轨迹，再从真实 Electron 界面导出仅含仪表的透明 WebM。FFprobe 确认 1280 × 720、24 fps、24 帧和 Alpha 标记。用 libvpx-vp9 解码首帧后，同时验证了非透明的仪表内容和透明背景。该次导出的应用内部计时为 634 ms，绘制 12 ms、像素读取 27 ms、写帧调用 507 ms、编码收尾 117 ms。分项存在重叠，以整段计时为准。另已通过 `check:export:encoder` 的帧序、透明度、取消和合成检查。
-
-带 FFmpeg/FFprobe 的 macOS 或 Linux 图形环境可从 `source/` 设置 `REPLAYMOD_CHECK_TYPED_EXPORT=1`，运行 `node tests/start/check-shutdown.cjs window`。测试使用 1 秒合成轨迹和临时输出文件，关闭在线小地图以隔离瓦片与网络耗时。
 
 ### 时间轴指标基线
 
@@ -330,7 +326,7 @@ macOS 上通过 `check:native-core`、`check:engine` 和 `check:shutdown -- wind
 - **轨迹处理。** 拟合协议第 3 版接收 DJI 四元数，C++ 负责姿态校验、排序、转航向、相机航向校准和输出。拟合缓存换用新版键。`--trajectory-columns` 选择带时间上下文的拟合输入，合并预览和导出的拟合结果，必要时用原始高程插值，并整理航向和定位列。ExifTool 继续读取原视频元数据。
 - **飞行识别。** 全量和增量识别都通过 `--detect-flights` 计算离地高度、飞行点、连续飞行段、巡航断档桥接和趟次统计。渲染端恢复识别缓存、展开定宽结果、匹配机场和显示候选航班。覆盖旧请求或关窗时取消原生识别。
 
-旧时间轴、轨迹列、飞行判定和主图足迹 LOD 的 TypeScript 副本已删除，回归测试改为检查原生结果。历史算法由性能脚本按需从 Git 基线加载。macOS 通过全项目检查、原生结果回归、媒体对齐及 GPU 地形检查。地形检查使用真实 Electron GPU 路径和模拟瓦片，覆盖日期变更线、极区、湖中岛、海陆边界及取消。Electron 完整链路通过时间轴、轨迹选点和合并、飞行识别 IPC 检查，并输出 24 帧透明 WebM。应用关窗后的进程树已清理。macOS arm64 的 Forge 打包检查也通过，包内核心可握手、探活并正常退出。
+旧时间轴、轨迹列、飞行判定和主图足迹 LOD 的 TypeScript 副本已删除，回归测试改为检查原生结果。macOS 通过全项目检查、原生结果回归、媒体对齐及 GPU 地形检查。地形检查使用真实 Electron GPU 路径和模拟瓦片，覆盖日期变更线、极区、湖中岛、海陆边界及取消。Electron 完整链路通过时间轴、轨迹选点和合并、飞行识别 IPC 检查，并输出 24 帧透明 WebM。应用关窗后的进程树已清理。macOS arm64 的 Forge 打包检查也通过，包内核心可握手、探活并正常退出。
 
 #### 初次迁移实测
 
@@ -352,7 +348,7 @@ macOS 上通过 `check:native-core`、`check:engine` 和 `check:shutdown -- wind
 
 时间轴测量已建立的会话，C++ 计入 Node 管道往返。首次启动、上传 50 万点并返回单个速度点耗时 149.34 ms。飞行与轨迹列测量包括每次启动子进程、传输和 JS 结果展开，未计 Electron IPC。轨迹列这两行仅测选点及合并，拟合和 ExifTool 均不计入。地形测量含 Electron IPC、原生管道往返和 PNG 编解码，使用本地合成瓦片。所有结果均不含下载及绘制。24 小时视窗的速度和连续密度延迟下降；足迹像素计数、地形单瓦片、飞行判定和轨迹列处理的往返耗时增加。
 
-用 `REPLAYMOD_BENCH_BASELINE=8aa094b npm --prefix source run bench:native -- all` 复测。可单独指定 `timeline`、`flight` 或 `trajectory-columns`。地形用 `REPLAYMOD_BENCH_BASELINE=8aa094b npm --prefix source run check:terrain:gpu`。省略环境变量时执行当前实现及现有回归，测试不依赖 Git 历史。Windows 和 Linux 尚未复测。
+用 `npm --prefix source run bench:native -- all` 测量当前实现。可单独指定 `timeline`、`flight` 或 `trajectory-columns`。地形回归用 `npm --prefix source run check:terrain:gpu`。Windows 和 Linux 尚未复测。
 
 ### 常驻数据集和服务线程
 
@@ -381,7 +377,7 @@ macOS 上通过 `check:native-core`、`check:engine` 和 `check:shutdown -- wind
 - **轨迹拟合加合并。** 两条路径都拟合相同的 10 分钟轨迹，输出相同的显示列。初次 C++ 路径分别调用拟合和合并，并经过旧路径的结果解包和打包；常驻执行一次请求并返回显示列。两者均计入 Node 到原生进程往返。ExifTool、Electron IPC、绘制和首次导入均在计时范围之外。上方历史表的 5.31 / 202.69 ms 仅测合并，当前服务的合并耗时暂无独立测量。
 - **平滑速度曲线。** 常驻路径的 24 小时窗口、3,841 个采样点本轮耗时 5.69 ms。初次迁移的 4.55 ms 来自另一组同等规模的合成轨迹，其时间轴也已有常驻会话。
 
-用 `REPLAYMOD_BENCH_BASELINE=8aa094b npm --prefix source run bench:native -- resident` 复测同输入对比。地形用 `REPLAYMOD_BENCH_BASELINE=8aa094b npm --prefix source run check:terrain:gpu`。macOS 已验证按句柄并发查询、数据集释放、轨迹拟合取消、飞行高程断点恢复、GPU 地形、24 帧透明 WebM 导出及关窗回收。Windows 和 Linux 的常驻路径尚未复验。
+用 `npm --prefix source run bench:native -- resident` 测量当前常驻模式。当前地形回归用 `npm --prefix source run check:terrain:gpu`。macOS 已验证按句柄并发查询、数据集释放、轨迹拟合取消、飞行高程断点恢复、GPU 地形、24 帧透明 WebM 导出及关窗回收。Windows 和 Linux 的常驻路径尚未复验。
 
 #### 512 × 512 地形瓦片分段归因
 
@@ -399,7 +395,7 @@ macOS 上通过 `check:native-core`、`check:engine` 和 `check:shutdown -- wind
 
 同一 C++ 编码路径仅返回 PNG 时，PNG 大小仍为 9,259 字节，编码耗时也几乎一致。省去 2 MiB 的浮点结果后，总耗时从 11.60 ms 降到 8.35 ms。这个差值包含浮点列的生成、组帧、进程间往返和结果拷贝。管道和 Electron 的时间由各自外层计时扣除已知阶段得到，其中还包含调度和桥接开销。
 
-用 `REPLAYMOD_BENCH_BASELINE=8aa094b npm --prefix source run check:terrain:gpu` 复测。该轮通过 GPU 地形回归。该轮生产路径保留了兼容 PNG。分段计时仅由基准显式开启。
+该轮通过 GPU 地形回归，生产路径保留了兼容 PNG。
 
 #### 地形瓦片仅输出原始浮点纹理
 
@@ -407,7 +403,7 @@ macOS 上通过 `check:native-core`、`check:engine` 和 `check:shutdown -- wind
 
 macOS arm64 用上节同一张 15,134 字节的瓦片及同一湖面几何复测。预热一轮，取 12 轮中位数。当前浮点路径为 **4.20 ms**，其中 PNG 解码 **0.69 ms**，水域栅格化 **0.25 ms**，高程和材质计算 **0.25 ms**。本轮旧 Canvas 基线为 **5.65 ms**。上一轮带兼容 PNG 的 C++ 路径为 **11.60 ms**，其中重编码 **6.52 ms**。当前路径相较上一轮少 **7.40 ms**，约 **64%**。旧 Canvas 基线包含兼容 PNG 编码。计时到渲染端收到结果，包含原生管道和 Electron IPC，下载、MapLibre 瓦片调度和 GPU 上传不计入。
 
-通过 `check:terrain:gpu` 和沿海遮罩测试，覆盖湖面高程、湖中岛、陆地裁剪、请求取消、GPU 初始化失败和实际 WebGPU 设备销毁。复测命令为 `REPLAYMOD_BENCH_BASELINE=8aa094b npm --prefix source run check:terrain:gpu`。
+当前 `check:terrain:gpu` 覆盖湖面高程、湖中岛、陆地裁剪、请求取消、GPU 初始化失败和实际 WebGPU 设备销毁。
 
 #### 地图地形移除应用 IPC 载荷
 
@@ -417,8 +413,7 @@ macOS arm64 用上节同一张 15,134 字节的瓦片及同一湖面几何复测
 
 macOS arm64 上沿用同一张 15,134 字节的 512 × 512 瓦片和同一湖面几何，取 12 轮中位数。渲染端收到 2 MiB 原始纹理的耗时为 **1.60 ms**，比上一节常驻核心路径的 **4.20 ms** 少约 **62%**。本轮 Canvas 基线为 **6.75 ms**。计时包括工作线程调度及 WebAssembly 内存到浮点缓冲区的拷贝。瓦片下载和 WebGPU 上传在计时范围之外。
 
-`check:terrain:gpu` 在沙盒渲染器内禁止调用 Electron 桥接，仍验证地图瓦片、路线剖面、请求取消和 GPU 设备丢失。沿海遮罩检查使用同一 C++ 模块。另用打包后的 Vite 资源验证了沙盒窗口从本地文件加载工作线程。修改 C++ 地形源码后，使用 WASI SDK 27 和 `node source/scripts/native/build-terrain-wasm.cjs` 重新生成随源码分发的模块，`WASI_SDK_PATH` 指向 SDK 安装目录。
-
+`check:terrain:gpu` 在沙盒渲染器内禁止调用 Electron 桥接，仍验证地图瓦片、路线剖面、请求取消和 GPU 设备丢失。该命令包含沿海遮罩检查。另用打包后的 Vite 资源验证了沙盒窗口从本地文件加载工作线程。修改 C++ 地形源码后，使用 WASI SDK 27 和 `node source/scripts/native/build-terrain-wasm.cjs` 重新生成随源码分发的模块，`WASI_SDK_PATH` 指向 SDK 安装目录。
 
 #### 飞行筛查地形按缓存文件引用读取
 

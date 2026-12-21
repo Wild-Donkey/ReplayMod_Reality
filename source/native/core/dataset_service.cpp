@@ -35,7 +35,7 @@ namespace {
 using Id = std::uint64_t;
 constexpr double max_id = 9'007'199'254'740'991.;
 constexpr double max_frame = 256 * 1024 * 1024;
-enum Command { open_csv, timeline, footprint, select_trajectory, release, fit, cancel, flights, ping = 10, ground_begin, ground_plan, ground_tile, ground_checkpoint, ground_flights, export_slice, fit_export };
+enum Command { open_csv, timeline, footprint, select_trajectory, release, fit, cancel, ping = 10, ground_begin, ground_plan, ground_tile, ground_checkpoint, ground_flights, export_slice, fit_export };
 
 using binary_columns::read;
 using binary_columns::write;
@@ -177,13 +177,13 @@ public:
             reply(request.id, 0, {});
             return;
         }
-        if (command == fit || command == fit_export || command == flights || command == ground_flights) {
+        if (command == fit || command == fit_export || command == ground_flights) {
             request.cancelled = std::make_shared<std::atomic_bool>(false);
             std::lock_guard<std::mutex> lock(jobs_mutex);
             jobs.emplace(request.id, request.cancelled);
         }
         const auto worker_id = command == export_slice ? export_slice : command == fit || command == fit_export ? select_trajectory :
-            command >= ground_begin ? flights : command;
+            command >= ground_begin ? ground_flights : command;
         auto& worker = workers[worker_id];
         if (!worker) worker = std::make_unique<Worker>([this](Request current) { run(std::move(current)); });
         // The shared trajectory worker handles selection and fitting in the order requested.
@@ -301,22 +301,8 @@ private:
                                                        - columns.timestamps.begin());
             const auto& elevations = ground.samples();
             const auto values = first ? elevations.data() + first : elevations.data();
-            return detect_dataset_flights(columns, first, values, elevations.size() - first, query[2], output, true) &&
+            return detect_dataset_flights(columns, first, values, elevations.size() - first, query[2], output) &&
                 !*request.cancelled ? nullptr : "飞行识别已取消或输入无效。";
-        }
-        if (command == flights) {
-            std::array<double, 2> parameters;
-            const auto& columns = source->derived ? source->derived->timeline : source->source->timeline();
-            if (!read(input, parameters) || !valid_count(parameters[0], double(columns.timestamps.size()))) {
-                return "Invalid flight detection range";
-            }
-            const auto offset = static_cast<std::size_t>(parameters[0]);
-            std::vector<double> elevations(columns.timestamps.size() - offset);
-            if (*request.cancelled || !read(input, elevations) || input.peek() != std::char_traits<char>::eof() ||
-                !detect_dataset_flights(columns, offset, elevations.data(), elevations.size(), parameters[1], output) || *request.cancelled) {
-                return "飞行识别已取消或输入无效。";
-            }
-            return nullptr;
         }
         if (command == select_trajectory) {
             std::array<double, 2> times;

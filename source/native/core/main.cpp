@@ -4,7 +4,6 @@
 #include "dataset_service.h"
 #include "flight_detection.h"
 #include "footprint_lod.h"
-#include "location_csv.h"
 #include "trajectory_columns.h"
 #include "trajectory_fit.h"
 #include "timeline_metrics.h"
@@ -12,7 +11,6 @@
 // Version 1 uses one ASCII command and one response per line.
 // EOF on stdin also shuts down the sidecar when its parent exits.
 int main(int argc, char** argv) {
-    if (argc == 2 && std::string_view(argv[1]) == "--import-location-csv") return import_location_csv();
     if (argc == 2 && std::string_view(argv[1]) == "--fit-trajectory") return fit_trajectory_stream();
     if (argc == 2 && std::string_view(argv[1]) == "--footprint-lod") return serve_footprint_lod();
     if (argc == 2 && std::string_view(argv[1]) == "--detect-flights") return detect_flights_stream();

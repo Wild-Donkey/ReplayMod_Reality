@@ -35,9 +35,8 @@ export function timelineQueryTimes(query: TimelineMetricQuery): Float64Array | u
 }
 
 export function frameMetricQuery(start: number, firstIndex: number, fps: number, count: number,
-    compact: boolean, operation: "frameMetrics" | "mapFrameMetrics" = "frameMetrics"): TimelineMetricQuery {
-  const query: TimelineMetricQuery = {operation, start, end: start, count, frameGrid: {firstIndex, fps}};
-  return compact ? query : {operation, start, end: start, count, times: timelineQueryTimes(query)};
+    operation: "frameMetrics" | "mapFrameMetrics" = "frameMetrics"): TimelineMetricQuery {
+  return {operation, start, end: start, count, frameGrid: {firstIndex, fps}};
 }
 
 export function frameMetricStride(operation: TimelineMetricQuery["operation"]) {

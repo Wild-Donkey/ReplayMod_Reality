@@ -586,33 +586,6 @@ private:
   Com<ID3D11RenderTargetView> background_target;
 };
 
-Com<ID3D11Texture2D> test_overlay(ID3D11Device1* target, UINT width, UINT height) {
-  D3D11_TEXTURE2D_DESC desc{};
-  desc.Width = width;
-  desc.Height = height;
-  desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
-  desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-  desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-  ID3D11Texture2D* raw = nullptr;
-  check(target->CreateTexture2D(&desc, nullptr, &raw), "Create diagnostic overlay texture");
-  Com<ID3D11Texture2D> texture(raw);
-  ID3D11RenderTargetView* raw_view = nullptr;
-  check(target->CreateRenderTargetView(texture.get(), nullptr, &raw_view), "Create diagnostic overlay surface");
-  Com<ID3D11RenderTargetView> view(raw_view);
-  ID3D11DeviceContext1* raw_context = nullptr;
-  target->GetImmediateContext1(&raw_context);
-  Com<ID3D11DeviceContext1> context(raw_context);
-  constexpr float transparent[]{ 0, 0, 0, 0 };
-  constexpr float half_red[]{ 0.5f, 0, 0, 0.5f };
-  constexpr float opaque_green[]{ 0, 1, 0, 1 };
-  const RECT left{ 0, 0, static_cast<LONG>(width / 3), static_cast<LONG>(height) };
-  const RECT middle{ left.right, 0, static_cast<LONG>(2 * width / 3), left.bottom };
-  context->ClearRenderTargetView(view.get(), transparent);
-  context->ClearView(view.get(), half_red, &left, 1);
-  context->ClearView(view.get(), opaque_green, &middle, 1);
-  return texture;
-}
-
 struct MediaFoundation {
   MediaFoundation() {
     check(CoInitializeEx(nullptr, COINIT_MULTITHREADED), "CoInitializeEx");
@@ -783,26 +756,10 @@ EncoderMediaType encoder_media_type(IMFSinkWriter* writer, DWORD stream) {
   return result;
 }
 
-void encode_probe(ID3D11Device1* target, ID3D11Texture2D* texture, const wchar_t* filename) {
-  const MediaFoundation mf;
-  D3D11_TEXTURE2D_DESC desc{};
-  texture->GetDesc(&desc);
-  DWORD stream = 0;
-  const auto writer = create_probe_writer(target, filename, desc.Width, desc.Height, 60, 1, stream);
-  for (LONGLONG frame = 0; frame < 60; ++frame) {
-    const auto time = frame * 10000000 / 60;
-    write_texture(writer.get(), stream, texture, 0, time, (frame + 1) * 10000000 / 60 - time);
-  }
-  check(writer->Finalize(), "Finalize H.264 MP4");
-}
-
 struct SharedTexture {
   Com<ID3D11Device1> device;
   Com<ID3D11Texture2D> texture;
-  UINT adapter;
 };
-
-SharedTexture import_texture(HANDLE handle);
 
 void update_overlay(ID3D11Device1* target, ID3D11Texture2D* source,
   Com<ID3D11Texture2D>& texture) {
@@ -837,12 +794,6 @@ void update_overlay(ID3D11Device1* target, ID3D11Texture2D* source,
     context->Flush();
     check(mutex->ReleaseSync(0), "Release shared overlay");
   }
-}
-
-Com<ID3D11Texture2D> copy_overlay(ID3D11Device1* target, ID3D11Texture2D* source) {
-  Com<ID3D11Texture2D> texture;
-  update_overlay(target, source, texture);
-  return texture;
 }
 
 struct DecodedFrame {
@@ -1010,17 +961,10 @@ void transcode_hdr10(const wchar_t* source, const wchar_t* destination, bool pro
   std::cout << "Native HDR10 transcode finished " << frames << " P010 frames.\n";
 }
 
-void transcode_probe(const wchar_t* source, const wchar_t* output, bool composite, HANDLE handle = nullptr) {
+void transcode_probe(const wchar_t* source, const wchar_t* output) {
   const MediaFoundation mf;
-  auto shared = handle ? import_texture(handle) : SharedTexture{ device(), nullptr, 0 };
-  const auto& target = shared.device;
+  const auto target = device();
   VideoInput input(target.get(), source);
-  std::optional<OverlayBlend> overlay;
-  if (composite) {
-    const auto texture = shared.texture ? copy_overlay(target.get(), shared.texture.get())
-      : test_overlay(target.get(), input.width, input.height);
-    overlay.emplace(target.get(), texture.get(), input.width, input.height);
-  }
   DWORD stream = 0;
   const auto writer = create_probe_writer(target.get(), output, input.width, input.height, input.rate, input.denominator, stream);
   LONGLONG first_time = 0;
@@ -1030,12 +974,7 @@ void transcode_probe(const wchar_t* source, const wchar_t* output, bool composit
     const auto frame = input.next();
     if (!frame) break;
     source_format = frame->format;
-    auto converted = convert_texture(target.get(), frame->texture.get(), frame->subresource, input.width, input.height,
-      overlay ? DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_NV12);
-    if (overlay) {
-      overlay->draw(converted.get());
-      converted = convert_texture(target.get(), converted.get());
-    }
+    auto converted = convert_texture(target.get(), frame->texture.get(), frame->subresource, input.width, input.height);
     if (!frames) first_time = frame->timestamp;
     write_texture(writer.get(), stream, converted.get(), 0, frame->timestamp - first_time, frame->duration);
     ++frames;
@@ -1043,9 +982,7 @@ void transcode_probe(const wchar_t* source, const wchar_t* output, bool composit
   if (!frames) throw std::runtime_error("No source video frames decoded");
   check(writer->Finalize(), "Finalize transcoded H.264 MP4");
   std::cout << "{\"decodedGpuFrames\":" << frames << ",\"sourceDxgiFormat\":" << source_format
-    << ",\"width\":" << input.width << ",\"height\":" << input.height
-    << ",\"gpuComposite\":" << (composite ? "true" : "false")
-    << ",\"sharedOverlay\":" << (handle ? "true" : "false") << "}\n";
+    << ",\"width\":" << input.width << ",\"height\":" << input.height << "}\n";
 }
 
 SharedTexture import_texture(HANDLE handle) {
@@ -1062,7 +999,7 @@ SharedTexture import_texture(HANDLE handle) {
     try {
       auto target = device(adapter.get());
       auto texture = open_texture(target.get(), handle);
-      return { std::move(target), std::move(texture), index };
+      return { std::move(target), std::move(texture) };
     }
     catch (const std::exception& error) {
       last_error = error.what();
@@ -1071,29 +1008,16 @@ SharedTexture import_texture(HANDLE handle) {
   throw std::runtime_error(last_error);
 }
 
-void inspect(HANDLE handle, const wchar_t* output) {
-  const auto shared = import_texture(handle);
-  const auto converted = convert_texture(shared.device.get(), shared.texture.get());
-  if (output) encode_probe(shared.device.get(), converted.get(), output);
-  D3D11_TEXTURE2D_DESC desc{};
-  shared.texture->GetDesc(&desc);
-  std::cout << "{\"adapter\":" << shared.adapter << ",\"width\":" << desc.Width
-    << ",\"height\":" << desc.Height << ",\"format\":" << desc.Format
-    << ",\"convertedFormat\":\"NV12\"";
-  if (output) std::cout << ",\"encodedFrames\":60";
-  std::cout << "}\n";
-}
-
 struct TestTexture {
   Com<ID3D11Texture2D> texture;
   Handle handle;
 };
 
-TestTexture shared_test_texture(ID3D11Device1* source, const float* color, bool scaled = false,
-  UINT top = 0, bool cropped = false, UINT rows = 1) {
+TestTexture shared_test_texture(ID3D11Device1* source, const float* color,
+  UINT top, bool cropped, UINT rows) {
   D3D11_TEXTURE2D_DESC desc{};
-  desc.Width = scaled ? 2880 : 1920;
-  const UINT full_height = scaled ? 1620 : 1080;
+  desc.Width = 2880;
+  constexpr UINT full_height = 1620;
   const UINT scaled_top = top * full_height / 1080;
   desc.Height = cropped ? full_height - scaled_top : full_height;
   desc.Height *= rows;
@@ -1146,71 +1070,59 @@ TestTexture shared_test_texture(ID3D11Device1* source, const float* color, bool 
   return { std::move(owned), Handle(handle) };
 }
 
-void self_test(const wchar_t* output, const wchar_t* source_video = nullptr, UINT frame_count = 0,
-  UINT overlay_top = 0, bool cropped = false, bool mixed = false, bool reuse = false, UINT rows = 1) {
-  if (frame_count > 3600) throw std::runtime_error("Diagnostic frame count exceeds 3600");
+void stream_self_test(const wchar_t* output, const wchar_t* source_video, UINT frame_count,
+  UINT overlay_top, bool cropped, bool mixed, bool reuse, UINT rows) {
+  if (!frame_count || frame_count > 3600) throw std::runtime_error("Diagnostic needs 1 to 3600 frames");
   if (overlay_top >= 1080) throw std::runtime_error("Diagnostic overlay top must be below 1080");
-  const bool stream = frame_count != 0;
   const auto source = device();
   const float green[]{ 0.0f, 0.75f, 0.0f, 1.0f };
   const float red[]{ 0.75f, 0.0f, 0.0f, 1.0f };
-  const auto exported = shared_test_texture(source.get(), green, stream, overlay_top, cropped, rows);
-  const auto alternate = stream && rows == 1 ? shared_test_texture(source.get(), red, true, overlay_top, cropped) : TestTexture{};
+  const auto exported = shared_test_texture(source.get(), green, overlay_top, cropped, rows);
+  const auto alternate = rows == 1 ? shared_test_texture(source.get(), red, overlay_top, cropped, 1) : TestTexture{};
   wchar_t executable[32768];
   const auto length = GetModuleFileNameW(nullptr, executable, ARRAYSIZE(executable));
   if (length == 0 || length >= ARRAYSIZE(executable)) throw std::runtime_error("GetModuleFileNameW failed");
-  const auto share = std::to_wstring(GetCurrentProcessId()) + L" "
-    + std::to_wstring(reinterpret_cast<std::uintptr_t>(exported.handle.get()));
-  std::wstring command = L"\"" + std::wstring(executable, length) + L"\" ";
-  if (stream) command += L"--stream-composite \"" + std::wstring(source_video) + L"\" \"" + output + L"\" "
-    + std::to_wstring(GetCurrentProcessId()) + L" 60 " + std::to_wstring(frame_count) + L" 4000000";
-  else if (source_video) command += L"--composite-shared-probe \"" + std::wstring(source_video) + L"\" \"" + output + L"\" " + share;
-  else {
-    command += share;
-    if (output) command += L" \"" + std::wstring(output) + L"\"";
-  }
+  std::wstring command = L"\"" + std::wstring(executable, length) + L"\" --stream-composite \"" +
+    source_video + L"\" \"" + output + L"\" " + std::to_wstring(GetCurrentProcessId()) + L" 60 "
+    + std::to_wstring(frame_count) + L" 4000000";
   STARTUPINFOW startup{};
   startup.cb = sizeof(startup);
   Handle pipe_reader, pipe_writer;
-  if (stream) {
-    SECURITY_ATTRIBUTES attributes{ sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE };
-    HANDLE reader = nullptr, writer = nullptr;
-    if (!CreatePipe(&reader, &writer, &attributes, 0)) throw std::runtime_error("CreatePipe failed");
-    pipe_reader.reset(reader);
-    pipe_writer.reset(writer);
-    if (!SetHandleInformation(writer, HANDLE_FLAG_INHERIT, 0)) throw std::runtime_error("SetHandleInformation failed");
-    startup.dwFlags = STARTF_USESTDHANDLES;
-    startup.hStdInput = reader;
-    startup.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
-    startup.hStdError = GetStdHandle(STD_ERROR_HANDLE);
-  }
+  SECURITY_ATTRIBUTES attributes{ sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE };
+  HANDLE reader = nullptr, writer = nullptr;
+  if (!CreatePipe(&reader, &writer, &attributes, 0)) throw std::runtime_error("CreatePipe failed");
+  pipe_reader.reset(reader);
+  pipe_writer.reset(writer);
+  if (!SetHandleInformation(writer, HANDLE_FLAG_INHERIT, 0)) throw std::runtime_error("SetHandleInformation failed");
+  startup.dwFlags = STARTF_USESTDHANDLES;
+  startup.hStdInput = reader;
+  startup.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+  startup.hStdError = GetStdHandle(STD_ERROR_HANDLE);
   PROCESS_INFORMATION process{};
   if (!CreateProcessW(executable, command.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &startup, &process)) {
     throw std::runtime_error("CreateProcessW failed: " + std::to_string(GetLastError()));
   }
   const Handle child(process.hProcess);
   const Handle thread(process.hThread);
-  if (stream) {
-    pipe_reader.reset();
-    std::string commands;
-    for (UINT frame = 0; frame < frame_count; ++frame) {
-      const auto& overlay = frame % 2 && rows == 1 ? alternate : exported;
-      const auto handle = mixed && frame % 3 == 0 ? 0 : reinterpret_cast<std::uintptr_t>(overlay.handle.get());
-      commands += "frame " + std::to_string(frame) + " "
-        + ((rows > 1 ? frame % rows != 0 : reuse && frame % 2) ? "reuse" : std::to_string(handle)) + " "
-        + std::to_string(overlay_top)
-        + (rows > 1 ? " cropped " + std::to_string(rows) + " " + std::to_string(frame % rows) + "\n"
-          : cropped ? " cropped\n" : "\n");
-    }
-    DWORD written = 0;
-    if (!WriteFile(pipe_writer.get(), commands.data(), static_cast<DWORD>(commands.size()), &written, nullptr)
-      || written != commands.size()) {
-      TerminateProcess(child.get(), 1);
-      throw std::runtime_error("Cannot send test frame commands");
-    }
-    pipe_writer.reset();
+  pipe_reader.reset();
+  std::string commands;
+  for (UINT frame = 0; frame < frame_count; ++frame) {
+    const auto& overlay = frame % 2 && rows == 1 ? alternate : exported;
+    const auto handle = mixed && frame % 3 == 0 ? 0 : reinterpret_cast<std::uintptr_t>(overlay.handle.get());
+    commands += "frame " + std::to_string(frame) + " "
+      + ((rows > 1 ? frame % rows != 0 : reuse && frame % 2) ? "reuse" : std::to_string(handle)) + " "
+      + std::to_string(overlay_top)
+      + (rows > 1 ? " cropped " + std::to_string(rows) + " " + std::to_string(frame % rows) + "\n"
+        : cropped ? " cropped\n" : "\n");
   }
-  if (WaitForSingleObject(child.get(), stream ? 60000 : 10000) != WAIT_OBJECT_0) {
+  DWORD written = 0;
+  if (!WriteFile(pipe_writer.get(), commands.data(), static_cast<DWORD>(commands.size()), &written, nullptr)
+    || written != commands.size()) {
+    TerminateProcess(child.get(), 1);
+    throw std::runtime_error("Cannot send test frame commands");
+  }
+  pipe_writer.reset();
+  if (WaitForSingleObject(child.get(), 60000) != WAIT_OBJECT_0) {
     TerminateProcess(child.get(), 1);
     throw std::runtime_error("Shared texture probe timed out");
   }
@@ -1671,7 +1583,7 @@ void stream_composite(const wchar_t* source, const wchar_t* output, const wchar_
         const double course = course_track.course(map_timestamp);
         compass = CompassFrame{ attitude.bearing(map_timestamp, course), course };
         const double map_speed = map_trail.timeline.size() == 1 ? 0. : speed_metrics->map_speed(map_timestamp);
-        map_camera = { position.x, position.y, 16.8 - std::min(map_speed, 140.) / 42., course, 0. };
+        map_camera = { position.x, position.y, minimap_trail::zoom(map_speed), course, 0. };
       }
       if (grid_stats) {
         const __time64_t timestamp = static_cast<__time64_t>(std::floor(map_timestamp / 1000.));
@@ -1802,7 +1714,7 @@ void stream_composite(const wchar_t* source, const wchar_t* output, const wchar_
         const auto position = map_trail.position(map_timestamp);
         const double map_speed = longitude == "pose" && speed_metrics
             ? (map_trail.timeline.size() == 1 ? 0. : speed_metrics->map_speed(map_timestamp)) : speed;
-        map_camera = { position.x, position.y, 16.8 - std::min(map_speed, 140.) / 42., course, 0. };
+        map_camera = { position.x, position.y, minimap_trail::zoom(map_speed), course, 0. };
         compass = CompassFrame{ heading, course };
         if (longitude == "pose" && map_altitudes) {
           std::string clock, extra;
@@ -1858,7 +1770,7 @@ void stream_composite(const wchar_t* source, const wchar_t* output, const wchar_
   if (reuse) throw std::runtime_error("Cannot reuse the first overlay frame");
   if (plain_video && handle) throw std::runtime_error("Plain video export cannot accept overlays");
   overlay_wait_ms += elapsed();
-  auto shared = handle ? import_texture(handle.get()) : SharedTexture{ device(), nullptr, 0 };
+  auto shared = handle ? import_texture(handle.get()) : SharedTexture{ device(), nullptr };
   const auto& target = shared.device;
   ExportMemory memory(target.get());
   std::optional<VideoInput> input;
@@ -2778,7 +2690,7 @@ int wmain(int argc, wchar_t** argv) {
         mode != L"cropped-paired" && mode != L"cropped-four") {
         throw std::runtime_error("Invalid stream test mode");
       }
-      self_test(argv[3], argv[2], argc >= 5 ? std::stoul(argv[4]) : 60, argc >= 6 ? std::stoul(argv[5]) : 0,
+      stream_self_test(argv[3], argv[2], argc >= 5 ? std::stoul(argv[4]) : 60, argc >= 6 ? std::stoul(argv[5]) : 0,
         !mode.empty(), mode == L"cropped-mixed", mode == L"cropped-reuse",
         mode == L"cropped-four" ? 4 : mode == L"cropped-paired" ? 2 : 1);
     } else if ((argc == 8 || argc == 9) &&
@@ -2789,20 +2701,10 @@ int wmain(int argc, wchar_t** argv) {
         argc == 9 ? std::stoul(argv[8]) : 8000000, std::wstring(argv[1]) == L"--stream-video",
         std::wstring(argv[1]) == L"--stream-hud", std::wstring(argv[1]) == L"--stream-map",
         std::cin, false, std::wstring(argv[1]) == L"--stream-hud-grid");
-    } else if (argc == 6 && std::wstring(argv[1]) == L"--composite-shared-probe") {
-      const auto texture = duplicate_texture(argv[4], argv[5]);
-      transcode_probe(argv[2], argv[3], true, texture.get());
-    } else if (argc == 4 && std::wstring(argv[1]) == L"--composite-probe") {
-      transcode_probe(argv[2], argv[3], true);
     } else if (argc == 4 && std::wstring(argv[1]) == L"--transcode-probe") {
-      transcode_probe(argv[2], argv[3], false);
-    } else if (argc >= 2 && argc <= 4 && std::wstring(argv[1]) == L"--self-test") {
-      self_test(argc >= 3 ? argv[2] : nullptr, argc == 4 ? argv[3] : nullptr);
-    } else if (argc == 3 || argc == 4) {
-      const auto texture = duplicate_texture(argv[1], argv[2]);
-      inspect(texture.get(), argc == 4 ? argv[3] : nullptr);
+      transcode_probe(argv[2], argv[3]);
     } else {
-      throw std::runtime_error("Expected --composite-probe, --composite-shared-probe, --transcode-probe, --self-test, or a shared handle");
+      throw std::runtime_error("Unrecognized export command or arguments");
     }
     return 0;
   }

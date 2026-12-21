@@ -2,12 +2,12 @@ import path from "node:path";
 import type { OrientationSample } from "../../../../packages/media/src/types";
 import type { NativeMotionDisplay } from "../shared/trajectoryColumns";
 import type { PointDataset } from "../../../../packages/data/src";
-import { footprintLodModes, type FootprintLodResult, type FootprintLodView } from "../shared/footprintLod";
+import { decodeFootprintPaths, footprintLodModes, type FootprintLodResult, type FootprintLodView } from "../shared/footprintLod";
 import { frameMetricStride, timelineMetricOperations, timelineQueryTimes, type TimelineMetricQuery } from "../shared/timelineMetrics";
 import { NativeBinarySession } from "./nativeBinarySession";
 
 const MAX_FRAME_BYTES = 256 * 1024 * 1024;
-enum Operation { Import, Timeline, Footprint, Select, Release, Fit, Cancel, Flights, Ping = 10, GroundBegin, GroundPlan, GroundTile, GroundCheckpoint, GroundFlights, ExportSlice, FitExport }
+enum Operation { Import, Timeline, Footprint, Select, Release, Fit, Cancel, Ping = 10, GroundBegin, GroundPlan, GroundTile, GroundCheckpoint, GroundFlights, ExportSlice, FitExport }
 
 interface Pending {
   resolve: (payload: Buffer) => void;
@@ -138,18 +138,7 @@ export class NativeDatasets {
       if (values[1] !== 0) throw invalid();
       return {lod};
     }
-    const paths: [number, number][][] = [];
-    for (let offset = 2; offset < values.length;) {
-      const count = values[offset++];
-      if (!Number.isSafeInteger(count) || count < 2 || offset + count * 2 > values.length) throw invalid();
-      const path: [number, number][] = [];
-      for (let i = 0; i < count; i++) {
-        path.push([values[offset], values[offset + 1]]);
-        offset += 2;
-      }
-      paths.push(path);
-    }
-    return {lod, paths};
+    return {lod, paths: decodeFootprintPaths(values.subarray(2))};
   }
 
   hasOrientation(revision: string) {
@@ -240,11 +229,6 @@ export class NativeDatasets {
     return this.request(Operation.GroundFlights, id, [Float64Array.of(session, watermark, threshold)], signal);
   }
 
-  async flights(id: number, offset: number, ground: Float64Array, threshold: number, signal: AbortSignal) {
-    if (!(ground instanceof Float64Array) || !Number.isSafeInteger(offset) || offset < 0) throw new Error("Invalid flight data");
-    return this.request(Operation.Flights, id, [Float64Array.of(offset, threshold), ground], signal);
-  }
-
   async release(id: number) {
     if (this.stream) await this.request(Operation.Release, id, []);
   }
@@ -278,7 +262,7 @@ export class NativeDatasets {
       const cancel = (error: Error) => {
         if (!this.pending.delete(id)) return;
         finish();
-        if ((operation === Operation.Fit || operation === Operation.FitExport || operation === Operation.Flights || operation === Operation.GroundFlights) && this.stream === stream) {
+        if ((operation === Operation.Fit || operation === Operation.FitExport || operation === Operation.GroundFlights) && this.stream === stream) {
           stream.write(Float64Array.of(++this.requestId, Operation.Cancel, id, 0));
         }
         reject(error);

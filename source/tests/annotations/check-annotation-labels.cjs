@@ -2,12 +2,9 @@ const fs = require('node:fs');
 const assert = require('node:assert/strict');
 const ts = require('typescript');
 const vm = require('node:vm');
-const compiled = ts.transpileModule(fs.readFileSync('apps/desktop/src/renderer/features/annotations/annotation-label-layout.ts', 'utf8'), {
-  compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022},
-}).outputText;
-const mod = {exports: {}};
-vm.runInNewContext(compiled, {exports: mod.exports});
-const {layoutAnnotationLabels, pointLabelText} = mod.exports;
+require('../load-typescript.cjs');
+const labelLayout = require('../../apps/desktop/src/renderer/features/annotations/annotation-label-layout.ts');
+const {layoutAnnotationLabels, pointLabelText} = labelLayout;
 const measure = text => [...text].length * 11;
 const point = (id, x, y, name = '地点') => ({id, x, y, name});
 const separated = [point('a', 0, 0), point('b', 200, 0)];
@@ -35,9 +32,8 @@ assert(edge.right <= 800);
 
 const chain = [point('a', 0, 0), point('b', 25, 0), point('c', 50, 0)];
 assert.equal(layoutAnnotationLabels(chain, measure).length, 1);
-const realPath = '../RawData/annotations/annotations.json';
-const real = fs.existsSync(realPath) ? JSON.parse(fs.readFileSync(realPath, 'utf8')) : {nodes: []};
-const items = real.nodes.filter(n => n.kind === 'point').map(n => point(n.id, n.coordinates[0][0] * 20, -n.coordinates[0][1] * 20, n.name));
+const example = require('../../../RawData/annotations/Example_annotations.json');
+const items = example.nodes.filter(n => n.kind === 'point').map(n => point(n.id, n.coordinates[0][0] * 20, -n.coordinates[0][1] * 20, n.name));
 const groups = layoutAnnotationLabels(items, measure);
 assert.equal(groups.reduce((sum, group) => sum + group.items.length, 0), items.length);
 assert.equal(new Set(groups.flatMap(group => group.items.map(item => item.id))).size, items.length);
@@ -71,7 +67,7 @@ const componentCode = ts.transpileModule(fs.readFileSync('apps/desktop/src/rende
 }).outputText;
 vm.runInNewContext(componentCode, {exports: labelComponent.exports, require: name => {
   if (name === 'react') return {...React, useState: () => [previousGroups, () => {}], useEffect: () => {}};
-  if (name === './annotation-label-layout') return mod.exports;
+  if (name === './annotation-label-layout') return labelLayout;
   if (name === '../../render-engine/useReplayVisibility') return visibilityHook.exports;
   if (name === '../../render-engine/useReplayAnnotations') return annotationsHook.exports;
   if (name === '../../render-engine/AnnotationGeometry') return geometryModule.exports;
@@ -91,7 +87,6 @@ scene.current = {visibility: {annotations: false}};
 assert.equal(renderLabels([visiblePoint]), '', 'Scene visibility hides labels before layout effects run');
 scene.current = {visibility: {annotations: true}};
 assert.match(renderLabels([visiblePoint]), /保留地点/, 'Scene visibility restores labels');
-assert.doesNotThrow(() => renderLabels([]));
 assert(!renderLabels([]).includes('annotation-map-label'));
 previousGroups = overlap;
 assert(!renderLabels([visiblePoint]).includes('annotation-map-group'));

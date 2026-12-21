@@ -2,9 +2,6 @@ import wasmAsset from "./terrainEngine.wasm?url&inline";
 import type { PreparedTerrainTile, TerrainTileQuery, WaterShape } from "../../../shared/terrainTiles";
 
 const maximumImageBytes = 32 * 1024 * 1024;
-type TerrainPreparationProfile = (stages: {
-  nativeStages: number[]; exchangeMs: number; resultCopyMs: number;
-}) => void;
 type TerrainPayload = readonly (Float64Array | Uint8Array)[];
 
 function encodeWater(water: readonly WaterShape[]) {
@@ -62,7 +59,7 @@ async function terrainPng(image: Uint8Array) {
   }
 }
 
-function queryTerrain(query: TerrainTileQuery, exchange: (payload: TerrainPayload) => Uint8Array<ArrayBuffer>, profile?: TerrainPreparationProfile): PreparedTerrainTile | Float64Array | Uint8Array<ArrayBuffer> {
+function queryTerrain(query: TerrainTileQuery, exchange: (payload: TerrainPayload) => Uint8Array<ArrayBuffer>): PreparedTerrainTile | Float64Array | Uint8Array<ArrayBuffer> {
   if (query.kind === "astronomy-tile") {
     const {image, palette, tile: {z, x, y}} = query;
     checkImage(image);
@@ -70,9 +67,8 @@ function queryTerrain(query: TerrainTileQuery, exchange: (payload: TerrainPayloa
   }
   if (query.kind === "astronomy-frame") {
     const {width, height, columns, rows, zoom, layout, ramp, zones, grid, twilight, water, rays} = query;
-    const response = exchange([Float64Array.of(9, width, height, columns, rows, zoom, rays.length / 4),
+    const response = exchange([Float64Array.of(query.separateDirections ? 10 : 9, width, height, columns, rows, zoom, rays.length / 4),
       layout, ramp, zones, grid, twilight, water, rays]);
-    if (response.length !== 8 + width * height * 4) throw new Error("天文叠层尺寸无效");
     return response.slice();
   }
   if (query.kind === "astronomy-water") {
@@ -88,18 +84,6 @@ function queryTerrain(query: TerrainTileQuery, exchange: (payload: TerrainPayloa
     const response = exchange([Float64Array.of(6, columns, rows, thresholds.length, width, height, 0), sun, thresholds, vectors]);
     if (response.length !== width * height * 4) throw new Error("昼夜遮罩尺寸无效");
     return response.slice();
-  }
-  if (query.kind === "light-pollution") {
-    checkImage(query.image);
-    return exchange([Float64Array.of(4, query.image.length, query.palette.length / 2, 0, 0, 0, 0),
-      query.image, query.palette]).slice();
-  }
-  if (query.kind === "light-pollution-exposure") {
-    const {samples, target, peak} = query;
-    if (!samples.length) return Float64Array.of(0);
-    const response = exchange([Float64Array.of(5, samples.length, target, peak, 0, 0, 0), samples]);
-    if (response.length !== Float64Array.BYTES_PER_ELEMENT) throw new Error("光污染曝光响应长度无效");
-    return new Float64Array(response.slice().buffer);
   }
   if (query.kind !== "prepare") {
     const {coordinates} = query;
@@ -125,24 +109,17 @@ function queryTerrain(query: TerrainTileQuery, exchange: (payload: TerrainPayloa
   const {request: {image, tile, ocean, mask}, water} = query;
   checkImage(image);
   const flags = Number(ocean) + 2 * Number(mask);
-  const request = Float64Array.of(1, image.length, tile.z, tile.x, tile.y, flags, Number(Boolean(profile)));
+  const request = Float64Array.of(1, image.length, tile.z, tile.x, tile.y, flags, 0);
   if (water) exchange([encodeWater(water)]);
-  const start = profile ? performance.now() : 0;
   const response = exchange([request, image]);
-  const exchanged = profile ? performance.now() : 0;
   const headerBytes = 16;
   const header = new DataView(response.buffer, response.byteOffset, response.byteLength);
   if (response.length < headerBytes) throw new Error("Invalid native terrain tile");
   const width = header.getFloat64(0, true), height = header.getFloat64(8, true);
   const resultBytes = headerBytes + width * height * 2 * Float32Array.BYTES_PER_ELEMENT;
-  const profileStages = 4;
   if (![width, height].every(value => Number.isSafeInteger(value) && value >= 1 && value <= 1024) ||
-      response.length !== resultBytes + (profile ? profileStages * 8 : 0)) throw new Error("Invalid native terrain tile");
+      response.length !== resultBytes) throw new Error("Invalid native terrain tile");
   const buffer = response.slice(headerBytes, resultBytes).buffer;
-  if (profile) profile({
-    nativeStages: Array.from({length: profileStages}, (_, index) => header.getFloat64(resultBytes + index * 8, true)),
-    exchangeMs: exchanged - start, resultCopyMs: performance.now() - exchanged,
-  });
   return {width, height, numeric: new Float32Array(buffer)};
 }
 
@@ -208,17 +185,15 @@ function exchange(engine: TerrainEngine, payload: TerrainPayload) {
   return new Uint8Array(engine.memory.buffer, start, lengthWithStatus - 1);
 }
 
-self.onmessage = async ({data}: MessageEvent<{query: TerrainTileQuery; profile?: boolean}>) => {
+self.onmessage = async ({data}: MessageEvent<{query: TerrainTileQuery}>) => {
   try {
     const engine = await getTerrainEngine();
-    let stages;
     const query = data.query.kind === "prepare"
       ? {...data.query, request: {...data.query.request, image: await terrainPng(data.query.request.image)}}
       : data.query.kind === "sample" ? {...data.query, image: await terrainPng(data.query.image)} : data.query;
-    const result = queryTerrain(query, payload => exchange(engine, payload),
-      data.profile ? profile => { stages = profile; } : undefined);
+    const result = queryTerrain(query, payload => exchange(engine, payload));
     const transfer = ArrayBuffer.isView(result) ? result.buffer : result.numeric.buffer;
-    self.postMessage({result, stages}, {transfer: [transfer]});
+    self.postMessage({result}, {transfer: [transfer]});
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     const tile = data.query.kind === "prepare" ? data.query.request.tile : undefined;

@@ -7,19 +7,11 @@ const {DOMParser,XMLSerializer}=require(path.join(root,'node_modules/@xmldom/xml
 const code=ts.transpileModule(fs.readFileSync('apps/desktop/src/renderer/features/annotations/annotations.ts','utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
 const m={exports:{}};
 require('vm').runInNewContext(code,{exports:m.exports,DOMParser,XMLSerializer,crypto:require('crypto').webcrypto,console});
-const {importKml,parseAnnotationProject,exportKml,visibleAnnotations,compactAnnotationProject,serializeAnnotationProject}=m.exports;
-const localFixture=path.resolve('../RawData/annotations/annotations.json');
-const exampleFixture=path.resolve('../RawData/annotations/Example_annotations.json');
-const fixture=path.resolve(process.argv[2] || (fs.existsSync(localFixture) ? localFixture : exampleFixture));
-const [folders,points,routes]=fixture===exampleFixture ? [55,106,152] : [78,265,158];
-const source=fs.readFileSync(fixture,'utf8');
-const start=Date.now();
-const p=parseAnnotationProject(source);
-assert.equal(p.nodes.length,folders+points+routes);
-assert.equal(p.nodes.filter(n=>n.kind==='folder').length,folders);
-assert.equal(p.nodes.filter(n=>n.kind==='point').length,points);
-assert.equal(p.nodes.filter(n=>n.kind==='route').length,routes);
-parseAnnotationProject(JSON.stringify(p));
+const {importKml,parseAnnotationProject,exportKml,visibleAnnotations,serializeAnnotationProject}=m.exports;
+const fixture=path.resolve(__dirname,'../../../RawData/annotations/Example_annotations.json');
+const p=parseAnnotationProject(fs.readFileSync(fixture,'utf8'));
+const counts=['folder','point','route'].map(kind=>p.nodes.filter(node=>node.kind===kind).length);
+assert.deepEqual(counts,[55,106,152]);
 const serialized=serializeAnnotationProject(p);
 const stored=JSON.parse(serialized);
 assert(stored.nodes.every(n=>!('altitudeMode' in n)));
@@ -33,8 +25,6 @@ assert.equal(JSON.stringify(parseAnnotationProject(serialized)),JSON.stringify(p
 const hasXml = project => ['sourceKml','kmlDocumentXml'].some(key => key in project) || project.nodes.some(n => 'sourceXml' in n);
 assert(!hasXml(p), 'JSON must not retain KML payloads');
 const legacy = {...p, sourceKml:'<kml/>', kmlDocumentXml:'<Document/>', nodes:p.nodes.map(n=>({...n,sourceXml:'<Placemark/>'}))};
-const compacted = compactAnnotationProject(legacy);
-assert(!hasXml(compacted));
 const legacyParsed = parseAnnotationProject(JSON.stringify(legacy));
 assert.equal(JSON.stringify(legacyParsed), JSON.stringify(p));
 const legacyStyles = {...p,nodes:p.nodes.map(n=>{
@@ -61,7 +51,7 @@ assert.throws(()=>importKml('<kml><Placemark><Point><coordinates>999,0</coordina
 const migrated=importKml('<kml><Placemark><description>有效说明\nWGS84参考坐标：30.15, 101.85。\n坐标来源：https://example.com</description><Point><altitudeMode>absolute</altitudeMode><coordinates>101.85,30.15,999</coordinates></Point></Placemark></kml>');
 assert.equal(JSON.stringify(migrated.nodes[0].coordinates),JSON.stringify([[101.85,30.15]]));assert.equal(migrated.nodes[0].description,'有效说明');
 const newId=require('crypto').randomUUID();
-p.nodes.push({...child,id:newId,parentId:null,name:'测试 & <地标>',description:'<script>不执行</script>',coordinates:[[116.4,39.9]],color:'#12ab34'});
-const newPoint=importKml(exportKml(p)).nodes.find(n=>n.id===newId);
+const escapedPoint={...child,id:newId,parentId:null,name:'测试 & <地标>',description:'<script>不执行</script>',coordinates:[[116.4,39.9]],color:'#12ab34'};
+const newPoint=importKml(exportKml({...p,nodes:[escapedPoint]})).nodes.find(n=>n.id===newId);
 assert.equal(newPoint.name,'测试 & <地标>');assert.equal(newPoint.description,'<script>不执行</script>');
-console.log(JSON.stringify({name:p.name,folders,points,routes,coordinateCount:p.nodes.filter(n=>n.id!==newId).reduce((s,n)=>s+n.coordinates.length,0),visible:visibleAnnotations(p).length,roundtrip:'passed',invalidInput:'rejected',milliseconds:Date.now()-start},null,2));
+console.log('Annotations passed: bundled JSON and KML round trips, hidden descendants, legacy migration and invalid input.');

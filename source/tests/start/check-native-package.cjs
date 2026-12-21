@@ -78,9 +78,6 @@ async function check() {
       if (arch === 'x64') assert(entries.has('resources/speech-runtime/python/python.exe'));
       console.log('Windows make produced one portable ZIP with the app and its runtime.');
     }
-    if (process.argv.includes('--benchmark-csv')) {
-      await require('./benchmark-packaged-csv.cjs').benchmarkPackagedCsv(packagedPath);
-    }
   } finally {
     fs.rmSync(output, { recursive: true, force: true });
   }

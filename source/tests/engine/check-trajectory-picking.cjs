@@ -3,12 +3,6 @@ const {mkdtempSync, readFileSync, rmSync} = require('node:fs');
 const {tmpdir} = require('node:os');
 const path = require('node:path');
 const assert = require('node:assert/strict');
-if (process.env.REPLAY_IPC_PROFILE) {
-  for (const name of ['appData', 'userData', 'sessionData', 'crashDumps']) {
-    app.setPath(name, path.join(process.env.REPLAY_IPC_PROFILE, name));
-  }
-  app.setAppLogsPath(path.join(process.env.REPLAY_IPC_PROFILE, 'logs'));
-}
 // Each DPR gets its own renderer. Keep Electron alive between windows;
 // the finally block owns application shutdown.
 app.on('window-all-closed', () => {});
@@ -42,7 +36,6 @@ app.whenReady().then(async () => {
   };
   let timeout;
   const startDeadline = () => {
-    if (!process.env.REPLAY_IPC_PROFILE) return;
     clearTimeout(timeout);
     timeout = setTimeout(() => {
       console.error(`GPU acceptance timed out at ${stage} (target DPR=${targetDpr ?? 'pending'})`);
@@ -99,14 +92,6 @@ app.whenReady().then(async () => {
         assert(Math.abs(scroll.pinch.zoom-0.5)<0.001 && scroll.pinch.anchorError<0.5, JSON.stringify(scroll));
         console.log('Map scroll cadence passed:', scroll);
         break;
-      }
-      if (['1', 'orthographic'].includes(process.env.REPLAY_PICK_VANILLA)) {
-        stage = 'vanilla Deck picking';
-        const mode = JSON.stringify(process.env.REPLAY_PICK_VANILLA);
-        assert(await runRenderer(window.webContents, `return runVanillaPickingProbe(${mode});`), 'Deck ScatterplotLayer missed the center point');
-        console.log('Vanilla Deck picking passed:', {dpr});
-        window.destroy(); window = null;
-        continue;
       }
       stage = 'trajectory picking';
       const result = await runRenderer(window.webContents, 'return runTrajectoryPickingCheck();');

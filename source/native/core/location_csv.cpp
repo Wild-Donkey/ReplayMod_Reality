@@ -1,4 +1,3 @@
-#include "location_csv.h"
 #include "location_dataset.h"
 
 #include <algorithm>
@@ -7,17 +6,11 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
-#include <iostream>
 #include <limits>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
-
-#ifdef _WIN32
-#include <fcntl.h>
-#include <io.h>
-#endif
 
 namespace {
 constexpr std::size_t max_points = 2'000'000;
@@ -97,9 +90,6 @@ double number(std::string_view field) {
     return end == field.data() + field.size() ? value : missing;
 }
 
-void write_number(double value) {
-    std::cout.write(reinterpret_cast<const char*>(&value), sizeof(value));
-}
 bool load_csv(const std::string& filename, bool force_photo, CsvRows& dataset) {
     std::ifstream input(std::filesystem::u8path(filename), std::ios::binary);
     std::string line;
@@ -271,30 +261,4 @@ bool write_location_snapshot(const std::string& filename, const LocationDataset&
     }
     std::filesystem::remove(temporary, error);
     return false;
-}
-
-int import_location_csv() {
-    static_assert(sizeof(double) == 8 && std::numeric_limits<double>::is_iec559);
-#ifdef _WIN32
-    if (_setmode(_fileno(stdin), _O_BINARY) == -1 || _setmode(_fileno(stdout), _O_BINARY) == -1) return 1;
-#endif
-    std::string footprint, photos;
-    if (!std::getline(std::cin, footprint) || footprint.empty()) return 1;
-    std::getline(std::cin, photos);
-    const auto dataset = load_location_dataset(footprint, photos);
-    if (!dataset) return 3;
-    std::cout.write("RMRCSV02", 8);
-    for (const auto value : {double(dataset->footprint.timestamps.size()), double(dataset->photos.timestamps.size()),
-                            double(dataset->skipped), dataset->bounds[0], dataset->bounds[1], dataset->bounds[2],
-                            dataset->bounds[3], dataset->time_bounds[0], dataset->time_bounds[1]}) write_number(value);
-    for (const auto* series : {&dataset->footprint, &dataset->photos}) {
-        for (std::size_t i = 0; i < series->timestamps.size(); ++i) {
-            write_number(series->timestamps[i]);
-            write_number(series->coordinates[2 * i]);
-            write_number(series->coordinates[2 * i + 1]);
-            write_number(series->altitudes[i]);
-        }
-    }
-    std::cout.flush();
-    return std::cout ? 0 : 1;
 }

@@ -1,5 +1,7 @@
-import type {AlignmentPoint} from "./motion-alignment";
-export interface MotionPoint extends AlignmentPoint {
+export interface MotionPoint {
+ timeSeconds:number;
+ longitude:number;
+ latitude:number;
  altitude?:number;
  /** Geographic heading in degrees clockwise from north, sampled directly from an absolute attitude source. */
  heading?:number;

@@ -1,6 +1,6 @@
-const fs=require('node:fs'),ts=require('typescript'),assert=require('node:assert/strict');
-const mod={exports:{}};new Function('exports',ts.transpileModule(fs.readFileSync('apps/desktop/src/main/restoreDataset.ts','utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText)(mod.exports);
-const {restoreDataset}=mod.exports;
+const assert=require('node:assert/strict');
+require('../load-typescript.cjs');
+const {restoreDataset}=require('../../apps/desktop/src/main/restoreDataset.ts');
 (async()=>{
  const original={mainFilePath:'/data/original.csv',photoFilePath:'/data/photos.csv'},newest={mainFilePath:'/data/newest.csv',photoFilePath:null};
  const reads=[];let scans=0,latest=newest;
@@ -15,10 +15,5 @@ const {restoreDataset}=mod.exports;
  latest=null;assert.equal(await restoreDataset(original,'key',io),'snapshot');
  await assert.rejects(restoreDataset(original,undefined,io),/未找到可用 CSV/);
  assert.equal(await restoreDataset(undefined,undefined,io),null);
- const main=fs.readFileSync('apps/desktop/src/main/main.ts','utf8');
- const reader=main.slice(main.indexOf('const readLocationCsvSnapshot ='),main.indexOf('const activateLocationCsv ='));
- assert(!reader.includes('rememberDatasetSource('),'Background reads must not persist active-source changes');
- const activation=main.slice(main.indexOf('const activateLocationCsv ='),main.indexOf('const findCsvPairInDirectory ='));
- assert(activation.includes('rememberDatasetSource('));
- console.log('Dataset restore passed: stable existing source, latest-CSV fallback, optional photos, cache fallback and background-read isolation.');
+ console.log('Dataset restore passed: stable existing source, latest-CSV fallback, optional photos and cache fallback.');
 })().catch(e=>{console.error(e);process.exitCode=1;});

@@ -6,7 +6,6 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <chrono>
 #include <cstdint>
 #include <istream>
 #include <limits>
@@ -103,24 +102,6 @@ bool classify_light_pollution(std::istream& input, Tile& tile, double size, doub
     return true;
 }
 
-bool encode_light_pollution(std::istream& input, std::ostream& output, Tile& tile, double size, double classes) {
-    constexpr unsigned meter_edge = 64;
-    if (!classify_light_pollution(input, tile, size, classes)) return false;
-    std::vector<unsigned char> png;
-    if (lodepng::encode(png, tile.rgba, tile.width, tile.height)) return false;
-    std::array<unsigned char, meter_edge * meter_edge> samples;
-    for (unsigned y = 0; y < meter_edge; ++y) {
-        for (unsigned x = 0; x < meter_edge; ++x) {
-            const auto u = (2 * x + 1) * tile.width / (2 * meter_edge);
-            const auto v = (2 * y + 1) * tile.height / (2 * meter_edge);
-            samples[y * meter_edge + x] = tile.rgba[(v * tile.width + u) * 4 + 2];
-        }
-    }
-    write(output, samples);
-    write(output, png);
-    return bool(output);
-}
-
 double pollution_exposure(const std::vector<unsigned char>& samples, double target, double peak) {
     std::array<unsigned, 256> histogram{};
     for (const auto sample : samples) ++histogram[sample];
@@ -131,14 +112,6 @@ double pollution_exposure(const std::vector<unsigned char>& samples, double targ
         return code ? target * peak / code : 0;
     }
     return 0;
-}
-
-bool measure_light_pollution(std::istream& input, std::ostream& output, double count, double target, double peak) {
-    if (!valid_count(count, 4096) || !(target > 0 && target <= 1) || !valid_count(peak, 255) || peak == 0) return false;
-    std::vector<unsigned char> samples(static_cast<std::size_t>(count));
-    if (!read(input, samples)) return false;
-    write(output, std::array{pollution_exposure(samples, target, peak)});
-    return bool(output);
 }
 
 struct AtlasTile {
@@ -283,7 +256,11 @@ bool render_astronomy(std::istream& input, std::ostream& output, AstronomyAtlas&
     }
 
     const double origin_x = layout[3], origin_y = layout[4];
+    const bool separate_directions = operation == 10;
+    std::vector<unsigned char> directions;
     if (origin_x >= 0 && origin_y >= 0 && origin_x <= 2 * w && origin_y <= 2 * h) {
+        if (separate_directions) directions.resize(pixels * 4);
+        auto& foreground = separate_directions ? directions : frame;
         const double sx = layout[1], sy = layout[2];
         for (const auto& [end_x, end_y, rgb, opacity] : rays) {
             if (!std::isfinite(end_x) || !std::isfinite(end_y) || !valid_count(rgb, 0xffffff) ||
@@ -307,7 +284,7 @@ bool render_astronomy(std::istream& input, std::ostream& output, AstronomyAtlas&
                     const double px = (x + .5 - origin_x) * sx;
                     const double t = std::clamp((px * dx + py * dy) / squared, 0., 1.);
                     const double distance = std::hypot(px - t * dx, py - t * dy);
-                    over_pixel(&frame[(std::size_t(y) * width + x) * 4], channels, std::clamp(1.25 - distance, 0., 1.) * opacity);
+                    over_pixel(&foreground[(std::size_t(y) * width + x) * 4], channels, std::clamp(1.25 - distance, 0., 1.) * opacity);
                 }
             }
         }
@@ -317,13 +294,14 @@ bool render_astronomy(std::istream& input, std::ostream& output, AstronomyAtlas&
         const auto end_y = unsigned(std::clamp(std::ceil(origin_y + 5 / sy), 0., h));
         for (unsigned y = first_y; y < end_y; ++y) for (unsigned x = first_x; x < end_x; ++x) {
             const double distance = std::hypot((x + .5 - origin_x) * sx, (y + .5 - origin_y) * sy);
-            auto* pixel = &frame[(std::size_t(y) * width + x) * 4];
+            auto* pixel = &foreground[(std::size_t(y) * width + x) * 4];
             over_pixel(pixel, {18, 18, 18}, std::clamp(5 - distance, 0., 1.));
             over_pixel(pixel, {255, 255, 255}, std::clamp(4 - distance, 0., 1.));
         }
     }
     write(output, std::array{pollution_exposure(samples, .7, 224)});
     write(output, frame);
+    if (!directions.empty()) write(output, directions);
     return bool(output);
 }
 
@@ -576,19 +554,13 @@ double altitude(const unsigned char* rgba) {
 }
 
 bool prepare(std::istream& input, std::ostream& output, Tile& tile, const std::array<double, 7>& query, const std::vector<WaterShape>& water) {
-    const auto [operation, size, z, x, y, flags, profile] = query;
-    using Clock = std::chrono::steady_clock;
-    const bool profiling = profile == 1;
-    const auto tick = [profiling] { return profiling ? Clock::now() : Clock::time_point{}; };
-    const auto start = tick();
+    const auto [operation, size, z, x, y, flags, reserved] = query;
     if (!valid_count(z, 30) || !valid_count(x, std::exp2(z) - 1) || !valid_count(y, std::exp2(z) - 1) ||
         !valid_count(flags, 3)) return false;
     const auto bits = static_cast<unsigned>(flags);
     const bool ocean = bits & 1, use_mask = bits & 2;
     if (!decode_tile(input, size, tile)) return false;
-    const auto decoded = tick();
     const auto coverage = use_mask ? rasterize(tile, z, x, y, water) : std::vector<WaterCoverage>{};
-    const auto rasterized = tick();
     std::vector<float> numeric(std::size_t(tile.width) * tile.height * 2);
     for (std::size_t i = 0; i < tile.rgba.size() / 4; ++i) {
         const auto water_samples = use_mask ? covered_samples(coverage[i].water) : 0;
@@ -596,16 +568,8 @@ bool prepare(std::istream& input, std::ostream& output, Tile& tile, const std::a
         numeric[i * 2] = static_cast<float>(ocean && use_mask && !water_pixel ? 0 : altitude(tile.rgba.data() + i * 4));
         numeric[i * 2 + 1] = ocean || (water_pixel && covered_samples(coverage[i].ocean) * 2 > water_samples);
     }
-    const auto pixels_done = tick();
     write(output, std::array<double, 2>{double(tile.width), double(tile.height)});
     write(output, numeric);
-    if (profiling) {
-        const auto ms = [](auto begin, auto end) {
-            return std::chrono::duration<double, std::milli>(end - begin).count();
-        };
-        write(output, std::array<double, 4>{ms(start, decoded), ms(decoded, rasterized),
-            ms(rasterized, pixels_done), ms(pixels_done, tick())});
-    }
     return true;
 }
 
@@ -677,11 +641,9 @@ bool TerrainTiles::evaluate(std::istream& input, std::ostream& output) {
     if (query[0] == 1) return prepare(input, output, tile, query, state->water);
     if (query[0] == 2) return sample(input, output, tile, query[1], query[2]);
     if (query[0] == 3) return locate(input, output, query[1], query[2]);
-    if (query[0] == 4) return encode_light_pollution(input, output, tile, query[1], query[2]);
-    if (query[0] == 5) return measure_light_pollution(input, output, query[1], query[2], query[3]);
     if (query[0] == 6) return twilight_contours(input, output, query[1], query[2], query[3], query[4], query[5]);
     if (query[0] == 7) return render_water_mask(input, output, query);
     if (query[0] == 8) return state->astronomy.load(input, query);
-    if (query[0] == 9) return render_astronomy(input, output, state->astronomy, query);
+    if (query[0] == 9 || query[0] == 10) return render_astronomy(input, output, state->astronomy, query);
     return false;
 }

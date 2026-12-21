@@ -154,10 +154,6 @@ export function inferFlights(
     .map((flight,index) => ({...flight,ordinal:index + 1}));
 }
 
-const endpointMapCoordinate = (endpoint: FlightEndpoint): MapCoordinate => endpoint.airport
-  ? [endpoint.airport.longitude, endpoint.airport.latitude]
-  : endpoint.coordinate;
-
 /**
  * 在 Web Mercator 平面上生成椭圆弧：起降点固定为椭圆长轴的两个端点，
  * 短轴长度由 minorAxisRatio（短半轴 / 长半轴）决定。弧形是航线图的视觉
@@ -166,7 +162,7 @@ const endpointMapCoordinate = (endpoint: FlightEndpoint): MapCoordinate => endpo
  * 用椭圆而不是圆/二次贝塞尔：同一条航线飞 N 次时，每趟按固定比例等差
  * 增大短半轴，弧束可以无限外扩成同簇嵌套椭圆，不存在曲率封顶。
  */
-export function stylizedFlightArc(
+function stylizedFlightArc(
   start: MapCoordinate,
   end: MapCoordinate,
   segmentCount = 48,
@@ -260,14 +256,6 @@ export function flightArcPaths(legs: readonly FlightLeg[]): MapCoordinate[][] {
   });
 }
 
-/** 每趟候选航班只取起降端点，不参考中间的实际飞行点。 */
-export function flightRoutePaths(flights: readonly InferredFlight[]): MapCoordinate[][] {
-  return flightArcPaths(flights.map(flight => ({
-    start: endpointMapCoordinate(flight.departure),
-    end: endpointMapCoordinate(flight.arrival),
-  })));
-}
-
 /**
  * 已确认航班的身份不能建立在精确 id 上：重新识别时地形采样与飞行掩码会轻微
  * 漂移，同一趟物理航班的地面锚点可能挪动数公里、起止边界可能相差十几分钟，
@@ -350,13 +338,4 @@ export function formatDuration(durationMs: number): string {
   const rest = minutes % 60;
   if (hours <= 0) return `${rest} 分钟`;
   return rest > 0 ? `${hours} 小时 ${rest} 分` : `${hours} 小时`;
-}
-
-/** 纯文本航行列表，便于状态栏提示或复制；时间与坐标不在此格式化。 */
-export function formatFlightList(flights: readonly InferredFlight[]): string {
-  if (flights.length === 0) return "未识别出航行。";
-  return flights.map(flight =>
-    `${flight.ordinal}. ${airportLabel(flight.departure.airport)} → ${airportLabel(flight.arrival.airport)}`
-    + ` · ${formatDuration(flight.durationMs)} · ${Math.round(flight.legDistanceKm)} km`,
-  ).join("\n");
 }

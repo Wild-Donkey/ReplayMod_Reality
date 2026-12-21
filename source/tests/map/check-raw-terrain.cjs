@@ -2,14 +2,9 @@ const os = require('node:os');
 const {app,BrowserWindow} = require('electron');
 const fs=require('node:fs'),path=require('node:path'),ts=require('typescript'),assert=require('node:assert/strict');
 const root=path.resolve(__dirname,'../../apps/desktop/src/renderer');
-const baseline = process.env.REPLAYMOD_BENCH_BASELINE;
 const compile = source => ts.transpileModule(source, {
  compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022},
 }).outputText;
-const oldTerrain = baseline && Object.fromEntries(['terrainWaterMask','terrainExposure'].map(name => [
- name, compile(require('node:child_process').execFileSync('git', ['show',
-  `${baseline}:source/apps/desktop/src/renderer/features/map/${name}.ts`], {encoding:'utf8'})),
-]));
 const sources={};
 for(const file of ['features/map/RawTerrain','features/map/terrainExposure','features/map/terrainShaders','shared/gpu','shared/mapResource','features/map/elevation','features/map/water','features/map/elevationRange','features/map/terrainWaterMask','features/map/terrainTileClient']) sources[file]=ts.transpileModule(fs.readFileSync(path.join(root,file+'.ts'),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022,esModuleInterop:true}}).outputText.replace('import.meta.url','location.href');
 sources['shared/elevationSource']=compile(fs.readFileSync(path.join(root,'../shared/elevationSource.ts'),'utf8'));
@@ -40,80 +35,29 @@ app.whenReady().then(async()=>{
     });return exports;
    }
    const {RawTerrain}=load('features/map/RawTerrain');
-   const baseline=${JSON.stringify(oldTerrain || null)};
-   let terrainBenchmark;
-   if (baseline) {
-    const old = name => {
-     const exports = {};
-     new Function('exports','require',baseline[name])(exports, () => load('features/map/elevationRange'));
-     return exports;
+   const waterMask = await (async () => {
+    const canvas=document.createElement('canvas');canvas.width=8;canvas.height=8;
+    const tile={z:0,x:0,y:0};
+    const ctx=canvas.getContext('2d');
+    const apply=async(rings,ocean=false)=>{
+     ctx.fillStyle=ocean?'rgb(1,95,144)':'rgb(2,54,104)';
+     ctx.fillRect(0,0,8,8);
+     const image=await new Promise(resolve=>canvas.toBlob(resolve));
+     const {width,height,numeric}=await queryTerrainTileForTest({kind:'prepare',
+       request:{image:new Uint8Array(await image.arrayBuffer()),tile,ocean,mask:true},water:[{rings,ocean}]});
+     if(width!==8||height!==8||numeric.length!==8*8*2)throw new Error('Invalid float texture');
+     return numeric;
     };
-    const {maskTerrainWater} = old('terrainWaterMask');
-    const {decodeElevation} = old('terrainExposure');
-    const rings = [[[-40,-40],[40,-40],[40,40],[-40,40],[-40,-40]]];
-    const tile = {z:0,x:0,y:0};
-    const terrain = document.createElement('canvas');
-    terrain.width = terrain.height = 512;
-    const ctx = terrain.getContext('2d');
-    const pixels = ctx.createImageData(512,512);
-    for (let i=0;i<pixels.data.length;i+=4) {
-     const code=145000+(i/4)%1200;
-     pixels.data[i]=code>>16; pixels.data[i+1]=(code>>8)&255;
-     pixels.data[i+2]=code&255; pixels.data[i+3]=255;
-    }
-    ctx.putImageData(pixels,0,0);
-    const toPng = canvas => new Promise(resolve=>canvas.toBlob(resolve,'image/png'));
-    const image = new Uint8Array(await (await toPng(terrain)).arrayBuffer());
-    const map = {getStyle:()=>({layers:[{type:'fill','source-layer':'water',source:'fixture'}]}),
-     getSource:()=>true,isSourceLoaded:()=>true,
-     querySourceFeatures:()=>[{geometry:{type:'Polygon',coordinates:rings},properties:{class:'lake'}}]};
-    const oldJob = async () => {
-     const start = performance.now();
-     const bitmap = await createImageBitmap(new Blob([image]));
-     const canvas = document.createElement('canvas');
-     canvas.width = canvas.height = 512;
-     const context = canvas.getContext('2d');
-     try {context.drawImage(bitmap,0,0);} finally {bitmap.close();}
-     const decoded = performance.now();
-     const heights = decodeElevation(context.getImageData(0,0,512,512).data);
-     const numeric = performance.now();
-     await maskTerrainWater(map,canvas,tile,new AbortController().signal);
-     const maskedAt = performance.now();
-     const masked = await (await toPng(canvas)).arrayBuffer();
-     const done = performance.now();
-     if (heights.length !== 512*512 || !masked.byteLength) throw Error('Bad canvas benchmark result');
-     return {total:done-start,decodeAndDraw:decoded-start,heightReadback:numeric-decoded,
-      mask:maskedAt-numeric,pngEncode:done-maskedAt,pngBytes:masked.byteLength};
-    };
-    await queryTerrainTileForTest({kind:'prepare',request:{image,tile,ocean:false,mask:true},
-      water:[{rings,ocean:false}]});
-    const nativeJob = async () => {
-     const start = performance.now();
-     const {tile:output,stages} = await queryTerrainTileForTest({kind:'prepare',
-      request:{image,tile,ocean:false,mask:true}},true);
-     const total = performance.now()-start;
-     if (output.numeric.length !== 512*512*2 ||
-      !stages?.nativeStages.every(value=>Number.isFinite(value) && value>=0)) throw Error('Bad native benchmark result');
-     const [pngDecode,rasterize,heightAndMask,prepareReply] = stages.nativeStages;
-     return {total,pngDecode,rasterize,heightAndMask,prepareReply,
-      wasmBoundary:stages.exchangeMs-pngDecode-rasterize-heightAndMask-prepareReply,
-      resultCopy:stages.resultCopyMs,workerAndScheduling:total-stages.exchangeMs-stages.resultCopyMs,
-      textureBytes:output.numeric.byteLength};
-    };
-    const typescript=[],native=[];
-    for(let i=0;i<13;i++) {
-     const before = i%2 ? null : await oldJob();
-     const after = await nativeJob();
-     const old = before ?? await oldJob();
-     if(i){typescript.push(old);native.push(after);}
-    }
-    const medians = samples => Object.fromEntries(Object.keys(samples[0]).map(key=>{
-     const values=samples.map(sample=>sample[key]).sort((a,b)=>a-b),mid=values.length/2;
-     return [key,Math.round((values[mid-1]+values[mid])*500)/1000];
-    }));
-    terrainBenchmark = {inputPngBytes:image.byteLength,typescriptMs:medians(typescript),nativeMs:medians(native)};
-
-   }
+    const polygon=[
+     [[-90,-66.513260443],[90,-66.513260443],[90,66.513260443],[-90,66.513260443],[-90,-66.513260443]],
+     [[-45,-40.97989807],[45,-40.97989807],[45,40.97989807],[-45,40.97989807],[-45,-40.97989807]]
+    ];
+    const land=await apply(polygon),ocean=await apply(polygon,true);
+    const height=(values,x,y)=>values[(y*8+x)*2];
+    return {land:[height(land,0,0),height(land,2,3),height(land,3,3)],
+     ocean:[height(ocean,0,0),height(ocean,2,3),height(ocean,3,3)],
+     coastValues:[...new Set(ocean.filter((_,i)=>i%2===0))].sort((a,b)=>a-b)};
+   })();
    const {mappedTerrainLuminance}=load('features/map/terrainExposure');
    const source=document.createElement('canvas');source.width=64;source.height=32;document.body.append(source);
    let repaints=0,failed=false,appearance=null;
@@ -247,8 +191,11 @@ app.whenReady().then(async()=>{
    const initError=await elevation.addElevationGlass(fakeMap,'fixture',new AbortController().signal)
     .catch(error=>({gpu:error instanceof elevation.TerrainGPUError,cause:error.cause.message}));
    const initNoRequests=requests===initRequests;
-   return {plateau,sea,reuse,failed,errors,remainingLayers:layers.size,repaints,integration,ramp,rampRange,alpineRaw,originalPngReused,closedTile,initError,initNoRequests,classification,metering,cancelled,tileCancellation,tileHeight,sampledHeight,ground,terrainBenchmark};
+   return {plateau,sea,reuse,failed,errors,remainingLayers:layers.size,repaints,integration,ramp,rampRange,alpineRaw,originalPngReused,closedTile,initError,initNoRequests,classification,metering,cancelled,tileCancellation,tileHeight,sampledHeight,ground,waterMask};
   })()`);
+  assert.deepEqual(result.waterMask.land,[4500,4500,4500],'inland lakes and islands retain their original heights');
+  assert.deepEqual(result.waterMask.ocean,[0,-1000,0],'bathymetry is limited to ocean coverage and preserves islands');
+  assert.deepEqual(result.waterMask.coastValues,[-1000,0],'coastal masking does not invent intermediate elevations');
   assert(result.integration.tiles>0,JSON.stringify(result));assert.equal(result.integration.opacity,0);assert.equal(result.integration.removedSources,true);assert.equal(result.integration.rawCleared,true);assert.equal(result.integration.failureRequests,0);assert.deepEqual(result.integration.terrainErrors,['GPU 地形渲染已停止']);assert(Math.abs(result.integration.height-4500.1)<0.01,JSON.stringify(result));
   assert.equal(result.cancelled,'AbortError','aborted tile does not reach the GPU publication queue');
   assert.equal(result.tileCancellation,'AbortError','a processing job can be abandoned');

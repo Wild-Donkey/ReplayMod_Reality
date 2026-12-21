@@ -1,34 +1,11 @@
-// Raw elevation remains in metres until the GPU computes scene-linear radiance.
-// 2000 m = one stop; exposure changes do not alter spatial elevation ordering.
-export const elevationRadiance = (height: number) => 0.03 * 2 ** (height / 2000);
 export const METER_BINS = 256;
 export const METER_RANGE_OFFSET = METER_BINS*2;
 export const METER_TONE_OFFSET = METER_RANGE_OFFSET+4;
 export const METER_BYTES = (METER_TONE_OFFSET+2)*4;
 export const METER_MIN = -12000;
 export const METER_MAX = 10000;
-export function exposureFromHistogram(histogram: Uint32Array): number | null {
-  const total = histogram.reduce((sum, count) => sum + count, 0);
-  if (!total) return null; // unloaded pixels never steer exposure
-  const percentile = (fraction: number) => {
-    let sum = 0;
-    for (let i = 0; i < histogram.length; i++) {
-      sum += histogram[i];
-      if (sum >= total * fraction) return METER_MIN + (i + 0.5) / histogram.length * (METER_MAX - METER_MIN);
-    }
-    return METER_MAX;
-  };
-  // Meter the broad surface, not tiny mountain highlights or labels. Limit the
-  // bright 10% as well as the median so a mixed coast cannot wash out land.
-  const scale = Math.min(0.1 / elevationRadiance(percentile(0.5)), 0.6 / elevationRadiance(percentile(0.9)));
-  return Math.max(-4, Math.min(10, Math.log2(scale)));
-}
 export function adaptExposure(current: number, target: number, elapsedMs: number) {
   return current + (target - current) * (1 - Math.exp(-Math.max(0, elapsedMs) / 450));
-}
-export function terrainLuminance(height: number, exposure: number, headroom: number) {
-  const limit = Math.max(1, headroom);
-  return limit * (1 - Math.exp(-elevationRadiance(height) * 2 ** exposure / limit));
 }
 export type TerrainRange = readonly [number, number];
 export interface TerrainAppearance {

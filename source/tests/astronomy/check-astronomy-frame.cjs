@@ -62,6 +62,19 @@ async function main() {
   assert.deepEqual(pixel(5, 10), [255, 255, 255, 255]);
   assert.deepEqual(pixel(15, 10), [255, 202, 106, 255]);
   assert.equal(pixel(15, 2)[3], 166, "off-ray pixels preserve the atlas layer's terrain blend");
+  const separate = run(double(10, 20, 20, 1, 1, 0, 1), double(.65, 1, 1, 5.5, 10.5),
+    ramp, zones, mercator, new Uint8Array(1600), new Uint8Array(400), double(19.5, 10.5, 0xffca6a, 1));
+  assert.equal(separate.length, 8 + 3200);
+  const layeredPixel = (plane, x, y) => {
+    const offset = 8 + plane * 1600 + 4 * (20 * y + x);
+    return [...separate.subarray(offset, offset + 4)];
+  };
+  assert.deepEqual(layeredPixel(0, 15, 10), pixel(15, 2), "The sky contains no foreground rays");
+  assert.deepEqual(layeredPixel(1, 5, 10), pixel(5, 10), "The observer stays on the foreground canvas");
+  assert.deepEqual(layeredPixel(1, 15, 10), pixel(15, 10), "The ray retains its original color");
+  assert.deepEqual(layeredPixel(1, 15, 2), [0, 0, 0, 0], "Foreground stays transparent off the ray");
+  const noObserver = run(double(10, 2, 2, 1, 1, 0, 0), double(1, 1, 1, -1, -1), ramp, zones, mercator, sky, water);
+  assert.deepEqual(noObserver, frame(), "Without an observer, only return the sky plane");
   console.log("C++ astronomy raster passed: offline night, coastal daylight, twilight, atlas brightness, exposure and direction pixels.");
 }
 
