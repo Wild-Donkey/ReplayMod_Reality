@@ -49,7 +49,7 @@ import { app, BrowserWindow, dialog, ipcMain, shell, Menu, powerSaveBlocker, typ
 import { installScrollInput } from "./scrollInput";
 import { MENU_ACTION_CHANNEL, MENU_STATE_CHANNEL, type MenuAction, type MenuState } from "../shared/menu";
 import { NativeMapResources } from "./nativeMapResources";
-import { flightTerrainTile } from "./flightTerrainTile";
+import { elevationTileJSON } from "../shared/elevationSource";
 import type { ConfirmedFlightRecord, ConfirmedFlightsFile, FlightGroundResume, FlightScreeningCache, FlightScreeningProgress, NativeFlightScreeningProgress } from "../shared/confirmedFlight";
 import { defaultUserArchive, type UserArchive } from "../shared/userArchive";
 import path from "node:path";
@@ -925,74 +925,33 @@ async function runFlightJob<T>(sender: Electron.WebContents, id: string, run: (s
   }
 }
 
-async function useFlightTerrainTile<T>(rawUrl: string, signal: AbortSignal, use: (filename: string) => Promise<T>) {
-  const url = new URL(rawUrl);
-  if (url.protocol !== "https:" || url.hostname !== "api.maptiler.com" || url.port ||
-    url.username || url.password || !url.pathname.startsWith("/tiles/terrain-rgb-v2/")) {
-    throw new Error("不支持的地形瓦片地址");
-  }
-  signal.throwIfAborted();
-  const key = createHash("sha256").update(url.href).digest("hex");
-  return resources.useRawFile("maps", "flight-dem-rgba-" + key, async () => {
-    const bytes = await mapResources.load(url.href, signal);
-    const tile = await flightTerrainTile(bytes);
-    signal.throwIfAborted();
-    return tile;
-  }, filename => {
-    signal.throwIfAborted();
-    return use(filename);
-  });
-}
-
 const NATIVE_FLIGHT_GROUND_KEY = "native-ground-last";
-ipcMain.handle("flights:ground-begin", (_event, dataset: number, session: number, resume?: FlightGroundResume) => {
-  if (!resume?.pointCount) return nativeDatasets.beginFlightGround(dataset, session, 0, 0, 0, "");
-  const {pointCount, datasetStartTime, throughTimestamp, updatedAt} = resume;
-  const begin = (file: string) => nativeDatasets.beginFlightGround(dataset, session, pointCount,
-    datasetStartTime, throughTimestamp, file);
-  if (resume.nativeGround) return resources.useNativeFile("screening", NATIVE_FLIGHT_GROUND_KEY, begin);
-  const key = "legacy-dem-" + createHash("sha256")
-    .update(JSON.stringify([pointCount, datasetStartTime, throughTimestamp, updatedAt])).digest("hex");
-  return resources.useRawFile("screening", key, async () => {
-    await screeningMigration;
-    const legacy = await resources.read<FlightScreeningCache>("screening", SCREENING_KEY)
-      ?? (await readConfirmedFlights()).screening;
-    if (!legacy || legacy.pointCount !== pointCount || legacy.datasetStartTime !== datasetStartTime ||
-      legacy.throughTimestamp !== throughTimestamp || legacy.updatedAt !== updatedAt ||
-      legacy.groundElevations?.length !== pointCount) {
-      throw new Error("识别缓存与当前轨迹不匹配，请全量重新识别。");
-    }
-    return encodeFlightGroundSnapshot(datasetStartTime, throughTimestamp, legacy.groundElevations);
-  }, begin);
-});
-ipcMain.handle("flights:ground-day", (event, requestId: string, dataset: number, session: number,
-  end: number, zoom: number, tileUrl: string) => runFlightJob(event.sender, requestId, async signal => {
-    const tiles = await nativeDatasets.planFlightGround(dataset, session, end, zoom);
-    const stop = new AbortController();
-    const batchSignal = AbortSignal.any([signal, stop.signal]);
-    let nextIndex = 0;
-    const workers = Array.from({length: Math.min(4, tiles.length / 2)}, async () => {
-      while (nextIndex < tiles.length / 2) {
-        batchSignal.throwIfAborted();
-        const index = nextIndex++;
-        const url = tileUrl.replace("{z}", String(zoom)).replace("{x}", String(tiles[2 * index]))
-          .replace("{y}", String(tiles[2 * index + 1]));
-        await useFlightTerrainTile(url, batchSignal, filename =>
-          nativeDatasets.sampleFlightGround(dataset, session, index, filename));
-      }
-    });
-    try {
-      await Promise.all(workers);
-    } catch (error) {
-      stop.abort();
-      await Promise.allSettled(workers);
-      throw error;
-    }
-  }, undefined));
-ipcMain.handle("flights:ground-checkpoint", (_event, dataset: number, session: number) =>
-  resources.useNativeFile("screening", NATIVE_FLIGHT_GROUND_KEY, file => nativeDatasets.checkpointFlightGround(dataset, session, file)));
-ipcMain.handle("flights:ground-classify", (event, id: string, dataset: number, session: number, watermark: number, threshold: number) =>
-  runFlightJob<Uint8Array<ArrayBufferLike>>(event.sender, id, signal => nativeDatasets.classifyFlightGround(dataset, session, watermark, threshold, signal), new Uint8Array()));
+ipcMain.handle("flights:screen", (event, requestId: string, dataset: number, apiKey: string,
+  threshold: number, watermark: number, resume?: FlightGroundResume) =>
+  runFlightJob(event.sender, requestId, signal =>
+    resources.useNativeFile("screening", NATIVE_FLIGHT_GROUND_KEY, checkpoint => {
+      const run = (filename: string) => nativeDatasets.screenFlights(dataset, {
+        filename, count: resume?.pointCount ?? 0, start: resume?.datasetStartTime ?? 0, through: resume?.throughTimestamp ?? 0,
+      }, watermark, threshold, checkpoint, mapResourceCachePath, elevationTileJSON("terrain-rgb-v2", apiKey), signal, update => {
+        if (!event.sender.isDestroyed()) event.sender.send("flights:screen-progress", requestId, update);
+      });
+      if (!resume?.pointCount) return run("");
+      if (resume.nativeGround) return run(checkpoint);
+      const {pointCount, datasetStartTime, throughTimestamp, updatedAt} = resume;
+      const key = "legacy-dem-" + createHash("sha256")
+        .update(JSON.stringify([pointCount, datasetStartTime, throughTimestamp, updatedAt])).digest("hex");
+      return resources.useRawFile("screening", key, async () => {
+        await screeningMigration;
+        const legacy = await resources.read<FlightScreeningCache>("screening", SCREENING_KEY)
+          ?? (await readConfirmedFlights()).screening;
+        if (!legacy || legacy.pointCount !== pointCount || legacy.datasetStartTime !== datasetStartTime ||
+          legacy.throughTimestamp !== throughTimestamp || legacy.updatedAt !== updatedAt ||
+          legacy.groundElevations?.length !== pointCount) {
+          throw new Error("识别缓存与当前轨迹不匹配，请全量重新识别。");
+        }
+        return encodeFlightGroundSnapshot(datasetStartTime, throughTimestamp, legacy.groundElevations);
+      }, run);
+    }), null));
 ipcMain.on("flights:cancel-detection", (event, id: string) => {
   const job = flightJobs.get(event.sender.id);
   if (job?.id === id) job.controller.abort();

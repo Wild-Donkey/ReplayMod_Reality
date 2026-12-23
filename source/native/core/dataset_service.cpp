@@ -7,6 +7,9 @@
 #include "flight_detection.h"
 #include "flight_ground.h"
 #include "location_dataset.h"
+#include "map_resource_store.h"
+#include "../map-background-http.h"
+#include "../native-json.h"
 #include "timeline_metrics.h"
 #include "trajectory_columns.h"
 #include "trajectory_fit.h"
@@ -14,12 +17,14 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -37,7 +42,8 @@ namespace {
 using Id = std::uint64_t;
 constexpr double max_id = 9'007'199'254'740'991.;
 constexpr double max_frame = 256 * 1024 * 1024;
-enum Command { open_csv, timeline, footprint, select_trajectory, release, fit, cancel, ping = 10, ground_begin, ground_plan, ground_tile, ground_checkpoint, ground_flights, export_slice, fit_export, course_track, heading_track, restore_legacy };
+enum Command { open_csv, timeline, footprint, select_trajectory, release, fit, cancel, ping = 10,
+    ground_screen, export_slice, fit_export, course_track, heading_track, restore_legacy };
 
 using binary_columns::read;
 using binary_columns::write;
@@ -58,7 +64,6 @@ struct Dataset {
     std::shared_ptr<const LocationDataset> source;
     std::shared_ptr<const TrajectoryColumns> derived;
     mutable std::unique_ptr<TimelineMetrics> metrics;
-    mutable FlightGround ground;
     std::shared_ptr<RawTimelineCache> raw_timeline;
     // Only the footprint worker reads and updates this view of the raw columns.
     mutable std::vector<std::array<double, 2>> footprint_exclusions;
@@ -223,6 +228,11 @@ void write_display(std::ostream& output, const LocationDataset& dataset) {
 
 class DatasetService {
 public:
+    ~DatasetService() {
+        std::lock_guard<std::mutex> lock(jobs_mutex);
+        for (const auto& entry : jobs) *entry.second = true;
+    }
+
     void post(Command command, Request request) {
         if (command == ping) { reply(request.id, 0, {}); return; }
         if (command == release) {
@@ -242,7 +252,7 @@ public:
             reply(request.id, 0, {});
             return;
         }
-        if (command == fit || command == fit_export || command == ground_flights) {
+        if (command == fit || command == fit_export || command == ground_screen) {
             request.cancelled = std::make_shared<std::atomic_bool>(false);
             std::lock_guard<std::mutex> lock(jobs_mutex);
             jobs.emplace(request.id, request.cancelled);
@@ -251,7 +261,6 @@ public:
         if (command == restore_legacy) worker_id = open_csv;
         else if (command == course_track || command == heading_track) worker_id = export_slice;
         else if (command == fit || command == fit_export) worker_id = select_trajectory;
-        else if (command >= ground_begin && command < export_slice) worker_id = ground_flights;
         auto& worker = workers[worker_id];
         if (!worker) worker = std::make_unique<Worker>([this](Request current) { run(std::move(current)); });
         // The shared trajectory worker handles selection and fitting in the order requested.
@@ -301,7 +310,7 @@ private:
             }
             {
                 std::lock_guard<std::mutex> lock(datasets_mutex);
-                datasets[id] = std::make_shared<Dataset>(Dataset{loaded, nullptr, nullptr, {}, std::make_shared<RawTimelineCache>()});
+                datasets[id] = std::make_shared<Dataset>(Dataset{loaded, nullptr, nullptr, std::make_shared<RawTimelineCache>()});
             }
             write_display(output, *loaded);
             return nullptr;
@@ -358,22 +367,9 @@ private:
             return evaluate_footprint_lod(output, columns->coordinates, columns->timestamps, query, paths[0] == 1)
                 ? nullptr : "Invalid footprint viewport";
         }
-        if (command >= ground_begin) {
+        if (command == ground_screen) {
             const auto& columns = source->derived ? source->derived->timeline : source->source->timeline();
-            auto& ground = source->ground;
-            if (command == ground_begin) return ground.begin(columns, input, output) ? nullptr : "识别缓存与当前轨迹不匹配，请全量重新识别。";
-            if (command == ground_plan) return ground.plan(columns, input, output) ? nullptr : "无法规划地形采样。";
-            if (command == ground_tile) return ground.tile(input) ? nullptr : "无法读取地形瓦片。";
-            if (command == ground_checkpoint) return ground.checkpoint(columns, input) ? nullptr : "无法保存地形采样进度。";
-            std::array<double, 3> query;
-            if (!read(input, query) || !ground.complete(query[0]) || *request.cancelled ||
-                std::isnan(query[1])) return "地形采样未完成或识别已取消。";
-            const auto first = static_cast<std::size_t>(std::lower_bound(columns.timestamps.begin(), columns.timestamps.end(), query[1])
-                                                       - columns.timestamps.begin());
-            const auto& elevations = ground.samples();
-            const auto values = first ? elevations.data() + first : elevations.data();
-            return detect_dataset_flights(columns, first, values, elevations.size() - first, query[2], output) &&
-                !*request.cancelled ? nullptr : "飞行识别已取消或输入无效。";
+            return screen_flights(request, columns, input, output);
         }
         if (command == select_trajectory) {
             std::array<double, 2> times;
@@ -384,6 +380,77 @@ private:
             return nullptr;
         }
         return "Unsupported dataset operation";
+    }
+
+    const char* screen_flights(const Request& request, const LocationColumns& columns, std::istream& input, std::ostream& output) {
+        std::array<double, 5> numbers;
+        std::string resume, checkpoint, cache_path, metadata_url;
+        if (!read(input, numbers) || !std::getline(input, resume, '\0') || !std::getline(input, checkpoint, '\0') ||
+            !std::getline(input, cache_path, '\0') || !std::getline(input, metadata_url, '\0') || input.eof() ||
+            input.peek() != std::char_traits<char>::eof() || checkpoint.empty()) return "无效的飞行识别请求。";
+        const auto [count, dataset_start, through, watermark, threshold] = numbers;
+        if (columns.timestamps.empty() || !std::isfinite(threshold) || std::isnan(watermark)) return "无效的飞行识别范围。";
+        FlightGround ground;
+        std::vector<FlightGround::Day> days;
+        if (!ground.begin(columns, count, dataset_start, through, resume, days)) return "识别缓存与当前轨迹不匹配，请全量重新识别。";
+        size_t completed = 0;
+        while (completed < days.size() && days[completed].end <= static_cast<size_t>(count)) ++completed;
+        const auto progress = [&](double stamp, double end, double watermark_at) {
+            std::ostringstream event;
+            write(event, std::array<double, 5>{stamp, double(completed), double(days.size()), end, watermark_at});
+            reply(request.id, 2, event.str());
+        };
+        if (*request.cancelled) return "飞行识别已取消。";
+        progress(days[completed ? completed - 1 : 0].timestamp, 0., 0.);
+        if (completed == days.size() && resume != checkpoint && !ground.checkpoint(columns, checkpoint))
+            return "无法保存地形采样进度。";
+        if (completed < days.size()) {
+            constexpr std::string_view prefix = "https://api.maptiler.com/tiles/terrain-rgb-v2/tiles.json?key=";
+            if (metadata_url.compare(0, prefix.size(), prefix) != 0 || metadata_url.size() > 64 * 1024)
+                return "无效的地形数据源。";
+            std::optional<map_resource_store::Cached> metadata;
+            std::unique_ptr<map_resource_store::Store> store;
+            const auto now = std::chrono::duration<double, std::milli>(std::chrono::system_clock::now().time_since_epoch()).count();
+            try {
+                store = std::make_unique<map_resource_store::Store>(std::filesystem::u8path(cache_path));
+                metadata = store->read(metadata_url, static_cast<int64_t>(now));
+            } catch (const std::exception&) {}
+            const bool downloaded = !metadata;
+            if (downloaded) {
+                map_background_http::Client http;
+                auto response = http.get(metadata_url, [&] { return request.cancelled->load(); }, {2'000'000, 30'000, false, true});
+                if (!response || response->status != 200) return "无法读取地形图块索引。";
+                metadata = map_resource_store::Cached{now, std::make_shared<const std::string>(std::move(response->body))};
+            }
+            const auto json = std::string_view(*metadata->data).substr(native_json::skip_space(*metadata->data, 0));
+            const auto tiles = native_json::json_member(json, "tiles");
+            const auto offset = native_json::skip_space(tiles, 1);
+            if (tiles.empty() || tiles.front() != '[' || offset >= tiles.size() || tiles[offset] != '"') return "地形服务未返回图块地址。";
+            const auto end = native_json::value_end(tiles, offset);
+            if (end <= offset + 2) return "地形服务未返回图块地址。";
+            const auto tile_url = tiles.substr(offset + 1, end - offset - 2);
+            const auto maxzoom = native_json::json_member(json, "maxzoom");
+            unsigned zoom = 12;
+            if (!maxzoom.empty()) {
+                unsigned value = 12;
+                if (std::from_chars(maxzoom.data(), maxzoom.data() + maxzoom.size(), value).ec == std::errc{}) zoom = std::min(zoom, value);
+            }
+            if (store && downloaded) try { store->write(metadata_url, *metadata, false); } catch (const std::exception&) {}
+            while (completed < days.size()) {
+                const auto current = days[completed];
+                if (!ground.day(columns, current.end, zoom, tile_url, store.get(), *request.cancelled)) return "无法完成地形采样。";
+                if (!ground.checkpoint(columns, checkpoint)) return "无法保存地形采样进度。";
+                ++completed;
+                progress(current.timestamp, double(current.end), columns.timestamps[current.end - 1]);
+            }
+        }
+        if (!ground.complete() || *request.cancelled) return "地形采样未完成或识别已取消。";
+        const double replace = std::isfinite(watermark) ? watermark - 8 * 3600'000. : -std::numeric_limits<double>::infinity();
+        const auto first = static_cast<size_t>(std::lower_bound(columns.timestamps.begin(), columns.timestamps.end(), replace) - columns.timestamps.begin());
+        const auto& elevations = ground.samples();
+        write(output, std::array<double, 1>{replace});
+        return detect_dataset_flights(columns, first, elevations.data() + first, elevations.size() - first, threshold, output) &&
+            !*request.cancelled ? nullptr : "飞行识别已取消或输入无效。";
     }
 
     const char* fit_dataset(const Request& request, const Dataset& source, std::istream& input, std::ostream& output) {
@@ -442,7 +509,7 @@ private:
         {
             std::lock_guard<std::mutex> lock(datasets_mutex);
             if (*request.cancelled) return "轨迹处理已取消。";
-            datasets[static_cast<Id>(result_id)] = std::make_shared<Dataset>(Dataset{source.source, derived, nullptr, {}, source.raw_timeline});
+            datasets[static_cast<Id>(result_id)] = std::make_shared<Dataset>(Dataset{source.source, derived, nullptr, source.raw_timeline});
         }
         write(output, stats);
         write(output, std::array<double, 1>{end});

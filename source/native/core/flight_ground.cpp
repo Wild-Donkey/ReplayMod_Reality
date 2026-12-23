@@ -1,6 +1,8 @@
 #include "flight_ground.h"
 #include "binary_columns.h"
 #include "location_dataset.h"
+#include "map_resource_store.h"
+#include "../map-background-http.h"
 #include "terrain_tiles.h"
 
 #include <algorithm>
@@ -8,6 +10,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -18,18 +21,13 @@ using binary_columns::read;
 using binary_columns::write;
 
 using binary_columns::valid_count;
-constexpr double max_session = 9'007'199'254'740'991.;
 } // namespace
 
-bool FlightGround::begin(const LocationColumns& source, std::istream& input, std::ostream& output) {
-    std::array<double, 4> header;
-    if (!read(input, header)) return false;
-    const auto [id, count, dataset_start, watermark] = header;
-    if (!valid_count(id, max_session) || !id || !valid_count(count, double(source.timestamps.size()))) return false;
+bool FlightGround::begin(const LocationColumns& source, double count, double dataset_start, double watermark,
+    std::string_view filename, std::vector<Day>& days) {
+    if (source.timestamps.empty() || !valid_count(count, double(source.timestamps.size()))) return false;
     const auto resume = static_cast<std::size_t>(count);
     if (resume && (source.timestamps.front() != dataset_start || source.timestamps[resume - 1] != watermark)) return false;
-    std::string filename;
-    if (!std::getline(input, filename, '\0')) return false;
     std::vector<double> staged(source.timestamps.size(), std::numeric_limits<double>::quiet_NaN());
     if (resume) {
         std::vector<double> previous(resume);
@@ -42,12 +40,8 @@ bool FlightGround::begin(const LocationColumns& source, std::istream& input, std
             (snapshot[0] == count && snapshot[2] != watermark) || !read(saved, previous)) return false;
         std::copy(previous.begin(), previous.end(), staged.begin());
     }
-    if (input.peek() != std::char_traits<char>::eof()) return false;
-    session = static_cast<std::uint64_t>(id);
     through = planned_end = resume;
-    remaining = 0;
     elevations = std::move(staged);
-    groups.clear();
 
     auto day = source.timestamps.begin();
     while (day != source.timestamps.end()) {
@@ -66,62 +60,87 @@ bool FlightGround::begin(const LocationColumns& source, std::istream& input, std
         const auto midnight = std::mktime(&local);
         if (double(midnight) * 1000 <= *day) return false;
         const auto end = std::lower_bound(day, source.timestamps.end(), double(midnight) * 1000);
-        write(output, std::array<double, 3>{
-            *day, double(day - source.timestamps.begin()), double(end - source.timestamps.begin()),
-        });
+        days.push_back({*day, static_cast<std::size_t>(end - source.timestamps.begin())});
         day = end;
     }
-    return bool(output);
-}
-
-bool FlightGround::plan(const LocationColumns& source, std::istream& input, std::ostream& output) {
-    std::array<double, 3> header;
-    if (!read(input, header)) return false;
-    const auto [id, end, zoom] = header;
-    if (!session || id != double(session) || !valid_count(end, double(elevations.size())) || end < through ||
-        !valid_count(zoom, 22)) return false;
-    groups.clear();
-    planned_end = static_cast<std::size_t>(end);
-    std::unordered_map<std::uint64_t, std::size_t> indexes;
-    for (auto index = through; index < planned_end; ++index) {
-        const auto location = locate_terrain(source.coordinates[index * 2], source.coordinates[index * 2 + 1], zoom);
-        const auto key = (std::uint64_t(location.x) << 32) | location.y;
-        const auto [entry, inserted] = indexes.emplace(key, groups.size());
-        if (inserted) groups.push_back({location.x, location.y, {}, {}, false});
-        auto& group = groups[entry->second];
-        group.indexes.push_back(index);
-        group.positions.push_back({location.u, location.v});
-    }
-    remaining = groups.size();
-    for (const auto& group : groups) write(output, std::array<double, 2>{double(group.x), double(group.y)});
-    return bool(output);
-}
-
-bool FlightGround::tile(std::istream& input) {
-    std::array<double, 2> header;
-    std::string filename;
-    if (!read(input, header) || !std::getline(input, filename, '\0') || input.eof() ||
-        filename.empty() || input.peek() != std::char_traits<char>::eof()) return false;
-    const auto [id, index] = header;
-    if (!session || id != double(session) || groups.empty() || !valid_count(index, double(groups.size() - 1))) return false;
-    auto& group = groups[static_cast<std::size_t>(index)];
-    if (group.sampled) return true;
-    std::ifstream tile_file(std::filesystem::u8path(filename), std::ios::binary | std::ios::ate);
-    const auto bytes = tile_file.tellg();
-    if (bytes <= 0 || bytes > 32 * 1024 * 1024 || !tile_file.seekg(0)) return false;
-    std::vector<double> heights;
-    if (!sample_terrain(tile_file, static_cast<double>(bytes), group.positions, heights)) return false;
-    for (std::size_t i = 0; i < heights.size(); ++i) elevations[group.indexes[i]] = heights[i];
-    group.sampled = true;
-    --remaining;
     return true;
 }
 
-bool FlightGround::checkpoint(const LocationColumns& source, std::istream& input) {
-    std::array<double, 1> id;
-    std::string filename;
-    if (!read(input, id) || !session || id[0] != double(session) || remaining ||
-        !std::getline(input, filename, '\0') || filename.empty() || !planned_end) return false;
+bool FlightGround::day(const LocationColumns& source, std::size_t end, unsigned zoom, std::string_view tile_url,
+    map_resource_store::Store* cache, const std::atomic_bool& cancelled) {
+    constexpr std::string_view provider = "https://api.maptiler.com/tiles/terrain-rgb-v2/";
+    if (cancelled || end > elevations.size() || end < through || zoom > 22 ||
+        tile_url.size() > 64 * 1024 || tile_url.compare(0, provider.size(), provider) != 0 ||
+        tile_url.find_first_of("\r\n") != tile_url.npos || tile_url.find("{z}") == tile_url.npos ||
+        tile_url.find("{x}") == tile_url.npos || tile_url.find("{y}") == tile_url.npos) return false;
+    struct Group {
+        unsigned x, y;
+        std::vector<std::size_t> indexes;
+        std::vector<std::array<double, 2>> positions;
+    };
+    std::vector<Group> groups;
+    std::unordered_map<std::uint64_t, std::size_t> indexes;
+    for (auto index = through; index < end; ++index) {
+        if (cancelled) return false;
+        const auto location = locate_terrain(source.coordinates[index * 2], source.coordinates[index * 2 + 1], zoom);
+        const auto key = (std::uint64_t(location.x) << 32) | location.y;
+        const auto [entry, inserted] = indexes.emplace(key, groups.size());
+        if (inserted) groups.push_back({location.x, location.y, {}, {}});
+        auto& group = groups[entry->second];
+        group.indexes.push_back(index - through);
+        group.positions.push_back({location.u, location.v});
+    }
+
+    std::vector<double> heights(end - through);
+    std::atomic_size_t next{0};
+    std::atomic_bool failed{false};
+    const map_background_http::Cancelled stop = [&] { return cancelled || failed; };
+    std::vector<std::future<void>> pending;
+    for (size_t worker = 0; worker < std::min<size_t>(4, groups.size()); ++worker) {
+        pending.push_back(std::async(std::launch::async, [&] {
+            try {
+                map_background_http::Client http;
+                while (!stop()) {
+                    const auto index = next++;
+                    if (index >= groups.size()) return;
+                    const auto& group = groups[index];
+                    std::string url(tile_url);
+                    const auto substitute = [&](std::string_view field, unsigned value) {
+                        const auto replacement = std::to_string(value);
+                        for (size_t at = 0; (at = url.find(field, at)) != url.npos; at += replacement.size())
+                            url.replace(at, field.size(), replacement);
+                    };
+                    substitute("{z}", zoom);
+                    substitute("{x}", group.x);
+                    substitute("{y}", group.y);
+                    const auto fetched = static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::system_clock::now().time_since_epoch()).count());
+                    std::optional<map_resource_store::Cached> tile;
+                    if (cache) try { tile = cache->read(url, static_cast<int64_t>(fetched)); } catch (const std::exception&) {}
+                    std::vector<double> values;
+                    if (!tile || !sample_terrain(*tile->data, group.positions, values)) {
+                        const map_background_http::Options options{32 * 1024 * 1024, 30'000, false, true};
+                        auto downloaded = http.get(url, stop, options);
+                        if (!downloaded || downloaded->status != 200 || stop() ||
+                            !sample_terrain(downloaded->body, group.positions, values)) { failed = true; return; }
+                        if (cache) try {
+                            cache->write(url, {fetched, std::make_shared<const std::string>(std::move(downloaded->body))}, zoom <= 7);
+                        } catch (const std::exception&) {}
+                    }
+                    for (size_t i = 0; i < values.size(); ++i) heights[group.indexes[i]] = values[i];
+                }
+            } catch (const std::exception&) { failed = true; }
+        }));
+    }
+    for (auto& worker : pending) worker.get();
+    if (stop()) return false;
+    std::copy(heights.begin(), heights.end(), elevations.begin() + through);
+    planned_end = end;
+    return true;
+}
+
+bool FlightGround::checkpoint(const LocationColumns& source, std::string_view filename) {
+    if (filename.empty() || !planned_end) return false;
     const auto target = std::filesystem::u8path(filename);
     auto temporary = target;
     temporary += ".tmp";
@@ -138,7 +157,6 @@ bool FlightGround::checkpoint(const LocationColumns& source, std::istream& input
         std::filesystem::rename(temporary, target, error);
         if (!error) {
             through = planned_end;
-            groups.clear();
             return true;
         }
     }

@@ -5,16 +5,17 @@ import type { PointDataset } from "../../../../packages/data/src";
 import { decodeFootprintPaths, footprintLodModes, type FootprintLodResult, type FootprintLodView } from "../shared/footprintLod";
 import { frameMetricStride, timelineMetricOperations, timelineQueryTimes, type TimelineMetricQuery } from "../shared/timelineMetrics";
 import type { NativeHeadingTrack, NativeTrailInput } from "../shared/gpuOverlay";
+import type { FlightScreeningUpdate } from "../shared/confirmedFlight";
 import { NativeBinarySession } from "./nativeBinarySession";
 
 const MAX_FRAME_BYTES = 256 * 1024 * 1024;
-enum Operation { Import, Timeline, Footprint, Select, Release, Fit, Cancel, Ping = 10, GroundBegin, GroundPlan, GroundTile, GroundCheckpoint, GroundFlights, ExportSlice, FitExport, CourseTrack, HeadingTrack, RestoreLegacy }
+enum Operation { Import, Timeline, Footprint, Select, Release, Fit, Cancel, Ping = 10, GroundScreen, ExportSlice, FitExport, CourseTrack, HeadingTrack, RestoreLegacy }
 
 interface Pending {
   resolve: (payload: Buffer) => void;
   reject: (error: Error) => void;
   cleanup: () => void;
-  progress?: (update: {completed: number; total: number}) => void;
+  progress?: (payload: Buffer) => void;
 }
 
 export function encodeFlightGroundSnapshot(first: number, through: number, elevations: ArrayLike<number>) {
@@ -248,7 +249,10 @@ export class NativeDatasets {
     try {
       const values = this.columns(await this.request(operation, id, [
         Float64Array.of(nativeDatasetId, start, end, rate, Number(orientation !== undefined)), Buffer.from(revision + "\0"), samples,
-      ], signal, progress), 9);
+      ], signal, payload => {
+        if (payload.length !== 16) throw new Error("无效的轨迹拟合进度。");
+        progress({completed: payload.readDoubleLE(0), total: payload.readDoubleLE(8)});
+      }), 9);
       signal.throwIfAborted();
       this.orientationRevision = revision;
       return decode(values, nativeDatasetId);
@@ -258,32 +262,20 @@ export class NativeDatasets {
     }
   }
 
-  async beginFlightGround(id: number, session: number, count: number, first: number, through: number,
-    filename: string) {
-    const days = this.columns(await this.request(Operation.GroundBegin, id, [
-      Float64Array.of(session, count, first, through), Buffer.from(filename + "\0"),
-    ]));
-    if (days.length % 3) throw new Error("Invalid native screening days");
-    return days;
-  }
-
-  async planFlightGround(id: number, session: number, end: number, zoom: number) {
-    const values = this.columns(await this.request(Operation.GroundPlan, id, [Float64Array.of(session, end, zoom)]));
-    if (values.length % 2) throw new Error("Invalid terrain sampling plan");
-    return values;
-  }
-
-  async sampleFlightGround(id: number, session: number, tile: number, filename: string) {
-    if (!filename || filename.includes("\0")) throw new Error("Invalid terrain file");
-    await this.request(Operation.GroundTile, id, [Float64Array.of(session, tile), Buffer.from(filename + "\0")]);
-  }
-
-  async checkpointFlightGround(id: number, session: number, filename: string) {
-    await this.request(Operation.GroundCheckpoint, id, [Float64Array.of(session), Buffer.from(filename + "\0")]);
-  }
-
-  classifyFlightGround(id: number, session: number, watermark: number, threshold: number, signal: AbortSignal) {
-    return this.request(Operation.GroundFlights, id, [Float64Array.of(session, watermark, threshold)], signal);
+  async screenFlights(id: number, resume: {count: number; start: number; through: number; filename: string},
+    watermark: number, threshold: number, checkpoint: string, cachePath: string, terrainMetadata: string,
+    signal: AbortSignal, progress: (update: FlightScreeningUpdate) => void) {
+    const paths = [resume.filename, checkpoint, cachePath, terrainMetadata];
+    if (paths.some(value => value.includes("\0"))) throw new Error("无效的飞行识别路径。");
+    const result = await this.request(Operation.GroundScreen, id, [
+      Float64Array.of(resume.count, resume.start, resume.through, watermark, threshold), Buffer.from(paths.join("\0") + "\0"),
+    ], signal, payload => {
+      if (payload.length !== 40) throw new Error("无效的飞行识别进度。");
+      const [dayTimestamp, completed, total, pointCount, throughTimestamp] = this.columns(payload, 5);
+      progress({dayTimestamp, completed, total, pointCount, throughTimestamp});
+    });
+    if (result.length < 8) throw new Error("无效的飞行识别结果。");
+    return {replaceFromTimestamp: result.readDoubleLE(0), packed: result.subarray(8)};
   }
 
   async release(id: number) {
@@ -319,13 +311,15 @@ export class NativeDatasets {
       const cancel = (error: Error) => {
         if (!this.pending.delete(id)) return;
         finish();
-        if ((operation === Operation.Fit || operation === Operation.FitExport || operation === Operation.GroundFlights) && this.stream === stream) {
+        if ((operation === Operation.Fit || operation === Operation.FitExport || operation === Operation.GroundScreen) && this.stream === stream) {
           stream.write(Float64Array.of(++this.requestId, Operation.Cancel, id, 0));
         }
         reject(error);
       };
       const abort = () => cancel(signal?.reason ?? new Error("Native dataset request cancelled"));
-      const timer = setTimeout(() => cancel(new Error("Native dataset request timed out")), 60_000).unref();
+      // Screening can span many days. The native worker bounds individual network requests.
+      const timer = operation === Operation.GroundScreen ? undefined
+        : setTimeout(() => cancel(new Error("Native dataset request timed out")), 60_000).unref();
       this.pending.set(id, {resolve, reject, cleanup: finish, progress});
       signal?.addEventListener("abort", abort, {once: true});
       try {
@@ -348,8 +342,7 @@ export class NativeDatasets {
         const pending = this.pending.get(id);
         if (!pending) continue;
         if (status === 2) {
-          if (payload.length !== 16) throw new Error("Invalid native progress");
-          pending.progress?.({completed: payload.readDoubleLE(0), total: payload.readDoubleLE(8)});
+          pending.progress?.(payload);
           continue;
         }
         this.pending.delete(id);

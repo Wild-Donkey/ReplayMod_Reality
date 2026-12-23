@@ -32,31 +32,29 @@ export function upgradeStorage(data: string, config: string, state: LocalCache, 
 export async function migrateResourceCache(paths: ReturnType<typeof storagePaths>, state: LocalCache) {
   const marker = "resource-cache-v1";
   if (state.readSync(marker)) return;
-  for (const name of ["maps-v1", "snapshots-v1"]) {
-    const target = path.join(paths.cache, name);
-    for (const root of [paths.legacyCache, path.join(paths.data, "cache")]) {
-      const source = path.join(root, name);
-      if (!existsSync(source)) continue;
-      if (root === paths.legacyCache && !existsSync(target)) {
-        try {
-          await rename(source, target);
-          continue;
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "EXDEV") throw error;
-        }
+  const name = "snapshots-v1";
+  const target = path.join(paths.cache, name);
+  for (const root of [paths.legacyCache, path.join(paths.data, "cache")]) {
+    const source = path.join(root, name);
+    if (!existsSync(source)) continue;
+    if (root === paths.legacyCache && !existsSync(target)) {
+      try {
+        await rename(source, target);
+        continue;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EXDEV") throw error;
       }
-      await mkdir(target, { recursive: true, mode: 0o700 });
-      for (const file of await readdir(source, { withFileTypes: true })) {
-        if (!file.isFile() || !/^[a-z0-9-]+\.bin$/.test(file.name)) continue;
-        if (name === "snapshots-v1" && !/^[a-f0-9]{64}\.bin$/.test(file.name)) continue;
-        const from = path.join(source, file.name);
-        const to = path.join(target, file.name);
-        if (existsSync(to)) continue;
-        const info = await stat(from);
-        await copyFile(from, `${to}.tmp`);
-        await utimes(`${to}.tmp`, info.atime, info.mtime);
-        await rename(`${to}.tmp`, to);
-      }
+    }
+    await mkdir(target, { recursive: true, mode: 0o700 });
+    for (const file of await readdir(source, { withFileTypes: true })) {
+      if (!file.isFile() || !/^[a-f0-9]{64}\.bin$/.test(file.name)) continue;
+      const from = path.join(source, file.name);
+      const to = path.join(target, file.name);
+      if (existsSync(to)) continue;
+      const info = await stat(from);
+      await copyFile(from, `${to}.tmp`);
+      await utimes(`${to}.tmp`, info.atime, info.mtime);
+      await rename(`${to}.tmp`, to);
     }
   }
   state.writeSync(marker, true);

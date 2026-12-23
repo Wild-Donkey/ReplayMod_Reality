@@ -7,6 +7,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
 if(REPLAYMOD_NATIVE_TARGET STREQUAL "replaymod-core")
+  enable_language(C)
+  add_subdirectory(vendor/libwebp)
   add_executable(replaymod-core
     core/main.cpp
     core/dataset_service.cpp
@@ -24,6 +26,8 @@ if(REPLAYMOD_NATIVE_TARGET STREQUAL "replaymod-core")
     vendor/lodepng/lodepng.cpp
   )
   target_compile_options(replaymod-core PRIVATE -O2 -ffp-contract=off)
+  target_compile_definitions(replaymod-core PRIVATE REPLAYMOD_NATIVE_WEBP)
+  target_link_libraries(replaymod-core PRIVATE replaymod-webp-decoder)
   if(WIN32)
     target_link_options(replaymod-core PRIVATE -static)
     target_link_libraries(replaymod-core PRIVATE winhttp)

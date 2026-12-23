@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { buildCore } = require('../../scripts/native/build-core.cjs');
+const { buildMapResourceFixture, seedMapResourceCache } = require('../cache/native-map-fixture.cjs');
 
 require('../load-typescript.cjs');
 const { processNativeTrajectoryColumns } = require('../../apps/desktop/src/main/nativeTrajectoryColumns.ts');
@@ -370,24 +371,40 @@ async function checkDatasetService(executable) {
 
     const ground = new Float64Array(source.pointCount);
     const groundPath = path.join(directory, 'ground.bin');
-    await service.beginFlightGround(id, 1, 0, 0, 0, '');
-    const tiles = await service.planFlightGround(id, 1, source.pointCount, 12);
-    assert.equal(tiles.length % 2, 0);
-    assert.ok(tiles.length > 0);
-    await assert.rejects(service.checkpointFlightGround(id, 1, groundPath), /进度/);
-    const rawPath = path.join(directory, '地形像素.bin');
-    await assert.rejects(service.sampleFlightGround(id, 1, 0, rawPath), /地形瓦片/);
-    const rawTile = Buffer.concat([Buffer.from('RMRRGBA1'), Buffer.of(0, 1, 0, 1, 1, 134, 160, 255)]);
-    fs.writeFileSync(rawPath, rawTile.subarray(0, -1));
-    await assert.rejects(service.sampleFlightGround(id, 1, 0, rawPath), /地形瓦片/);
-    fs.writeFileSync(rawPath, rawTile);
-    await Promise.all(Array.from({length: tiles.length / 2}, (_, index) => service.sampleFlightGround(id, 1, index, rawPath)));
-    await service.checkpointFlightGround(id, 1, groundPath);
+    const cachePath = path.join(directory, 'flight-terrain.sqlite3');
+    const fixture = buildMapResourceFixture(directory);
+    const terrain = 'https://api.maptiler.com/tiles/terrain-rgb-v2/';
+    const metadata = format => terrain + 'tiles.json?key=fixture-' + format;
+    const template = format => terrain + '{z}/{x}/{y}.' + format;
+    const png = require('pngjs').PNG.sync.write({width: 1, height: 1, data: Buffer.of(1, 134, 160, 255)});
+    const webp = Buffer.from('UklGRiIAAABXRUJQVlA4TBUAAAAvAUAAAB8whhPw0f/5jyUi7EJE/yMA', 'base64');
+    seedMapResourceCache(fixture, cachePath, [
+      [metadata('png'), Date.now(), JSON.stringify({maxzoom: 0, tiles: [template('png')]})],
+      [metadata('webp'), Date.now(), JSON.stringify({maxzoom: 0, tiles: [template('webp')]})],
+      [terrain + '0/0/0.png', Date.now(), png],
+      [terrain + '0/0/0.webp', Date.now(), webp],
+    ]);
+    const signal = new AbortController().signal;
+    const empty = {count: 0, start: 0, through: 0, filename: ''};
+    const screeningProgress = [];
+    await assert.rejects(service.screenFlights(id, empty, 0, 100, groundPath, cachePath,
+      'https://example.com/tiles.json', signal, () => {}), /地形数据源/);
+    assert.equal(fs.existsSync(groundPath), false, 'Failed screening never writes a checkpoint');
+    const run = await service.screenFlights(id, empty, 0, 100, groundPath, cachePath,
+      metadata('png'), signal, update => screeningProgress.push(update));
+    assert.equal(screeningProgress[0].completed, 0);
+    assert.equal(screeningProgress.at(-1).pointCount, source.pointCount);
+    assert.equal(screeningProgress.at(-1).throughTimestamp, source.timelineTimestamps.at(-1));
+    assert.equal(run.replaceFromTimestamp, -8 * 3600_000);
+    const samples = fs.readFileSync(groundPath);
+    assert.equal(samples.toString('ascii', 0, 8), 'RMRDEM01');
+    for (let offset = 32; offset < samples.length; offset += 8) assert.equal(samples.readDoubleLE(offset), 0);
 
-    await service.beginFlightGround(id, 2, source.pointCount, source.timelineTimestamps[0],
-      source.timelineTimestamps.at(-1), groundPath);
-    const resumed = await service.classifyFlightGround(id, 2, 0, 100, new AbortController().signal);
-    const summary = unpackFlightSummary(resumed, 100);
+    const resume = {count: source.pointCount, start: source.timelineTimestamps[0],
+      through: source.timelineTimestamps.at(-1), filename: groundPath};
+    const resumed = await service.screenFlights(id, resume, 0, 100, groundPath, cachePath, '', signal, () => {});
+    assert.deepEqual(resumed.packed, run.packed, 'A complete checkpoint resumes without looking up terrain metadata');
+    const summary = unpackFlightSummary(resumed.packed, 100);
     assert.equal(summary.flyingCount, source.pointCount);
     assert.equal(summary.trips.length, 1);
     assert.equal(summary.trips[0].leg.before.timestamp, source.timelineTimestamps[0]);
@@ -396,14 +413,35 @@ async function checkDatasetService(executable) {
       source.timelineAltitudes, ground, 100);
     assert.deepEqual(unpackFlightSummary(standalone, 100), summary);
 
+    const webpPath = path.join(directory, 'ground-webp.bin');
+    await service.screenFlights(id, empty, 0, 100, webpPath, cachePath, metadata('webp'), signal, () => {});
+    const webpSamples = fs.readFileSync(webpPath);
+    assert.equal(webpSamples.length, samples.length);
+    for (let offset = 32; offset < webpSamples.length; offset += 8) {
+      const height = webpSamples.readDoubleLE(offset);
+      assert(height >= 0 && height <= 0.31, 'WebP terrain decoding must preserve the underlying RGB heights');
+    }
+
     const migrated = path.join(directory, 'migrated-ground.bin');
-    fs.writeFileSync(migrated, encodeFlightGroundSnapshot(source.timelineTimestamps[0], source.timelineTimestamps.at(-1), ground));
-    await service.beginFlightGround(id, 3, source.pointCount, source.timelineTimestamps[0],
-      source.timelineTimestamps.at(-1), migrated);
-    const fromLegacyFile = await service.classifyFlightGround(id, 3, 0, 100, new AbortController().signal);
-    assert.deepEqual(fromLegacyFile, resumed, 'Migrated elevations resume from a file reference');
+    fs.writeFileSync(migrated, encodeFlightGroundSnapshot(resume.start, resume.through, ground));
+    const fromLegacyFile = await service.screenFlights(id, {...resume, filename: migrated}, 0, 100,
+      groundPath, cachePath, '', signal, () => {});
+    assert.deepEqual(fromLegacyFile.packed, resumed.packed, 'Migrated elevations resume from a file reference');
 
-
+    const threeDaysCsv = path.join(directory, 'three-days.csv');
+    const dailyStart = new Date(2027, 0, 13, 12).valueOf();
+    fs.writeFileSync(threeDaysCsv, 'dataTime,longitude,latitude,elevation\n' +
+      Array.from({length: 3}, (_, index) => `${dailyStart / 1000 + index * 86400},120,30,300`).join('\n'));
+    const threeDays = await service.import(threeDaysCsv, null, path.join(directory, 'three-days.bin'));
+    const dailyCheckpoint = path.join(directory, 'daily-ground.bin');
+    fs.writeFileSync(dailyCheckpoint, encodeFlightGroundSnapshot(dailyStart, dailyStart, Float64Array.of(13)));
+    const dailyProgress = [];
+    await service.screenFlights(threeDays.nativeDatasetId, {count: 1, start: dailyStart, through: dailyStart, filename: dailyCheckpoint},
+      0, 100, dailyCheckpoint, cachePath, metadata('png'), signal, update => dailyProgress.push(update));
+    assert.deepEqual(dailyProgress.map(update => [update.completed, update.total, update.pointCount]), [[1, 3, 0], [2, 3, 2], [3, 3, 3]]);
+    const dailySamples = fs.readFileSync(dailyCheckpoint);
+    assert.deepEqual([32, 40, 48].map(offset => dailySamples.readDoubleLE(offset)), [13, 0, 0]);
+    await service.release(threeDays.nativeDatasetId);
 
     const aborted = new AbortController();
     const cancelled = service.fit(id, start + 3, start + 7, 5, [], aborted.signal, () => {});

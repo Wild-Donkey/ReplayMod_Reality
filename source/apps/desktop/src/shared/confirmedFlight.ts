@@ -54,3 +54,11 @@ export interface NativeFlightScreeningProgress extends FlightScreeningProgress {
 export interface FlightScreeningCache extends FlightScreeningProgress {
   readonly groundElevations?: readonly number[];
 }
+
+export interface FlightScreeningUpdate {
+  dayTimestamp: number;
+  completed: number;
+  total: number;
+  pointCount: number;
+  throughTimestamp: number;
+}

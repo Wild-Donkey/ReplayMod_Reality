@@ -152,7 +152,7 @@ const config: ForgeConfig = {
     name: "ReplayMod Reality",
     appBundleId: "com.replaymod.reality",
     asar: true,
-    extraResource: [coreResource, ...(windows || mac ? ["resources/speech"] : []),
+    extraResource: [coreResource, "native/vendor/libwebp/COPYING", "native/vendor/libwebp/PATENTS", ...(windows || mac ? ["resources/speech"] : []),
       ...(bundleSpeechRuntime ? ["../.tools/speech-runtime"] : [])],
     executableName: process.platform === "win32" ? "ReplayModReality" : "ReplayMod Reality",
   },

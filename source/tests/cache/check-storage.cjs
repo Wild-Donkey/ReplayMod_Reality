@@ -51,19 +51,24 @@ async function checkResourceCache() {
     const oldMaps = new LocalCache(path.join(storage.paths.legacyCache, 'maps-v1'));
     const oldSnapshots = new LocalCache(path.join(storage.paths.data, 'cache', 'snapshots-v1'));
     const snapshotKey = 'a'.repeat(64);
+    const rawTerrainKey = 'flight-dem-rgba-' + 'b'.repeat(64);
     const snapshot = { altitude: NaN, payload: Buffer.alloc(1500) };
     oldMaps.writeSync('old-tile', { at: 123, data: Buffer.alloc(1500) });
+    fs.writeFileSync(path.join(storage.paths.legacyCache, 'maps-v1', rawTerrainKey + '.bin'), 'RMRRGBA1');
     oldSnapshots.writeSync(snapshotKey, snapshot);
     oldSnapshots.writeSync('workspace', { draft: 'historical' });
 
     const cache = storage.openResourceCache(1);
     assert(Number.isNaN((await cache.read('snapshots', snapshotKey)).altitude));
-    assert.equal((await cache.read('maps', 'old-tile')).at, 123);
+    assert.equal(await cache.read('maps', 'old-tile'), null, 'Obsolete network tiles are not copied');
+    assert.equal(oldMaps.readSync('old-tile').at, 123, 'Existing files stay in place');
+    assert(!fs.existsSync(path.join(storage.paths.cache, 'maps-v1', rawTerrainKey + '.bin')), 'Old decoded tiles are not copied');
     assert.equal(await cache.read('snapshots', 'workspace'), null);
     await Promise.all([
       cache.write('buildings', 'provider-footprints', '[]'),
       cache.write('screening', 'last-run', { throughTimestamp: 123 }),
       cache.write('maps', 'airport-zh-zbaa', { name: '北京首都国际机场' }),
+      cache.write('maps', 'project-resource', { at: 123, data: Buffer.alloc(1500) }),
     ]);
     assert.equal(await cache.read('maps', 'airport-zh-zbaa').then(value => value.name), '北京首都国际机场');
     const buildingDir = path.join(storage.paths.cache, 'buildings-v1');
@@ -76,19 +81,19 @@ async function checkResourceCache() {
     assert.deepEqual(Array.from(await restart.recentKeys('buildings', 'provider-', 100)), ['footprints']);
     assert.equal(await restart.read('buildings', 'provider-footprints'), '[]');
     assert.equal((await restart.read('screening', 'last-run')).throughTimestamp, 123);
-    assert.equal((await restart.read('maps', 'old-tile')).at, 123);
+    assert.equal((await restart.read('maps', 'project-resource')).at, 123);
 
     // The map hit happened most recently. Persisted recency survives a restart
     // even when the next launch must evict entries from other namespaces.
     const smaller = new AppStorage('darwin', home, appData, {}).openResourceCache(2000 / (1024 * 1024));
     assert((await smaller.usage()).bytes <= 2000);
     assert.equal(await smaller.read('snapshots', snapshotKey), null);
-    assert.equal((await smaller.read('maps', 'old-tile')).at, 123);
-    assert.equal(await smaller.write('maps', 'old-tile', Buffer.alloc(3000)), false);
-    assert.equal((await smaller.read('maps', 'old-tile')).at, 123);
-    fs.writeFileSync(path.join(storage.paths.cache, 'maps-v1', 'old-tile.bin'), 'corrupt');
-    assert.equal(await smaller.read('maps', 'old-tile'), null);
-    assert(!fs.existsSync(path.join(storage.paths.cache, 'maps-v1', 'old-tile.bin')));
+    assert.equal((await smaller.read('maps', 'project-resource')).at, 123);
+    assert.equal(await smaller.write('maps', 'project-resource', Buffer.alloc(3000)), false);
+    assert.equal((await smaller.read('maps', 'project-resource')).at, 123);
+    fs.writeFileSync(path.join(storage.paths.cache, 'maps-v1', 'project-resource.bin'), 'corrupt');
+    assert.equal(await smaller.read('maps', 'project-resource'), null);
+    assert(!fs.existsSync(path.join(storage.paths.cache, 'maps-v1', 'project-resource.bin')));
 
     fs.rmSync(storage.paths.cache, { recursive: true });
     const cleared = new AppStorage('darwin', home, appData, {}).openResourceCache(1);

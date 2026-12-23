@@ -103,67 +103,7 @@ async function checkFlightDetection() {
   console.log('Flight detection passed: 100m threshold boundary, missing elevations, peak height, bridged trip clustering and input validation.');
 }
 
-async function checkScreeningResume() {
-  const {screenDatasetFlight} = require('../../apps/desktop/src/renderer/features/map/flightScreening.ts');
-  const originalWindow = global.window;
-  const first = new Date(2026, 11, 20, 12).getTime();
-  const second = new Date(2026, 11, 21, 12).getTime();
-  const dataset = {nativeDatasetId: 41, timelineTimestamps: Float64Array.of(first, second, second + 1000)};
-  const legacy = {datasetStartTime: first, pointCount: 1, throughTimestamp: first, updatedAt: 'fixture',
-    candidates: []};
-  const calls = [];
-  const progress = [];
-  const checkpoints = [];
-  const packed = new Uint8Array(Float64Array.of(2, 3, 3, 0, 0, 0, 0).buffer);
-  global.window = {replaymod: {
-    loadMapResource: async url => {
-      assert.match(url, /terrain-rgb-v2\/tiles\.json/);
-      return new TextEncoder().encode(JSON.stringify({maxzoom: 12, tiles: ['https://example.com/tiles/{z}/{x}/{y}']}));
-    },
-    beginFlightGround: async (id, session, resume) => {
-      assert.equal(id, dataset.nativeDatasetId);
-      assert(session > 0);
-      assert.equal(resume.throughTimestamp, first);
-      assert.equal(resume.updatedAt, legacy.updatedAt);
-      assert(!('groundElevations' in resume), 'The renderer sends a resume reference, not the elevation column');
-      return Float64Array.of(first, 0, 1, second, 1, 3);
-    },
-    sampleFlightGroundDay: async (_request, id, _session, end, zoom) => calls.push(['day', id, end, zoom]),
-    checkpointFlightGround: async id => calls.push(['checkpoint', id]),
-    classifyFlightGround: async (_request, id, _session, watermark) => {
-      calls.push(['classify', id, watermark]);
-      return packed;
-    },
-  }};
-  try {
-    const run = await screenDatasetFlight(dataset, 'fixture', new AbortController().signal, undefined, {
-      cache: legacy,
-      onCheckpoint: async cache => checkpoints.push(cache),
-      onDayProgress: state => progress.push(state.completed),
-    });
-    assert.deepEqual(calls, [['day', 41, 3, 12], ['checkpoint', 41], ['classify', 41, first - 8 * 3600_000]]);
-    assert.deepEqual(progress, [1, 2]);
-    assert.equal(checkpoints[0].nativeGround, true);
-    assert.equal(run.cache.throughTimestamp, second + 1000);
-    assert.equal(run.detection.totalCount, 3);
-    const controller = new AbortController();
-    let cancelledRequest;
-    global.window.replaymod.cancelFlightDetection = request => { cancelledRequest = request; };
-    global.window.replaymod.sampleFlightGroundDay = async request => {
-      controller.abort();
-      assert.equal(cancelledRequest, request, 'Cancelling a download cancels the active native request');
-    };
-    calls.length = 0;
-    await assert.rejects(screenDatasetFlight(dataset, 'fixture', controller.signal, undefined, {cache: legacy}), {name: 'AbortError'});
-    assert.deepEqual(calls, [], 'An aborted day is neither checkpointed nor classified');
-  } finally {
-    if (originalWindow === undefined) delete global.window;
-    else global.window = originalWindow;
-  }
-}
-
 async function check() {
-  await checkScreeningResume();
   await checkFlightDetection();
   // 时间线（秒）：
   // 0,1 地面；2,3 巡航；4 短暂掉破阈值（巡航中断，时间上仍同趟）；5 巡航；

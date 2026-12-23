@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { PointDataset } from "../../../../../../packages/data/src";
-import { screenDatasetFlight } from "../map/flightScreening";
-import { EMPTY_FLIGHT_SUMMARY, type FlightSummary } from "../../../shared/flightDetection";
+import { DEFAULT_FLIGHT_THRESHOLD_METERS, EMPTY_FLIGHT_SUMMARY, unpackFlightSummary, type FlightSummary } from "../../../shared/flightDetection";
 import {
   createAirportDatabase,
   fetchAirportNameZh,
@@ -25,6 +24,7 @@ import type { MapLanguage } from "../../../shared/settings";
 import type { ConfirmedFlightRecord, FlightScreeningProgress, NativeFlightScreeningProgress } from "../../../shared/confirmedFlight";
 
 const MAX_AIRPORT_KM = 40;
+const localDay = (timestamp: number) => new Date(timestamp).toLocaleDateString("sv-SE");
 
 interface ResolvedConfirmedEndpoint {
   /** 端点坐标：机场真实坐标（快照或按代码查库），无机场数据时才是地面锚点。 */
@@ -164,7 +164,8 @@ export function FlightPanel({ dataset, apiKey, active, mapLanguage, systemLangua
   }, [confirmedRecords, database, onFlightRoutesChange, onFlightRouteSegmentsChange, onFlightAirportsChange]);
 
   const runScreening = useCallback(async (db: AirportDatabase, full = false) => {
-    if (!dataset || !apiKey) return;
+    const desktop = window.replaymod;
+    if (!dataset || !apiKey || !desktop) return;
     controllerRef.current?.abort();
     const controller = new AbortController();
     controllerRef.current = controller;
@@ -185,30 +186,58 @@ export function FlightPanel({ dataset, apiKey, active, mapLanguage, systemLangua
       }
       if (cache) setScreeningProgress(cache);
       candidateHistoryRef.current = cachedCandidates(cache?.candidates);
-      const run = await screenDatasetFlight(dataset, apiKey, controller.signal, undefined, {
-        cache,
-        onCheckpoint: async checkpoint => {
-          setScreeningProgress(checkpoint);
-          await window.replaymod?.saveFlightScreeningCache(checkpoint);
-        },
-        onDayProgress: setDayProgress,
+      if (dataset.nativeDatasetId === undefined) throw new Error("飞行识别需要已载入的原生位置数据。");
+      const requestId = crypto.randomUUID();
+      const threshold = DEFAULT_FLIGHT_THRESHOLD_METERS;
+      const checkpoint = (pointCount: number, throughTimestamp: number): NativeFlightScreeningProgress => ({
+        pointCount, throughTimestamp, datasetStartTime: dataset.timelineTimestamps[0],
+        throughDay: localDay(throughTimestamp), updatedAt: new Date().toISOString(), nativeGround: true,
+        candidates: cache?.candidates, candidateThroughTimestamp: cache?.candidateThroughTimestamp,
       });
-      if (controller.signal.aborted) return;
+      let saves = Promise.resolve();
+      const unsubscribe = desktop.onFlightScreeningProgress(requestId, update => {
+        if (controller.signal.aborted) return;
+        setDayProgress({day: localDay(update.dayTimestamp), completed: update.completed, total: update.total});
+        if (update.pointCount) {
+          const saved = checkpoint(update.pointCount, update.throughTimestamp);
+          setScreeningProgress(saved);
+          saves = saves.then(() => desktop.saveFlightScreeningCache(saved)).then(() => {});
+          void saves.catch(() => {});
+        }
+      });
+      const cancel = () => desktop.cancelFlightDetection(requestId);
+      controller.signal.addEventListener("abort", cancel, {once: true});
+      let run: Awaited<ReturnType<typeof desktop.screenFlights>>;
+      try {
+        controller.signal.throwIfAborted();
+        const watermark = cache?.candidates ? cache.candidateThroughTimestamp ?? cache.throughTimestamp : -Infinity;
+        const resume = cache ? {
+          pointCount: cache.pointCount, datasetStartTime: cache.datasetStartTime, throughTimestamp: cache.throughTimestamp,
+          updatedAt: cache.updatedAt, nativeGround: cache.nativeGround,
+        } : undefined;
+        run = await desktop.screenFlights(requestId, dataset.nativeDatasetId, apiKey, threshold, watermark, resume);
+      } finally {
+        unsubscribe();
+        controller.signal.removeEventListener("abort", cancel);
+        await saves;
+      }
+      if (controller.signal.aborted || !run) return;
+      const detection = unpackFlightSummary(run.packed, threshold);
       replaceFromRef.current = run.replaceFromTimestamp;
-      const recent = inferFlights(run.detection, coordinate => db.nearest(coordinate, MAX_AIRPORT_KM), {
+      const recent = inferFlights(detection, coordinate => db.nearest(coordinate, MAX_AIRPORT_KM), {
         maxAirportKm: MAX_AIRPORT_KM,
       });
       const flights = mergedFlights(recent);
       const completedCache: NativeFlightScreeningProgress = {
-        ...run.cache,
-        candidates:flights,
-        candidateThroughTimestamp:run.cache.throughTimestamp,
+        ...checkpoint(dataset.timelineTimestamps.length, dataset.timelineTimestamps[dataset.timelineTimestamps.length - 1]),
+        candidates: flights,
+        candidateThroughTimestamp: dataset.timelineTimestamps[dataset.timelineTimestamps.length - 1],
       };
-      await window.replaymod?.saveFlightScreeningCache(completedCache);
+      await desktop.saveFlightScreeningCache(completedCache);
       setScreeningProgress(completedCache);
       candidateHistoryRef.current = flights;
-      detectionRef.current = run.detection;
-      setState({detection:run.detection,flights});
+      detectionRef.current = detection;
+      setState({detection,flights});
     } catch (e) {
       if (!controller.signal.aborted) {
         setError(e instanceof Error ? e.message : "飞行点识别失败。");

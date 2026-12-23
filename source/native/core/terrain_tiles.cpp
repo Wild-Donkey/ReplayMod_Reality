@@ -2,6 +2,11 @@
 #include "binary_columns.h"
 #include "geography.h"
 #include "../vendor/lodepng/lodepng.h"
+#ifdef REPLAYMOD_NATIVE_WEBP
+#include "src/webp/decode.h"
+#include <mutex>
+#include <sstream>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -69,20 +74,6 @@ bool decode_tile(std::istream& input, double size, Tile& tile) {
         tile.width == 0 || tile.height == 0) return false;
     state.decoder.zlibsettings.max_output_size = 16 * std::size_t(tile.width) * tile.height + 4096;
     return lodepng::decode(tile.rgba, tile.width, tile.height, state, png) == 0;
-}
-
-bool decode_flight_tile(std::istream& input, double size, Tile& tile) {
-    // RMRRGBA1 + big-endian uint16 width and height + row-major RGBA8.
-    std::array<unsigned char, 12> header;
-    if (size < header.size() || !read(input, header) ||
-        !std::equal(header.begin(), header.begin() + 8, "RMRRGBA1")) return false;
-    tile.width = (unsigned(header[8]) << 8) | header[9];
-    tile.height = (unsigned(header[10]) << 8) | header[11];
-    if (!tile.width || !tile.height || tile.width > maximum_tile_edge || tile.height > maximum_tile_edge) return false;
-    const auto pixel_bytes = std::size_t(tile.width) * tile.height * 4;
-    if (size != header.size() + pixel_bytes) return false;
-    tile.rgba.resize(pixel_bytes);
-    return read(input, tile.rgba);
 }
 
 bool classify_light_pollution(std::istream& input, Tile& tile, double size, double classes) {
@@ -615,15 +606,34 @@ TerrainPosition locate_terrain(double longitude, double latitude, double zoom) {
             std::clamp(world_x - x, 0., 1.), std::clamp(world_y - y, 0., 1.)};
 }
 
-bool sample_terrain(std::istream& input, double tile_size, const std::vector<std::array<double, 2>>& positions,
+#ifdef REPLAYMOD_NATIVE_WEBP
+bool sample_terrain(const std::string& encoded, const std::vector<std::array<double, 2>>& positions,
                     std::vector<double>& output) {
     Tile tile;
-    if (!decode_flight_tile(input, tile_size, tile)) return false;
+    if (encoded.size() > maximum_png_bytes) return false;
+    if (encoded.size() >= 12 && encoded.compare(0, 4, "RIFF") == 0 && encoded.compare(8, 4, "WEBP") == 0) {
+        // Upstream uses lazy SIMD initialization. Serialize calls on builds
+        // without the decoder's internal initialization locks.
+        static std::mutex decoder;
+        std::lock_guard lock(decoder);
+        const auto* input = reinterpret_cast<const uint8_t*>(encoded.data());
+        int width = 0, height = 0;
+        if (!WebPGetInfo(input, encoded.size(), &width, &height) || width < 1 || height < 1 ||
+            unsigned(width) > maximum_tile_edge || unsigned(height) > maximum_tile_edge) return false;
+        tile.width = static_cast<unsigned>(width);
+        tile.height = static_cast<unsigned>(height);
+        tile.rgba.resize(std::size_t(width) * height * 4);
+        if (!WebPDecodeRGBAInto(input, encoded.size(), tile.rgba.data(), tile.rgba.size(), width * 4)) return false;
+    } else {
+        std::istringstream input(encoded);
+        if (!decode_tile(input, static_cast<double>(encoded.size()), tile)) return false;
+    }
     output.clear();
     output.reserve(positions.size());
     for (const auto& coordinate : positions) output.push_back(tile_height(tile, coordinate[0], coordinate[1]));
     return true;
 }
+#endif
 
 struct TerrainTiles::State {
     std::vector<WaterShape> water;

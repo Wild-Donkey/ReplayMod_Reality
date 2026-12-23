@@ -187,23 +187,28 @@ export class ResourceCache {
   async useNativeFile<T>(namespace: Namespace, key: string, use: (filename: string) => Promise<T>): Promise<T> {
     const file = this.file(namespace, key);
     const target = path.join(this.directory, file);
-    await this.queue;
-    const result = await use(target);
-    await this.enqueue(async () => {
-      try {
-        const info = await stat(target);
-        const now = this.nextUse() / 1000;
-        await utimes(target, now, now);
-        this.forget(file);
-        this.entries.set(file, info.size);
-        this.bytes += info.size;
-        await this.trim();
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") this.forget(file);
-        else console.warn(error);
-      }
-    });
-    return result;
+    await this.enqueue(async () => { this.pinned.set(file, (this.pinned.get(file) ?? 0) + 1); });
+    try {
+      return await use(target);
+    } finally {
+      await this.enqueue(async () => {
+        const count = this.pinned.get(file)!;
+        if (count === 1) this.pinned.delete(file);
+        else this.pinned.set(file, count - 1);
+        try {
+          const info = await stat(target);
+          const now = this.nextUse() / 1000;
+          await utimes(target, now, now);
+          this.forget(file);
+          this.entries.set(file, info.size);
+          this.bytes += info.size;
+          await this.trim();
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") this.forget(file);
+          else console.warn(error);
+        }
+      });
+    }
   }
 
   recentKeys(namespace: Namespace, prefix: string, budget: number): Promise<string[]> {

@@ -166,7 +166,7 @@ ipcRenderer.on("native-map:textures", (event, canvasId: string) => {
 });
 import { ALIGN_MEDIA_CHANNEL, type MediaAlignmentRequest, type MediaAlignmentResult } from "../shared/mediaAlignment";
 import type { AppSettings } from "../shared/settings";
-import type { ConfirmedFlightRecord, FlightGroundResume, FlightScreeningProgress, NativeFlightScreeningProgress } from "../shared/confirmedFlight";
+import type { ConfirmedFlightRecord, FlightGroundResume, FlightScreeningProgress, FlightScreeningUpdate, NativeFlightScreeningProgress } from "../shared/confirmedFlight";
 import { MAP_SCROLL_GESTURE_CHANNEL, MAP_SCROLL_TARGET_CHANNEL, SCROLL_SOURCE_CHANNEL, type MapScrollGesture, type ScrollSource } from "../shared/scrollInput";
 import { MENU_ACTION_CHANNEL, MENU_STATE_CHANNEL, type MenuAction, type MenuState } from "../shared/menu";
 import type { PointDataset } from "../../../../packages/data/src";
@@ -261,10 +261,9 @@ export interface DesktopBridge {
   releaseNativeDataset(id: number): void;
   queryTimelineMetrics(id: number, query: TimelineMetricQuery, samples?: TimelineMetricDataset): Promise<Float64Array>;
   closeTimelineMetrics(id: number): void;
-  beginFlightGround(dataset: number, session: number, resume?: FlightGroundResume): Promise<Float64Array>;
-  sampleFlightGroundDay(requestId: string, dataset: number, session: number, end: number, zoom: number, tileUrl: string): Promise<void>;
-  checkpointFlightGround(dataset: number, session: number): Promise<void>;
-  classifyFlightGround(id: string, dataset: number, session: number, watermark: number, threshold: number): Promise<Uint8Array>;
+  screenFlights(requestId: string, dataset: number, apiKey: string, threshold: number, watermark: number,
+    resume?: FlightGroundResume): Promise<{replaceFromTimestamp: number; packed: Uint8Array} | null>;
+  onFlightScreeningProgress(requestId: string, callback: (update: FlightScreeningUpdate) => void): () => void;
   cancelFlightDetection(id: string): void;
   evaluateFootprintLod(id: number, view: FootprintLodView, samples?: FootprintLodSamples): Promise<FootprintLodResult>;
   closeFootprintLod(id: number): void;
@@ -398,14 +397,15 @@ const bridge: DesktopBridge = Object.freeze({
   queryTimelineMetrics: (id: number, query: TimelineMetricQuery, samples?: TimelineMetricDataset) =>
     ipcRenderer.invoke("timeline:metrics", id, query, samples),
   closeTimelineMetrics: (id: number) => ipcRenderer.send("timeline:close-metrics", id),
-  beginFlightGround: (dataset: number, session: number, resume?: FlightGroundResume) =>
-    ipcRenderer.invoke("flights:ground-begin", dataset, session, resume),
-  sampleFlightGroundDay: (requestId: string, dataset: number, session: number, end: number, zoom: number, tileUrl: string) =>
-    ipcRenderer.invoke("flights:ground-day", requestId, dataset, session, end, zoom, tileUrl),
-  checkpointFlightGround: (dataset: number, session: number) =>
-    ipcRenderer.invoke("flights:ground-checkpoint", dataset, session),
-  classifyFlightGround: (id: string, dataset: number, session: number, watermark: number, threshold: number) =>
-    ipcRenderer.invoke("flights:ground-classify", id, dataset, session, watermark, threshold),
+  screenFlights: (requestId: string, dataset: number, apiKey: string, threshold: number, watermark: number, resume?: FlightGroundResume) =>
+    ipcRenderer.invoke("flights:screen", requestId, dataset, apiKey, threshold, watermark, resume),
+  onFlightScreeningProgress: (requestId: string, callback: (update: FlightScreeningUpdate) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, id: string, update: FlightScreeningUpdate) => {
+      if (id === requestId) callback(update);
+    };
+    ipcRenderer.on("flights:screen-progress", listener);
+    return () => { ipcRenderer.removeListener("flights:screen-progress", listener); };
+  },
   cancelFlightDetection: (id: string) => ipcRenderer.send("flights:cancel-detection", id),
   evaluateFootprintLod: (id: number, view: FootprintLodView, samples?: FootprintLodSamples) =>
     ipcRenderer.invoke(FOOTPRINT_LOD_CHANNEL, id, view, samples),
