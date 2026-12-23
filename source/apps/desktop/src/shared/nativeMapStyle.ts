@@ -5,9 +5,9 @@ import {buildingOpacity, compositeRoadLayers, elevationBuildingLayer, isBuilding
 import {elevationTileJSON} from "./elevationSource";
 import {photoPointRadiusStops} from "./mapPhotoStyle";
 import {TRANSIT_STATION_SOURCE, transitStationLayers} from "./transitStationStyle";
-import {loomTransitLineLayers, loomTransitSource, loomTransitSources} from "./loomTransitStyle";
-import {ENTRANCE_ZOOM} from "./transitEntrances";
-import {CURRENT_TRANSIT_SOURCE, currentTransitLineLayers} from "./currentTransitStyle";
+import {loomTransitLineLayers, loomTransitMatchingColors, loomTransitSource, loomTransitSources} from "./loomTransitStyle";
+import {entranceBasemapSource, ENTRANCE_ZOOM, TRANSIT_ENTRANCE_SOURCE, transitEntranceFilter} from "./transitEntrances";
+import {CURRENT_TRANSIT_SOURCE, currentTransitLineLayers, currentTransitOperational, currentTransitStationFilter} from "./currentTransitStyle";
 
 export interface NativeBasemapVisibility {roads: boolean; buildings: boolean; elevation: boolean; transit?: boolean}
 export type InteractiveMapOverlay = "cursor" | "flights" | "airports";
@@ -60,28 +60,33 @@ export function styleWithNativeTransit(style: StyleSpecification, apiKey: string
   const font = layers.find(layer => layer.type === "symbol" && Array.isArray(layer.layout?.["text-font"])
     && layer.layout["text-font"].every(value => typeof value === "string"));
   const textFont = font?.type === "symbol" ? font.layout?.["text-font"] as string[] : undefined;
-  const entrances = "urban-transit-native-entrances";
+  const entranceBase = entranceBasemapSource(layers);
   const stations = transitStationLayers(textFont).map(layer => ({
     ...layer, layout: {...layer.layout, visibility: visible ? "visible" as const : "none" as const},
   }));
   layers.splice(firstSymbol < 0 ? layers.length : firstSymbol, 0,
     ...loomTransitLineLayers(visible), ...currentTransitLineLayers(visible), ...stations);
   layers.push({
-    id: `${entrances}-labels`,
-    type: "symbol", source: CURRENT_TRANSIT_SOURCE, "source-layer": "poi_station", minzoom: ENTRANCE_ZOOM,
-    filter: ["==", ["get", "subclass"], "subway_entrance"],
+    id: "urban-transit-native-entrances-feed", type: "circle", source: CURRENT_TRANSIT_SOURCE,
+    "source-layer": "poi_station", minzoom: ENTRANCE_ZOOM, filter: transitEntranceFilter,
+    layout: {visibility: visible ? "visible" : "none"}, paint: {"circle-radius": 0, "circle-opacity": 0},
+  }, {
+    id: "urban-transit-native-entrances-labels",
+    type: "symbol", source: TRANSIT_ENTRANCE_SOURCE, minzoom: ENTRANCE_ZOOM,
     layout: {
       visibility: visible ? "visible" : "none",
-      "text-field": ["case",
-        ["!=", ["to-string", ["coalesce", ["get", "ref"], ["get", "local_ref"], ""]], ""],
-        ["to-string", ["coalesce", ["get", "ref"], ["get", "local_ref"], ""]], "↗"],
+      "text-field": ["case", ["!=", ["get", "ref"], ""], ["get", "ref"], "↗"],
       ...(textFont ? {"text-font": textFont} : {}),
       "text-size": 11, "text-padding": 3,
     },
     paint: {"text-color": "#ffffff", "text-halo-color": "#355e75", "text-halo-width": 2},
   });
-  return {...style, layers, sources: {...style.sources,
+  return {...style, layers, metadata: {...(typeof style.metadata === "object" ? style.metadata : {}), "replaymod:transit-filters": {
+    currentLines: currentTransitOperational, currentStations: currentTransitStationFilter, loomLines: loomTransitMatchingColors,
+    entrances: transitEntranceFilter, entranceZoom: ENTRANCE_ZOOM, entranceBase,
+  }}, sources: {...style.sources,
     ...Object.fromEntries(loomTransitSources.map((source, index) => [source, loomTransitSource(index)])),
+    [TRANSIT_ENTRANCE_SOURCE]: {type: "geojson", data: {type: "FeatureCollection", features: []}},
     [TRANSIT_STATION_SOURCE]: {type: "geojson", data: {type: "FeatureCollection", features: []}},
     [CURRENT_TRANSIT_SOURCE]: {type: "vector", url: `https://api.maptiler.com/tiles/v4/tiles.json?key=${encodeURIComponent(apiKey)}`},
   }};

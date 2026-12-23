@@ -2,8 +2,13 @@ import type { ExpressionSpecification, FilterSpecification, LineLayerSpecificati
 
 export const CURRENT_TRANSIT_SOURCE = "urban-transit-current";
 export const CURRENT_TRANSIT_LAYER_IDS = ["urban-transit-current-casing", "urban-transit-current-lines"] as const;
-export const currentTransitOperational: ExpressionSpecification = ["all", ["!=", ["get", "construction"], true],
-  ["!=", ["get", "construction"], "true"], ["!", ["has", "service"]], ["==", ["get", "main"], true]];
+const constructionValues = [true, "true", 1] as const;
+const inService: ExpressionSpecification = ["all",
+  ...constructionValues.map((value): ExpressionSpecification => ["!=", ["get", "construction"], value]),
+  ["!", ["has", "service"]]];
+
+export const currentTransitOperational: ExpressionSpecification = ["all", inService, ["==", ["get", "main"], true]];
+export const currentTransitStationFilter: ExpressionSpecification = ["all", inService, ["==", ["get", "subclass"], "subway"]];
 
 export function currentTransitFilter(networks: readonly string[]): FilterSpecification {
   return ["all", currentTransitOperational, ["in",

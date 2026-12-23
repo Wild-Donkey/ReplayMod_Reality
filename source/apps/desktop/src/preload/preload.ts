@@ -5,7 +5,7 @@ import {unpackMotionGpsResult,type MotionGpsWireUpdate} from "../shared/motionGp
 import type {LocalSpeechStatus,LocalSpeechUpdate} from "../shared/localSpeech";
 import type { AudioDocument, AudioBlock } from "../../../../packages/media/src/audio-document";
 import type { CompositeExportRequest, OfflineExportOptions, OfflineExportSession, OfflineExportSegment } from "../shared/overlayExport";
-import type {GpuExportResult, GpuOverlayRequest, GpuOverlayStart, NativeGpuOverlayRequest, NativeTrailInput, PreviewHudFrame} from "../shared/gpuOverlay";
+import type {GpuExportResult, NativeGpuOverlayRequest, NativeTrailInput, PreviewHudFrame} from "../shared/gpuOverlay";
 import type { DisplayHDRInfo } from "../shared/display";
 import { contextBridge, ipcRenderer, sharedTexture } from "electron";
 import type {InteractiveFrame, InteractiveMapCamera, InteractiveMapTransport, MacPixelFrame, WindowsSharedFrame} from "../shared/interactiveFrame";
@@ -166,7 +166,7 @@ ipcRenderer.on("native-map:textures", (event, canvasId: string) => {
 });
 import { ALIGN_MEDIA_CHANNEL, type MediaAlignmentRequest, type MediaAlignmentResult } from "../shared/mediaAlignment";
 import type { AppSettings } from "../shared/settings";
-import type { ConfirmedFlightRecord, FlightGroundResume, FlightScreeningCache } from "../shared/confirmedFlight";
+import type { ConfirmedFlightRecord, FlightGroundResume, FlightScreeningProgress, NativeFlightScreeningProgress } from "../shared/confirmedFlight";
 import { MAP_SCROLL_GESTURE_CHANNEL, MAP_SCROLL_TARGET_CHANNEL, SCROLL_SOURCE_CHANNEL, type MapScrollGesture, type ScrollSource } from "../shared/scrollInput";
 import { MENU_ACTION_CHANNEL, MENU_STATE_CHANNEL, type MenuAction, type MenuState } from "../shared/menu";
 import type { PointDataset } from "../../../../packages/data/src";
@@ -229,10 +229,9 @@ export interface DesktopBridge {
   closeNativeHud(id: string): void;
   closeNativeMap(id: string): void;
   amfGpuExportAvailable: boolean;
-  runGpuExport(id: string, options: OfflineExportOptions, request: CompositeExportRequest, snapshot: GpuOverlayRequest | NativeGpuOverlayRequest | null, estimate?: boolean, destinationId?: string): Promise<GpuExportResult | null>;
+  runGpuExport(id: string, options: OfflineExportOptions, request: CompositeExportRequest, snapshot: NativeGpuOverlayRequest | null, estimate?: boolean, destinationId?: string): Promise<GpuExportResult | null>;
   cancelGpuExport(id: string): Promise<void>;
   onGpuExportProgress(listener: (id: string, progress: number) => void): () => void;
-  onGpuOverlayStart(listener: (start: GpuOverlayStart) => void): () => void;
   finishOfflineExportSegment(id: string, segment: number): Promise<OfflineExportSegment>;
   completeOfflineExport(id: string): Promise<string[]>;
   cancelOfflineExport(id: string): Promise<void>;
@@ -262,8 +261,6 @@ export interface DesktopBridge {
   releaseNativeDataset(id: number): void;
   queryTimelineMetrics(id: number, query: TimelineMetricQuery, samples?: TimelineMetricDataset): Promise<Float64Array>;
   closeTimelineMetrics(id: number): void;
-  detectFlights(id: string, coordinates: Float64Array, timestamps: Float64Array, altitudes: Float64Array,
-    ground: Float64Array, threshold: number): Promise<Uint8Array>;
   beginFlightGround(dataset: number, session: number, resume?: FlightGroundResume): Promise<Float64Array>;
   sampleFlightGroundDay(requestId: string, dataset: number, session: number, end: number, zoom: number, tileUrl: string): Promise<void>;
   checkpointFlightGround(dataset: number, session: number): Promise<void>;
@@ -284,8 +281,8 @@ export interface DesktopBridge {
   loadConfirmedFlights(): Promise<ConfirmedFlightRecord[]>;
   confirmFlight(flight: ConfirmedFlightRecord): Promise<string>;
   deleteConfirmedFlight(id: string): Promise<void>;
-  loadFlightScreeningCache(): Promise<FlightScreeningCache | null>;
-  saveFlightScreeningCache(cache: FlightScreeningCache): Promise<void>;
+  loadFlightScreeningCache(): Promise<FlightScreeningProgress | null>;
+  saveFlightScreeningCache(cache: NativeFlightScreeningProgress): Promise<void>;
   openMedia(): Promise<MediaSource | null>;
   loadMediaHeading(sourcePath: string): Promise<{times: Float64Array; headings: Float64Array}>;
   postMediaGps(id: string, request: MotionGpsRequest | null): void;
@@ -350,18 +347,13 @@ const bridge: DesktopBridge = Object.freeze({
   closeNativeHud: (id: string) => ipcRenderer.send("native-hud:close", id),
   closeNativeMap: (id: string) => ipcRenderer.send("native-map:close", id),
   amfGpuExportAvailable: bootstrap.amfGpuExportAvailable === true,
-  runGpuExport: (id: string, options: OfflineExportOptions, request: CompositeExportRequest, snapshot: GpuOverlayRequest | NativeGpuOverlayRequest | null, estimate?: boolean, destinationId?: string) =>
+  runGpuExport: (id: string, options: OfflineExportOptions, request: CompositeExportRequest, snapshot: NativeGpuOverlayRequest | null, estimate?: boolean, destinationId?: string) =>
     ipcRenderer.invoke("export:gpu-run", id, options, request, snapshot, estimate, destinationId),
   cancelGpuExport: (id: string) => ipcRenderer.invoke("export:gpu-cancel", id),
   onGpuExportProgress: (listener: (id: string, progress: number) => void) => {
     const handler = (_event: Electron.IpcRendererEvent, id: string, progress: number) => listener(id, progress);
     ipcRenderer.on("export:gpu-progress", handler);
     return () => ipcRenderer.removeListener("export:gpu-progress", handler);
-  },
-  onGpuOverlayStart: (listener: (start: GpuOverlayStart) => void) => {
-    const handler = (_event: Electron.IpcRendererEvent, start: GpuOverlayStart) => listener(start);
-    ipcRenderer.on("export:gpu-overlay-start", handler);
-    return () => ipcRenderer.removeListener("export:gpu-overlay-start", handler);
   },
   finishOfflineExportSegment: (id: string, segment: number) => ipcRenderer.invoke("export:offline-segment", id, segment),
   completeOfflineExport: (id: string) => ipcRenderer.invoke("export:offline-complete", id),
@@ -406,9 +398,6 @@ const bridge: DesktopBridge = Object.freeze({
   queryTimelineMetrics: (id: number, query: TimelineMetricQuery, samples?: TimelineMetricDataset) =>
     ipcRenderer.invoke("timeline:metrics", id, query, samples),
   closeTimelineMetrics: (id: number) => ipcRenderer.send("timeline:close-metrics", id),
-  detectFlights: (id: string, coordinates: Float64Array, timestamps: Float64Array, altitudes: Float64Array,
-    ground: Float64Array, threshold: number) =>
-    ipcRenderer.invoke("flights:detect", id, coordinates, timestamps, altitudes, ground, threshold),
   beginFlightGround: (dataset: number, session: number, resume?: FlightGroundResume) =>
     ipcRenderer.invoke("flights:ground-begin", dataset, session, resume),
   sampleFlightGroundDay: (requestId: string, dataset: number, session: number, end: number, zoom: number, tileUrl: string) =>
@@ -440,8 +429,8 @@ const bridge: DesktopBridge = Object.freeze({
   loadConfirmedFlights: () => ipcRenderer.invoke("flights:confirmed-list") as Promise<ConfirmedFlightRecord[]>,
   confirmFlight: (flight: ConfirmedFlightRecord) => ipcRenderer.invoke("flights:confirm", flight) as Promise<string>,
   deleteConfirmedFlight: (id: string) => ipcRenderer.invoke("flights:delete-confirmed", id) as Promise<void>,
-  loadFlightScreeningCache: () => ipcRenderer.invoke("flights:screening-cache") as Promise<FlightScreeningCache | null>,
-  saveFlightScreeningCache: (cache: FlightScreeningCache) => ipcRenderer.invoke("flights:save-screening-cache", cache) as Promise<void>,
+  loadFlightScreeningCache: () => ipcRenderer.invoke("flights:screening-cache") as Promise<FlightScreeningProgress | null>,
+  saveFlightScreeningCache: (cache: NativeFlightScreeningProgress) => ipcRenderer.invoke("flights:save-screening-cache", cache) as Promise<void>,
   postMediaGps: (id: string, request: MotionGpsRequest | null) => ipcRenderer.send(POST_GPS_CHANNEL, id, request),
   onMediaGpsProgress: (listener: (update: MotionGpsProgress) => void) => {
     const handler = (_event: Electron.IpcRendererEvent, update: MotionGpsProgress) => listener(update);

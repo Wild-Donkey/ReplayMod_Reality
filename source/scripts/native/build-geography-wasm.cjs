@@ -10,15 +10,15 @@ const staging = mkdtempSync(path.join(tmpdir(), "replay-geography-build-"));
 const output = path.join(staging, "geography.wasm");
 try {
   execFileSync(path.join(sdk, "bin", process.platform === "win32" ? "clang++.exe" : "clang++"), [
-    "-std=c++17", "-O3", "-ffp-contract=off", "-nostartfiles",
+    "-std=c++17", "-O3", "-fno-exceptions", "-ffp-contract=off", "-nostartfiles",
     "-Wl,--no-entry,--strip-all,--export=geo_distance,--export=geo_bearing,--export=geo_longitude_delta",
     "-Wl,--export=geo_trajectory_columns,--export=geo_apply_routes,--export=malloc,--export=free",
-    "-Wl,--export=geo_nearest_heading,--export=geo_calibrated_heading",
-    "-Wl,--export=geo_sample_position,--export=geo_sample_instruments",
-    "-Wl,--export=geo_compile_footprint_paths",
-    "-Wl,--export=geo_transit_network_hull,--export=geo_transit_network_fills_viewport",
-    "-Wl,--export=geo_minimap_zoom,--export=geo_sample_trail",
-    "-Wl,--export=geo_clip_trail,--export=geo_trail_start,--export=geo_trail_duration",
+    "-Wl,--export=geo_nearest_heading,--export=geo_calibrated_heading,--export=geo_heading_anchors",
+    "-Wl,--export=geo_sample_position,--export=geo_replay_frame",
+    "-Wl,--export=geo_compile_footprint_paths,--export=geo_footprint_ranges",
+    "-Wl,--export=geo_transit_network_hull,--export=geo_transit_network_fills_viewport,--export=geo_transit_station_points,--export=geo_transit_entrance_points",
+    "-Wl,--export=geo_terrain_exposure_settings,--export=geo_terrain_window,--export=geo_terrain_luminance",
+    "-Wl,--export=geo_sample_trail,--export=geo_clip_trail,--export=geo_trail_start,--export=geo_trail_duration",
     "-Wl,--export=flight_airport_confidence,--export=flight_accept_trip,--export=flight_select_untracked,--export=geo_export_slice",
     path.join(root, "native/core/geography_wasm.cpp"),
     path.join(root, "native/core/flight_policy_wasm.cpp"), "-o", output,

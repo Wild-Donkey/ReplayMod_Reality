@@ -1,8 +1,10 @@
 #pragma once
 
+#include "core/terrain_exposure.h"
 #include "map-renderer.h"
 #include "native-json.h"
 #include <array>
+#include <iomanip>
 #include <sstream>
 
 namespace terrain_meter {
@@ -17,27 +19,48 @@ struct Ramp {
 };
 struct Appearance { Ramp land, ocean; };
 
+inline void write_tone_stops(std::ostream& ramp, const std::vector<double>& heights, bool ocean) {
+    const auto [black, white] = terrain_exposure::sample_window(heights, !ocean);
+    const double minimum = std::min(heights.front(), black);
+    const double maximum = ocean ? std::min(0., std::max(heights.back(), white)) : std::max(heights.back(), white);
+    std::vector<double> stops;
+    for (int i = 0; i <= 16; ++i) stops.push_back(minimum + (maximum - minimum) * i / 16.);
+    if (black > minimum && black < maximum) stops.push_back(black);
+    if (white > minimum && white < maximum) stops.push_back(white);
+    std::sort(stops.begin(), stops.end());
+    stops.erase(std::unique(stops.begin(), stops.end(), [](double a, double b) { return std::abs(a - b) < 1e-8; }), stops.end());
+
+    constexpr char hex[] = "0123456789abcdef";
+    ramp << std::setprecision(15);
+    for (const auto height : stops) {
+        const auto linear = terrain_exposure::luminance(height, black, white, 1., ocean);
+        const auto srgb = linear <= .0031308 ? 12.92 * linear : 1.055 * std::pow(linear, 1. / 2.4) - .055;
+        const auto gray = static_cast<unsigned>(std::lround(255. * std::clamp(srgb, 0., 1.)));
+        const std::string channel{hex[gray >> 4], hex[gray & 15]};
+        ramp << ',' << height << ",\"#" << channel << channel << channel << '"';
+    }
+}
+
 inline Ramp land_ramp(std::vector<double> heights, bool minimap = false) {
     heights.erase(std::remove_if(heights.begin(), heights.end(), [](double height) {
         return !std::isfinite(height) || height < -1000. || height > 10000.;
     }), heights.end());
     if (heights.empty()) return {};
     std::sort(heights.begin(), heights.end());
-    const auto count = heights.size() - 1;
-    const double lower_percentile = heights[count / 50];
-    const double upper_percentile = heights[count - count / 50];
-    double low = std::floor(lower_percentile / 100.) * 100.;
-    double high = std::ceil(upper_percentile / 100.) * 100.;
-    double span = std::max(400., high - low);
-    if (minimap) {
-        // Reserve a small, centered range for nearly flat terrain.
-        span = std::max(20., upper_percentile - lower_percentile);
-        low = (lower_percentile + upper_percentile - span) / 2.;
-    }
     std::ostringstream ramp;
-    ramp << R"(["interpolate",["linear"],["elevation"],)"
-        << low << (minimap ? R"(,"#151515",)" : R"(,"#1a1a1a",)") << low + span * .3 << R"(,"#383838",)"
-        << low + span * .6 << R"(,"#666666",)" << low + span << (minimap ? R"(,"#b0b0b0"])" : R"(,"#a8a8a8"])");
+    ramp << R"(["interpolate",["linear"],["elevation"])";
+    if (!minimap) {
+        write_tone_stops(ramp, heights, false);
+        ramp << ']';
+        return {ramp.str(), Range{heights.front(), heights.back()}};
+    }
+    const auto count = heights.size() - 1;
+    const double lower = heights[count / 50], upper = heights[count - count / 50];
+    // The minimap reserves a smaller range for flat terrain.
+    const double span = std::max(20., upper - lower);
+    const double low = (lower + upper - span) / 2.;
+    ramp << ',' << low << R"(,"#151515",)" << low + span * .3 << R"(,"#383838",)"
+        << low + span * .6 << R"(,"#666666",)" << low + span << R"(,"#b0b0b0"])";
     return {ramp.str(), Range{heights.front(), heights.back()}};
 }
 
@@ -64,32 +87,7 @@ inline Ramp ocean_ramp(std::vector<double> depths, bool minimap = false) {
     std::ostringstream ramp;
     ramp << R"(["interpolate",["linear"],["to-number",["get","depth"]])";
     if (!minimap) {
-        // Match the browser terrain pass's P2/P99.9 window and gray ocean shoulder.
-        constexpr double bin_width = 22000. / 256.;
-        const auto meter_depth = [&](double quantile) {
-            const auto rank = static_cast<size_t>(std::ceil(depths.size() * quantile)) - 1;
-            return -12000. + (std::floor((depths[rank] + 12000.) / bin_width) + .5) * bin_width;
-        };
-        const auto minimum = depths.front(), maximum = depths.back();
-        const auto low = std::max(minimum, meter_depth(.02));
-        const auto high = std::min(maximum, meter_depth(.999));
-        const auto center = maximum - minimum < 400. ? (minimum + maximum) / 2. : (low + high) / 2.;
-        const auto span = std::max(400., std::abs(high - low));
-        const auto black = center - span / 2.;
-        const auto start = std::min(minimum, black), end = std::min(0., std::max(maximum, center + span / 2.));
-        constexpr double ocean_max_linear = .007190704345703125;
-        constexpr char hex[] = "0123456789abcdef";
-        for (int i = 0; i <= 16; ++i) {
-            const auto height = start + (end - start) * i / 16.;
-            const auto tone = .25 + .5 * (height - black) / span;
-            const auto radiance = .5 * std::exp(std::log(.01) + (std::log(-std::log(.04)) - std::log(.01)) * tone);
-            const auto luminance = -std::expm1(-radiance);
-            const auto linear = ocean_max_linear * luminance / (ocean_max_linear + luminance);
-            const auto srgb = linear <= .0031308 ? 12.92 * linear : 1.055 * std::pow(linear, 1. / 2.4) - .055;
-            const auto gray = static_cast<unsigned>(std::lround(255. * srgb));
-            const std::string channel{hex[gray >> 4], hex[gray & 15]};
-            ramp << ',' << height << ",\"#" << channel << channel << channel << '"';
-        }
+        write_tone_stops(ramp, depths, true);
         ramp << ']';
         return {ramp.str(), Range{-depths.back(), -depths.front()}};
     }

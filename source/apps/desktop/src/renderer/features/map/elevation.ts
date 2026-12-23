@@ -5,8 +5,7 @@ import { updateWaterOpacity } from "./water";
 import { TerrainWaterShapes } from "./terrainWaterMask";
 import { locateTerrainSamples, prepareTerrainTileInBackground, sampleTerrainTileInBackground } from "./terrainTileClient";
 import type { MapCoordinate } from "../../../../../../packages/data/src";
-import { loadMapBytes } from "../../shared/mapResource";
-import {elevationTileJSON} from "../../../shared/elevationSource";
+import { loadTerrainBytes, loadTerrainMetadata, loadTerrainTileJSON } from "./terrainResources";
 
 export type TerrainProfilePoint = [number, number, number];
 
@@ -14,12 +13,6 @@ type Session = { map: maplibregl.Map; signal: AbortSignal; water: TerrainWaterSh
 const sessions = new Map<string, Session>();
 let sequence = 0;
 const tileAcknowledgement = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAC0lEQVR4nGNgQAYAAA4AAamRc7EAAAAASUVORK5CYII=";
-
-async function loadTerrainBytes(url: string, signal: AbortSignal) {
-  const response = await fetch(url, {signal});
-  if (!response.ok) throw new Error(`地形服务返回 HTTP ${response.status}`);
-  return new Uint8Array(await response.arrayBuffer());
-}
 
 // Cache raw DEM resources through the normal disk cache. View-dependent colors
 // belong in a GPU color ramp, never in a persistent precolored tile cache.
@@ -52,32 +45,9 @@ async function loadElevationDEM(request: {url: string}, controller: {signal: Abo
 }
 maplibregl.addProtocol("elevation-dem",loadElevationDEM);
 
-export async function loadTerrainMetadata(apiKey: string, signal: AbortSignal): Promise<{tileUrl:string;zoom:number}> {
-  const metadata = await loadTerrainTileJSON("terrain-rgb-v2", apiKey, signal);
-  return {tileUrl:metadata.tiles[0],zoom:Math.min(12,metadata.maxzoom??12)};
-}
-
-async function loadTerrainTileJSON(dataset: "terrain-rgb-v2" | "ocean-rgb", apiKey: string, signal: AbortSignal) {
-  const url = elevationTileJSON(dataset, apiKey);
-  try {
-    const bytes = await (window.replaymod ? loadMapBytes(url, signal) : loadTerrainBytes(url, signal));
-    signal.throwIfAborted();
-    const metadata = JSON.parse(new TextDecoder().decode(bytes)) as {
-      tiles: string[]; minzoom?: number; maxzoom?: number; attribution?: string;
-    };
-    if (!metadata.tiles?.length) throw new Error("地形服务未返回图块地址");
-    return metadata;
-  } catch (cause) {
-    signal.throwIfAborted();
-    const detail = cause instanceof Error ? cause.message.replaceAll(url, `${new URL(url).origin}${new URL(url).pathname}`) : String(cause);
-    throw new Error(`读取地形图块索引 ${dataset}/tiles.json 失败。 ${detail}`, {cause});
-  }
-}
-
 /**
  * 采样每个坐标正下方的裸地高程（米，EGM96 海拔），与输入坐标逐一对齐。
- * 同一 z12 图块只下载解码一次；点数量不受剖面图 500 点上限约束，供全量
- * 打点筛查使用。
+ * 同一批坐标按图块分组，每张图块只下载解码一次。
  */
 export async function sampleGroundElevations(
   coordinates: readonly MapCoordinate[],

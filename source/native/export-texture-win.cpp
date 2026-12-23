@@ -1576,14 +1576,13 @@ void stream_composite(const wchar_t* source, const wchar_t* output, const wchar_
       map_timestamp = *grid_start + expected_frame * 1000. / rate;
       const auto [measured, covered] = speed_metrics->frame(map_timestamp);
       if (!covered) return;
-      const auto [altitude, grade, fallback] = map_trail.metrics(map_timestamp, *map_altitudes);
-      const double speed = map_trail.timeline.size() == 1 ? 0. : std::isfinite(measured) ? measured : fallback;
+      const double course = native_map ? course_track.course(map_timestamp) : 0.;
+      const double heading = native_map ? attitude.bearing(map_timestamp, course) : course;
+      const double map_speed = native_map ? speed_metrics->map_speed(map_timestamp) : 0.;
+      const auto sample = map_trail.frame(map_timestamp, &*map_altitudes, measured, map_speed, course, heading);
       if (native_map) {
-        const auto position = map_trail.position(map_timestamp);
-        const double course = course_track.course(map_timestamp);
-        compass = CompassFrame{ attitude.bearing(map_timestamp, course), course };
-        const double map_speed = map_trail.timeline.size() == 1 ? 0. : speed_metrics->map_speed(map_timestamp);
-        map_camera = { position.x, position.y, minimap_trail::zoom(map_speed), course, 0. };
+        compass = CompassFrame{sample.bearing, sample.course};
+        map_camera = {sample.longitude, sample.latitude, sample.zoom, sample.course, 0.};
       }
       if (grid_stats) {
         const __time64_t timestamp = static_cast<__time64_t>(std::floor(map_timestamp / 1000.));
@@ -1592,7 +1591,7 @@ void stream_composite(const wchar_t* source, const wchar_t* output, const wchar_
           throw std::runtime_error("Could not format native export clock");
         wchar_t clock[9]{};
         std::swprintf(clock, 9, L"%02d:%02d:%02d", local.tm_hour, local.tm_min, local.tm_sec);
-        instruments = InstrumentFrame{ clock, speed, altitude, grade };
+        instruments = InstrumentFrame{ clock, sample.speed, sample.altitude, sample.grade };
       }
       };
     if (grid_start) {
@@ -1690,12 +1689,11 @@ void stream_composite(const wchar_t* source, const wchar_t* output, const wchar_
         double speed, course;
         if (!(fields >> map_timestamp) || !std::isfinite(map_timestamp))
           throw std::runtime_error("Invalid sampled map frame");
-        std::array<double, 3> telemetry{};
-        if (longitude == "pose" && speed_metrics) {
+        const bool use_track_speed = longitude == "pose" && speed_metrics.has_value();
+        if (use_track_speed) {
           const auto [measured, covered] = speed_metrics->frame(map_timestamp);
           if (!covered) return {};
-          telemetry = map_trail.metrics(map_timestamp, *map_altitudes);
-          speed = map_trail.timeline.size() == 1 ? 0. : std::isfinite(measured) ? measured : telemetry[2];
+          speed = measured;
         } else if (!(fields >> speed) || !std::isfinite(speed)) throw std::runtime_error("Invalid sampled map speed");
         if (longitude == "pose") {
           if (course_track.timeline.empty()) throw std::runtime_error("Invalid map pose");
@@ -1711,19 +1709,20 @@ void stream_composite(const wchar_t* source, const wchar_t* output, const wchar_
         } else if (!(fields >> course >> heading)) throw std::runtime_error("Invalid sampled map frame");
         if (!std::isfinite(course) || !std::isfinite(heading))
           throw std::runtime_error("Invalid sampled map frame");
-        const auto position = map_trail.position(map_timestamp);
-        const double map_speed = longitude == "pose" && speed_metrics
-            ? (map_trail.timeline.size() == 1 ? 0. : speed_metrics->map_speed(map_timestamp)) : speed;
-        map_camera = { position.x, position.y, minimap_trail::zoom(map_speed), course, 0. };
-        compass = CompassFrame{ heading, course };
+        if (map_trail.timeline.empty()) throw std::runtime_error("Native map camera requires a trajectory");
+        const double map_speed = use_track_speed ? speed_metrics->map_speed(map_timestamp) : speed;
+        const auto sample = map_trail.frame(map_timestamp, map_altitudes ? &*map_altitudes : nullptr,
+                                          speed, map_speed, course, heading);
+        const double zoom = use_track_speed ? sample.zoom : minimap_trail::zoom(map_speed);
+        map_camera = {sample.longitude, sample.latitude, zoom, sample.course, 0.};
+        compass = CompassFrame{sample.bearing, sample.course};
         if (longitude == "pose" && map_altitudes) {
           std::string clock, extra;
           if (!(fields >> clock) || fields >> extra) throw std::runtime_error("Invalid native instrument clock");
           if (clock != "-") {
             if (clock.size() != 8 || clock[2] != ':' || clock[5] != ':' ||
               clock.find_first_not_of("0123456789:") != std::string::npos) throw std::runtime_error("Invalid native instrument clock");
-            if (!speed_metrics) telemetry = map_trail.metrics(map_timestamp, *map_altitudes);
-            instruments = InstrumentFrame{ { clock.begin(), clock.end() }, speed, telemetry[0], telemetry[1] };
+            instruments = InstrumentFrame{ { clock.begin(), clock.end() }, use_track_speed ? sample.speed : speed, sample.altitude, sample.grade };
           }
         } else read_instruments(fields);
         return {};

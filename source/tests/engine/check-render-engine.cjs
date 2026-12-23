@@ -468,6 +468,13 @@ assert.deepEqual([...geography.exportSliceBounds(cropTimes, 21, 25)], [2, 4]);
 assert.deepEqual([...geography.exportSliceBounds(cropTimes, 60, 70)], [5, 6]);
 assert.deepEqual([...geography.exportSliceBounds(cropTimes, -10, 0)], [0, 1]);
 assert.deepEqual([...geography.exportSliceBounds([], 20, 30)], [0, 0]);
+const footprintColumns = Float64Array.from(Array.from(cropTimes).flatMap((time, index) => [time, index]));
+const cropped = geography.excludeFootprintIntervals(footprintColumns, cropTimes, [[50, 60], [20, 30], [20, 20], [25, 35]]);
+assert.deepEqual([...cropped.timestamps], [10, 40]);
+assert.deepEqual([...cropped.coordinates], [10, 0, 40, 4], 'Intervals cover both endpoints, duplicate times and overlaps');
+assert.equal(geography.excludeFootprintIntervals(footprintColumns, cropTimes, [[60, 70]]).coordinates, footprintColumns);
+assert.equal(geography.excludeFootprintIntervals(footprintColumns, cropTimes, [[0, 60]]).coordinates.length, 0);
+
 const crossings = new Float64Array([179.9, 0, -179.9, 0, -179.9, 0]);
 const crossingDistances = new Float64Array(3);
 const crossingHeadings = new Float32Array(3);
@@ -483,11 +490,18 @@ assert.equal(interpolated.position[0], 180);
 assert.equal(interpolated.fraction, 0.5);
 assert.equal(geography.samplePosition(crossings, new Float64Array([0, 0]), 0, 1, 500).fraction, 0);
 const instrumentCoordinates = [0, 0, .001, 0];
-const instruments = geography.sampleInstruments(instrumentCoordinates, sampleTimes, [100, 110], 0, 1, 500, NaN);
+const instruments = geography.sampleReplayFrame(instrumentCoordinates, sampleTimes, [100, 110], 500, NaN, 42, 90, NaN);
 assert.ok(Math.abs(instruments.speed - 400.752) < 1e-9);
 assert.equal(instruments.altitude, 105);
 assert.ok(Math.abs(instruments.grade - 1000 / 111.32) < 1e-9);
-const missingAltitude = geography.sampleInstruments(instrumentCoordinates, sampleTimes, [100, NaN], 0, 1, 500, 0);
+assert.equal(instruments.zoom, 15.8);
+assert.equal(instruments.bearing, 90, 'An unavailable absolute heading uses the course');
+const singleFrame = geography.sampleReplayFrame([120, 30], [1000], [300], 1000, 40, 65, 90, 45);
+assert.deepEqual([singleFrame.longitude, singleFrame.latitude, singleFrame.altitude, singleFrame.speed, singleFrame.zoom, singleFrame.bearing],
+  [120, 30, 300, 0, 16.8, 45]);
+const datelineFrame = geography.sampleReplayFrame(crossings, sampleTimes, [500, 510, 520], 500, NaN, 0, 90, NaN);
+assert.equal(datelineFrame.longitude, 180);
+const missingAltitude = geography.sampleReplayFrame(instrumentCoordinates, sampleTimes, [100, NaN], 500, 0, 0, 90, 45);
 assert.equal(missingAltitude.speed, 0);
 assert.ok(Number.isNaN(missingAltitude.altitude) && Number.isNaN(missingAltitude.grade));
 
@@ -965,12 +979,13 @@ assert.ok(Math.abs(scene.current.cursor.coordinate[0] - 0.0025) < 1e-12);
 function checkMinimapTrail() {
   const {visibleTrail,MINIMAP_TRAIL_MILLISECONDS}=loadModule(path.join('apps','desktop','src','renderer','features','export','MinimapTrail.ts'));
   assert.equal(MINIMAP_TRAIL_MILLISECONDS,60000);
-  const {trailStart, minimapTrailPoints, minimapZoom} = loadModule(path.resolve('apps/desktop/src/renderer/shared/geography.ts'));
+  const {trailStart, minimapTrailPoints, sampleReplayFrame} = loadModule(path.resolve('apps/desktop/src/renderer/shared/geography.ts'));
   assert.equal(trailStart(0, 100000), 40000);
   assert.equal(trailStart(0, 100000, {timeBounds: [0, 120000], footprintTimestamps: []}), 40000);
   assert.equal(trailStart(0, 100000, {timeBounds: [0, 120000], footprintTimestamps: [30000, 41000, 90000, 95000, 100000, 100000]}), 90000);
   assert.equal(trailStart(0, 100000, {timeBounds: [50000, 120000], footprintTimestamps: [35000, 42000, 49000]}), 50000);
-  assert.equal(minimapZoom(140), minimapZoom(200), 'The camera zoom stops changing above the maximum map speed');
+  const zoomAt = speed => sampleReplayFrame([0, 0, 1, 1], [0, 1000], [0, 0], 500, NaN, speed, 0, NaN).zoom;
+  assert.equal(zoomAt(140), zoomAt(200), 'The camera zoom stops changing above the maximum map speed');
   const track = {timelineCoordinates: [179.8, 0, -179.8, 0, -179.6, 0], timelineTimestamps: [0, 40000, 80000]};
   const samples = minimapTrailPoints(track, 70000, -179.65, 0);
   assert.equal(samples.length, 3, 'Start and end are interpolated without drawing a future point');
@@ -1002,7 +1017,7 @@ function checkMinimapTrail() {
 checkMinimapTrail();
 
 function checkMinimapHeading() {
-  const {nearestAbsoluteHeading}=loadModule(path.join('apps','desktop','src','renderer','features','export','MinimapHeading.ts'));
+  const {nearestAbsoluteHeading, mediaHeadingAnchors}=loadModule(path.join('apps','desktop','src','renderer','features','export','MinimapHeading.ts'));
   const times=[0,100,200],headings=[350,10,30];
   assert.equal(nearestAbsoluteHeading(times,headings,149),10,'Absolute attitude must use the nearest sample without angle interpolation');
   assert.equal(nearestAbsoluteHeading(times,headings,151),30);
@@ -1011,6 +1026,13 @@ function checkMinimapHeading() {
   assert.equal(nearestAbsoluteHeading(times,[350,NaN,30],110),30,'Missing attitude uses the valid neighbouring sample');
   const {calibratedHeading}=loadModule(path.join('apps','desktop','src','renderer','shared','geography.ts'));
   assert.equal(calibratedHeading(100,350,0,0,200,40),10,'Calibration interpolates the offset and wraps the result');
+  const gps = {footprintTimestamps: [0, 1000, 2000, 3000, 60_000, 61_000, 62_000, 63_000],
+    footprintCoordinates: [0, 0, .001, 0, .002, 0, .003, 0, .004, 0, .005, 0, .006, 0, .007, 0]};
+  const attitudeTimes = Float64Array.of(500, 1500, 2500, 60_500, 61_500, 62_500);
+  const anchors = mediaHeadingAnchors(gps, attitudeTimes, Float64Array.of(280, 280, 280, 260, 260, 260), 0);
+  assert.deepEqual(Array.from(anchors, ({time, offset}) => [time, offset]), [[1500, 170], [61_500, 190]], 'Minute bins keep coherent offsets and unwrap across 180°');
+  assert.equal(mediaHeadingAnchors(gps, attitudeTimes, Float64Array.of(280, NaN, 280, 90, 0, 270), 0).length, 0,
+    'Calibration requires three valid samples with consistent offsets');
 }
 checkMinimapHeading();
 

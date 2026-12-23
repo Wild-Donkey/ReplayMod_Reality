@@ -8,16 +8,14 @@ import { LatestJobQueue } from "./latestJobQueue";
 import type { TrajectoryWorkerInput, TrajectoryWorkerOutput } from "./trajectoryWorker";
 import { Worker } from "node:worker_threads";
 import { killChildren, stopChildren } from "../../../../packages/media/src/childProcesses";
-import { extractDjiOrientation } from "../../../../packages/media/src/dji";
+import { MediaOrientation, mediaClockResidual, mediaFileRevision } from "./mediaOrientation";
 import { installShutdown } from "./shutdown";
 import { processNativeTrajectoryColumns } from "./nativeTrajectoryColumns";
 import type { TrajectoryColumnQuery } from "../shared/trajectoryColumns";
 import { NativeTimelineMetrics } from "./nativeTimelineMetrics";
 import { type TimelineMetricDataset, type TimelineMetricQuery } from "../shared/timelineMetrics";
-import { detectNativeFlights } from "./nativeFlightDetection";
 import { NativeFootprintLod } from "./nativeFootprintLod";
 import { CLOSE_FOOTPRINT_LOD_CHANNEL, FOOTPRINT_LOD_CHANNEL, type FootprintLodSamples, type FootprintLodView } from "../shared/footprintLod";
-import { restorePointColumns } from "./restorePointColumns";
 import { encodeFlightGroundSnapshot, NativeDatasets } from "./nativeDatasets";
 import {restoreDataset,resolveDatasetSource} from "./restoreDataset";
 import {LocalSpeech} from "./localSpeech";
@@ -26,11 +24,8 @@ import { audioOutputCues, validateAudioBlocks, refineAudioBlock, coarseAudioBloc
 import {registerMediaPreviewScheme,installMediaPreviewProtocol} from "./mediaPreviewProtocol";
 import { OfflineExportManager } from "./offlineExport";
 import { GpuExportJob } from "./gpuExportJob";
-import { createGpuOverlaySurface, gpuOverlayTop, windowsTextureHandle } from "./gpuOverlayWindow";
-import type { GpuExportResult, GpuOverlayDecoration, GpuOverlayRequest, GpuOverlaySnapshot, NativeGpuOverlayRequest, NativeTrailInput, PreviewHudFrame } from "../shared/gpuOverlay";
+import type { GpuExportResult, NativeHeadingTrack, NativeGpuOverlayRequest, NativeTrailInput, PreviewHudFrame } from "../shared/gpuOverlay";
 import {nativeTrailChunks} from "./gpuExportEncoder";
-import { mediaHeadingAnchors } from "../renderer/features/export/MinimapHeading";
-import { sortedBound } from "../renderer/shared/sortedBounds";
 import { annotationVisualGeometry } from "../renderer/render-engine/AnnotationGeometry";
 import { nativeViewportBasemapStyle, offlineNativeBasemapStyle, styleWithAnnotations,
   styleWithNativeTransit, styleWithNativeViewportOverlays, type InteractiveMapOverlay, type NativeBasemapLayerGroup, type NativeBasemapVisibility } from "../shared/nativeMapStyle";
@@ -50,12 +45,12 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
 import { access, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { app, BrowserWindow, dialog, ipcMain, shell, net, Menu, screen, powerSaveBlocker, type OpenDialogOptions, type WebContents } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, shell, net, Menu, powerSaveBlocker, type OpenDialogOptions, type WebContents } from "electron";
 import { installScrollInput } from "./scrollInput";
 import { MENU_ACTION_CHANNEL, MENU_STATE_CHANNEL, type MenuAction, type MenuState } from "../shared/menu";
 import { buildAirportNameZhQueryUrl, pickChineseNameFromCsv } from "../shared/airportNameZh";
 import { MapResources } from "./mapResources";
-import type { ConfirmedFlightRecord, ConfirmedFlightsFile, FlightGroundResume, FlightScreeningCache } from "../shared/confirmedFlight";
+import type { ConfirmedFlightRecord, ConfirmedFlightsFile, FlightGroundResume, FlightScreeningCache, FlightScreeningProgress, NativeFlightScreeningProgress } from "../shared/confirmedFlight";
 import { defaultUserArchive, type UserArchive } from "../shared/userArchive";
 import path from "node:path";
 import type { PointDataset } from "../../../../packages/data/src";
@@ -96,16 +91,6 @@ const amfGpuExecutable = () => app.isPackaged
 const amfGpuExportAvailable = () => gpuExportAvailable() && existsSync(amfGpuExecutable()) &&
   existsSync(path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "amfrt64.dll"));
 
-function loadGpuOverlay(window: BrowserWindow) {
-  const query = {surface: "gpu-export"};
-  if (MAIN_WINDOW_VITE_DEV_SERVER_URL) {
-    const url = new URL(MAIN_WINDOW_VITE_DEV_SERVER_URL);
-    url.searchParams.set("surface", query.surface);
-    return window.loadURL(url.href);
-  }
-  return window.loadFile(path.join(__dirname, `../renderer/${MAIN_WINDOW_VITE_NAME}/index.html`), {query});
-}
-
 const exportDestinations = new Map<string, {owner: number; path: string; transparent: boolean}>();
 
 ipcMain.handle("export:select-destination", async (event, sourceName: string, transparent: boolean) => {
@@ -138,6 +123,11 @@ function takeExportDestination(owner: number, id: string | undefined, transparen
   return destination.path;
 }
 
+type GpuOverlayRequest = Omit<NativeGpuOverlayRequest, "trajectoryId"> & {
+  trajectory: PointDataset;
+  movement?: NativeTrailInput;
+};
+
 async function runGpuExport(sender: WebContents, id: string, options: OfflineExportOptions,
   request: CompositeExportRequest, snapshot: GpuOverlayRequest | null, signal: AbortSignal,
   destinationPath?: string) {
@@ -155,7 +145,7 @@ async function runGpuExport(sender: WebContents, id: string, options: OfflineExp
       bitrate < 100000 || bitrate > 200000000 || (snapshot && snapshot.trajectory.nativeDatasetId === undefined) ||
       (!transparent || request.sourcePath !== "") && !openedMediaPaths.has(request.sourcePath)) throw new Error(software
     ? "原生软件导出需要已载入的视频、原生轨迹以及有效的 H.264 或 HEVC 编码参数。"
-    : "GPU 共享纹理导出需要已载入的视频、H.264 和固定码率。");
+    : "原生 GPU 导出需要已载入的视频和有效的编码参数。");
   const plan = new OfflineFramePlan(options);
   const media = request.sourcePath ? await probeAlignedMedia(request.sourcePath) : undefined;
   const source = media?.source;
@@ -165,7 +155,7 @@ async function runGpuExport(sender: WebContents, id: string, options: OfflineExp
   if (plan.segmentCount !== 1 || (!transparent && (!video?.width || !video.height || (!software && (video.width !== options.width || video.height !== options.height)) || duration === null ||
       !Number.isFinite(request.offsetSeconds) || request.offsetSeconds < 0 ||
       request.offsetSeconds + (options.end - options.start) / 1000 > duration + .001))) {
-    throw new Error("GPU 共享纹理导出需要与原片相同的画面尺寸，且导出区间必须在视频范围内。");
+    throw new Error("原生 GPU 导出的区间必须在视频范围内，硬件编码需要与原片相同的画面尺寸。");
   }
   const quality = options.crf === undefined ? undefined : request.hardwareQuality;
   const validQuality = options.crf === undefined || (quality !== undefined && Number.isInteger(quality) && quality >= 1 && quality <= 100);
@@ -205,29 +195,20 @@ async function runGpuExport(sender: WebContents, id: string, options: OfflineExp
   signal.throwIfAborted();
   if (selection.canceled || !selection.filePath || sender.isDestroyed()) return null;
   const headingStart = snapshot?.headingStart;
-  let heading: GpuOverlaySnapshot["heading"];
-  if (media && snapshot?.showMap && snapshot.movement && headingStart !== undefined) {
+  let heading: NativeHeadingTrack | undefined;
+  if (media && nativeMap && headingStart !== undefined) {
     const columns = await mediaHeadingColumns(media.source, media.revision).catch(error => {
       console.warn("[export-gpu] DJI heading unavailable", error);
       return null;
     });
-    if (columns?.times.length) {
-      const gps = snapshot.movement.footprintTimestamps;
-      const first = Math.min(options.start, gps[0] ?? options.start) - headingStart;
-      const last = Math.max(options.end, gps[gps.length - 1] ?? options.end) - headingStart;
-      const left = sortedBound(columns.times, first - 250);
-      const right = Math.min(columns.times.length, sortedBound(columns.times, last + 250) + 1);
-      heading = {times: columns.times.slice(left, right), headings: columns.headings.slice(left, right), start: headingStart};
-    }
+    if (columns) heading = await nativeDatasets.headingTrack(nativeMap.trajectory.nativeDatasetId!,
+      options.start, options.end, headingStart, columns, signal);
   }
   signal.throwIfAborted();
   const destination = selection.filePath.toLowerCase().endsWith(`.${extension}`) ? selection.filePath : `${selection.filePath}.${extension}`;
   const started = performance.now();
   let sampledPeakKiB = 0;
-  let overlayProcessId: number | undefined;
-  let overlaySampledPeakKiB = 0;
   let privatePeakKiB: number | undefined;
-  let overlayPrivatePeakKiB: number | undefined;
   const sampleWorkingSet = () => {
     let total = 0;
     let privateTotal = 0;
@@ -239,10 +220,6 @@ async function runGpuExport(sender: WebContents, id: string, options: OfflineExp
         if (privateBytes === undefined) completePrivateSample = false;
         else privateTotal += privateBytes;
       }
-      if (process.pid === overlayProcessId) {
-        overlaySampledPeakKiB = Math.max(overlaySampledPeakKiB, workingSetSize);
-        if (privateBytes !== undefined) overlayPrivatePeakKiB = Math.max(overlayPrivatePeakKiB ?? 0, privateBytes);
-      }
     }
     sampledPeakKiB = Math.max(sampledPeakKiB, total);
     if (completePrivateSample) privatePeakKiB = Math.max(privatePeakKiB ?? 0, privateTotal);
@@ -250,40 +227,15 @@ async function runGpuExport(sender: WebContents, id: string, options: OfflineExp
   sampleWorkingSet();
   const baselineKiB = sampledPeakKiB;
   const privateBaselineKiB = privatePeakKiB;
-  const overlayTop = gpuOverlayTop(options.height, snapshot?.showMap === true);
-  const overlayHeight = options.height - overlayTop;
-  const nativeScene = snapshot && (nativeMap || (snapshot.showStats && !snapshot.showMap)) ? snapshot : undefined;
-  const nativeHeading = nativeMap && heading
-    ? {...heading, anchors: mediaHeadingAnchors(nativeMap.movement, heading.times, heading.headings, heading.start)} : undefined;
-  const nativeDecorations = snapshot?.showMap === true;
-  const {surface, textureRows} = snapshot && !nativeScene
-    ? (() => {
-      const batchMap = snapshot.showMap && snapshot.visibility.trajectory && plan.totalFrames > 1;
-      const preferFour = useAmf && batchMap && plan.totalFrames >= 4 && options.width <= 1920 && options.height <= 1080;
-      const requestedRows = preferFour ? 4 : batchMap && overlayHeight * 2 <= screen.getPrimaryDisplay().size.height ? 2 : 1;
-      return createGpuOverlaySurface(options.width, overlayHeight, requestedRows);
-    })()
-    : {surface: null, textureRows: 1};
+  const nativeHud = snapshot?.showStats && !snapshot.showMap ? snapshot : undefined;
   const memorySampler = setInterval(sampleWorkingSet, 250);
   memorySampler.unref();
   let job: GpuExportJob | undefined;
-  let encoding: Promise<void> | undefined;
-  let lastTexture: Electron.OffscreenSharedTexture | null = null;
   const abort = () => {
     if (job) void job.cancel().catch(console.warn);
   };
   signal.addEventListener("abort", abort, {once: true});
   try {
-    const contents = surface?.window.webContents;
-    if (surface && contents) {
-      await loadGpuOverlay(surface.window);
-      signal.throwIfAborted();
-      overlayProcessId = contents.getOSProcessId();
-      contents.send("export:gpu-overlay-start", {snapshot: {...snapshot, heading}, width: options.width, height: options.height, top: overlayTop,
-        start: options.start, fps: options.fps, frames: plan.totalFrames, reuseFrames: textureRows === 1 && !nativeDecorations,
-        textureRows, nativeDecorations});
-      snapshot = null;
-    }
     let lastProgress = 0;
     const reportProgress = (completed: number) => {
       const now = performance.now();
@@ -292,129 +244,45 @@ async function runGpuExport(sender: WebContents, id: string, options: OfflineExp
         lastProgress = now;
       }
     };
-    const mapInput = nativeMap && {...nativeMap, heading: nativeHeading,
+    const mapInput = nativeMap && {...nativeMap, heading,
       frameGrid: {start: options.start, showStats: snapshot?.showStats ?? false, onFrame: reportProgress}};
     signal.throwIfAborted();
     job = new GpuExportJob(executable, ffmpeg, request.sourcePath, destination, options.fps, plan.totalFrames,
-      request.offsetSeconds, bitrate, nativeMap ? "map" : nativeScene ? "hud" : surface ? "composite" : "video",
+      request.offsetSeconds, bitrate, nativeMap ? "map" : nativeHud ? "hud" : "video",
       useAmf ? options.fps : undefined, !transparent && (source?.tracks.some(track => track.kind === "audio") ?? false),
-      mapInput, reportProgress, nativeScene && !nativeMap ? {trajectory: nativeScene.trajectory,
-        frameGrid: {start: options.start, showStats: nativeScene.showStats, onFrame: reportProgress}} : undefined,
+      mapInput, reportProgress, nativeHud ? {trajectory: nativeHud.trajectory,
+        frameGrid: {start: options.start, showStats: nativeHud.showStats, onFrame: reportProgress}} : undefined,
       software ? {codec: transparent ? "vp9" : request.codec, width: options.width, height: options.height,
         crf: directAmf && quality !== undefined ? Math.round(51 - quality * 0.4) : options.crf, cpuUsed: options.cpuUsed,
         hardwareArguments: ffmpegHardware && !directAmf ? hardwareArguments(request.codec, ffmpegHardware.backend, options.bitrate, quality) : undefined}
         : undefined, hdr10, !destinationPath && destination === selection.filePath);
-    const encoder = job;
-    const captureFailure = new AbortController();
-    const captureSignal = AbortSignal.any([signal, captureFailure.signal]);
     const setupMs = performance.now() - started;
-    let renderMs = 0, encodeMs = 0, encoderWaitMs = 0;
-    const framesPerBatch = textureRows;
-    const clock = new Intl.DateTimeFormat("zh-CN", {hour: "numeric", minute: "numeric", second: "numeric", hour12: false});
-    for (let frame = 0; surface && frame < plan.totalFrames; frame += framesPerBatch) {
-      const frameStarted = performance.now();
-      const draw = nativeDecorations ? "drawNativeBatch" : textureRows > 1 ? "drawBatch" : "drawIndex";
-      let decorations: string[] | undefined;
-      const readDecorations = surface && nativeDecorations ? (result: unknown) => {
-        const batch = result as {changed: boolean; decorations: (GpuOverlayDecoration | null)[]};
-        if (!Array.isArray(batch?.decorations) || batch.decorations.length !== Math.min(textureRows, plan.totalFrames - frame)) {
-          throw new Error("GPU 导出装饰帧数不符");
-        }
-        decorations = batch.decorations.map(frame => {
-          if (!frame) return "";
-          const {bearing, course} = frame.compass;
-          const stats = frame.instruments;
-          const hud = stats ? `${clock.format(frame.timestamp)} ${stats.speed} ${stats.altitude} ${stats.grade}` : "-";
-          return `${bearing} ${course} ${hud}`;
-        });
-        return batch.changed;
-      } : undefined;
-      const captured = surface ? await surface.frame(`window.replayGpuOverlay.${draw}(${frame})`, captureSignal, readDecorations)
-        .catch((cause: unknown) => {
-          captureSignal.throwIfAborted();
-          const detail = cause instanceof Error ? cause.message : String(cause);
-          const seconds = (frame / options.fps).toFixed(3);
-          throw new Error(`GPU 叠层第 ${frame + 1} 帧渲染失败（${seconds} 秒）。${detail}`, {cause});
-        }) : null;
-      if (surface) renderMs += performance.now() - frameStarted;
-      try {
-        if (encoding) {
-          const waitStarted = performance.now();
-          await encoding;
-          encoderWaitMs += performance.now() - waitStarted;
-        }
-        signal.throwIfAborted();
-      } catch (error) {
-        if (captured !== "reuse") captured?.release();
-        throw error;
-      }
-      if (captured !== "reuse") {
-        lastTexture?.release();
-        lastTexture = captured;
-      } else if (!lastTexture) {
-        throw new Error("无法复用 GPU 叠层：前一帧没有共享纹理");
-      }
-      const texture = lastTexture;
-      encoding = (async () => {
-        const encodeStarted = performance.now();
-        const handle = captured === "reuse" ? "reuse" : texture ? windowsTextureHandle(texture) : 0n;
-        const end = Math.min(frame + framesPerBatch, plan.totalFrames);
-        await encoder.writeBatch(handle, overlayTop, textureRows, end - frame, decorations);
-        // A batch's last acknowledgement follows the GPU read of its final band.
-        // Give the capturer its buffer back even if the next batch is still painting.
-        if (textureRows > 1 && texture) {
-          texture.release();
-          lastTexture = null;
-        }
-        encodeMs += performance.now() - encodeStarted;
-        reportProgress(end);
-      })();
-      // A failed encoder must also wake a capture waiting on the renderer.
-      void encoding.catch(error => captureFailure.abort(error));
-    }
-    const drainStarted = performance.now();
-    await encoding;
-    encoderWaitMs += performance.now() - drainStarted;
-    signal.throwIfAborted();
-    sampleWorkingSet();
-    lastTexture?.release();
-    lastTexture = null;
-    const rendererStatsPromise = surface?.readStats().finally(() => surface.close());
     const finalizeStarted = performance.now();
     const filename = await job.finish();
-    const autonomous = !surface;
-    if (autonomous) encodeMs = job.stats?.nativeElapsedMs ?? 0;
-    const finalizeMs = Math.max(0, performance.now() - finalizeStarted - (autonomous ? encodeMs : 0));
-    const rendererStats = await rendererStatsPromise;
+    const encodeMs = job.stats?.nativeElapsedMs ?? 0;
+    const finalizeMs = Math.max(0, performance.now() - finalizeStarted - encodeMs);
     sampleWorkingSet();
     const elapsedMs = performance.now() - started;
-    console.info(`[export-gpu] complete frames=${plan.totalFrames} elapsed_ms=${Math.round(elapsedMs)} setup_ms=${Math.round(setupMs)} render_ms=${Math.round(renderMs)} encode_ms=${Math.round(encodeMs)} encoder_wait_ms=${Math.round(encoderWaitMs)} finalize_ms=${Math.round(finalizeMs)}`);
+    console.info(`[export-gpu] complete frames=${plan.totalFrames} elapsed_ms=${Math.round(elapsedMs)} setup_ms=${Math.round(setupMs)} render_ms=0 encode_ms=${Math.round(encodeMs)} finalize_ms=${Math.round(finalizeMs)}`);
     console.info("[export-gpu] finalize", JSON.stringify({encoderFinalizeMs: job.stats?.encoderFinalizeMs,
-      nativePostEncodeMs: job.stats?.nativePostEncodeMs, muxMs: job.muxMs, publishMs: job.publishMs}));
+      nativePostEncodeMs: job.stats?.nativePostEncodeMs, publishMs: job.publishMs}));
     console.info("[export-gpu] memory", JSON.stringify({electronWorkingSetBaselineKiB: baselineKiB,
       electronSampledPeakWorkingSetKiB: sampledPeakKiB,
       electronPrivateBaselineKiB: privateBaselineKiB,
       electronSampledPeakPrivateKiB: privatePeakKiB,
-      overlayRendererSampledPeakWorkingSetKiB: overlayProcessId ? overlaySampledPeakKiB : undefined,
-      overlayRendererSampledPeakPrivateKiB: overlayPrivatePeakKiB,
-      headingSamples: heading?.times.length ?? 0, renderer: rendererStats, capture: surface?.timings, encoder: job.stats}));
+      headingSamples: heading?.times.length ?? 0, encoder: job.stats}));
     return {path: filename, videoBitsPerSecond: job.stats?.videoFileBitsPerSecond,
       encoder: useAmf ? "amf" as const : software ? "software" as const : "media-foundation" as const,
       ffmpegHardware: directAmf ? undefined : ffmpegHardware?.backend};
   } finally {
     clearInterval(memorySampler);
     signal.removeEventListener("abort", abort);
-    try { await job?.cancel(); }
-    finally {
-      await encoding?.catch(() => {});
-      lastTexture?.release();
-      surface?.close();
-    }
+    await job?.cancel();
   }
 }
 
 ipcMain.handle("export:gpu-run", (event, id: string, options: OfflineExportOptions,
-  request: CompositeExportRequest, snapshot: GpuOverlayRequest | NativeGpuOverlayRequest | null, estimate = false, destinationId?: string) => {
+  request: CompositeExportRequest, snapshot: NativeGpuOverlayRequest | null, estimate = false, destinationId?: string) => {
   const owner = event.sender.id;
   if (gpuExports.has(owner) || offlineExports.active) throw new Error("已有导出正在运行。");
   const controller = new AbortController();
@@ -422,16 +290,11 @@ ipcMain.handle("export:gpu-run", (event, id: string, options: OfflineExportOptio
     const {signal} = controller;
     const queuedPath = takeExportDestination(owner, destinationId, request.transparentOverlay === true);
     let resolved: GpuOverlayRequest | null;
-    if (snapshot && "trajectoryId" in snapshot) {
-      const {trajectoryId, movementId, ...settings} = snapshot;
-      const [trajectory, movement] = await Promise.all([
-        nativeDatasets.exportSlice(trajectoryId, options.start - 61_000, options.end + 4_000, signal),
-        settings.showMap && movementId !== undefined
-          ? nativeDatasets.exportSlice(movementId, options.start - 61_000, options.end + 61_000, signal)
-          : settings.movement,
-      ]);
-      resolved = {...settings, trajectory, movement};
-    } else resolved = snapshot;
+    if (snapshot) {
+      const {trajectoryId, ...settings} = snapshot;
+      const tracks = await nativeDatasets.exportTracks(trajectoryId, options.start, options.end, settings.showMap, signal);
+      resolved = {...settings, ...tracks};
+    } else resolved = null;
     signal.throwIfAborted();
     return estimate
       ? estimateNativeExport(event.sender, id, options, request, resolved, signal)
@@ -1056,9 +919,6 @@ async function runFlightJob<T>(sender: Electron.WebContents, id: string, run: (s
   }
 }
 
-ipcMain.handle("flights:detect", (event, id: string, coordinates: Float64Array, timestamps: Float64Array,
-    altitudes: Float64Array, ground: Float64Array, threshold: number) => runFlightJob(event.sender, id, signal =>
-  detectNativeFlights(nativeCoreExecutable, coordinates, timestamps, altitudes, ground, threshold, undefined, signal), new Uint8Array()));
 const NATIVE_FLIGHT_GROUND_KEY = "native-ground-last";
 ipcMain.handle("flights:ground-begin", (_event, dataset: number, session: number, resume?: FlightGroundResume) => {
   if (!resume?.pointCount) return nativeDatasets.beginFlightGround(dataset, session, 0, 0, 0, "");
@@ -1314,7 +1174,7 @@ ipcMain.handle(
           return resources.useNativeFile("snapshots", key, file => nativeDatasets.import("", null, file, name)).catch(() => null);
         }
         const dataset = await resources.read<PointDataset>("snapshots",key);
-        return dataset ? restorePointColumns(dataset) : null;
+        return dataset ? nativeDatasets.restoreLegacySnapshot(dataset) : null;
       },
       read:activateLocationCsv,
     }).finally(() => { defaultDatasetPromise = null; });
@@ -1449,20 +1309,22 @@ async function migrateScreeningCache() {
   }
 }
 const screeningMigration = migrateScreeningCache().catch(console.warn);
-ipcMain.handle("flights:screening-cache", async () => {
+ipcMain.handle("flights:screening-cache", async (): Promise<FlightScreeningProgress | null> => {
   await screeningMigration;
-  const saved = await resources.read<FlightScreeningCache>("screening", SCREENING_KEY);
-  if (saved) return saved;
-  // Some installations still have a standalone confirmed-flights.json.
-  const { screening } = await readConfirmedFlights();
-  if (screening) await migrateScreeningCache().catch(console.warn);
-  return screening ?? null;
+  let saved = await resources.read<FlightScreeningCache>("screening", SCREENING_KEY);
+  if (!saved) {
+    // Some installations still have a standalone confirmed-flights.json.
+    saved = (await readConfirmedFlights()).screening ?? null;
+    if (saved) await migrateScreeningCache().catch(console.warn);
+  }
+  if (!saved) return null;
+  const {groundElevations: _legacyElevations, ...progress} = saved;
+  return progress;
 });
-ipcMain.handle("flights:save-screening-cache", async (_event, cache: FlightScreeningCache): Promise<void> => {
+ipcMain.handle("flights:save-screening-cache", async (_event, cache: NativeFlightScreeningProgress): Promise<void> => {
   if (!cache || !Number.isFinite(cache.datasetStartTime) || !Number.isInteger(cache.pointCount)
     || cache.pointCount < 0 || !Number.isFinite(cache.throughTimestamp)
-    || typeof cache.throughDay !== "string" || cache.pointCount > 20_000_000
-    || (cache.nativeGround !== true && (!Array.isArray(cache.groundElevations) || cache.groundElevations.length !== cache.pointCount))) {
+    || typeof cache.throughDay !== "string" || cache.pointCount > 20_000_000 || cache.nativeGround !== true) {
     throw new Error("飞行识别进度无效。");
   }
   const save = confirmedFlightSaveQueue.catch(() => "").then(async () => {
@@ -1477,54 +1339,27 @@ ipcMain.handle("flights:save-screening-cache", async (_event, cache: FlightScree
 });
 
 let alignmentProbe: {revision: string; source: Promise<MediaSource>} | undefined;
-const mediaOrientation = new Map<string, Promise<OrientationSample[]>>();
-
-function getMediaOrientation(source: MediaSource, revision: string): Promise<OrientationSample[]> {
-  if (!source.isLikelyDji && !source.djiMetadataTrackIndexes.length) return Promise.resolve([]);
-  const existing = mediaOrientation.get(revision);
-  if (existing) return existing;
-  const key = createHash("sha256").update(`dji-orientation-v1:${revision}`).digest("hex");
-  const pending = (async () => {
-    const cached = await resources.read<OrientationSample[]>("snapshots", key).catch(() => null);
-    if (cached) return cached;
-    if (shutdown.isQuitting()) return [];
-    const roots = [path.resolve(process.cwd(), ".."), process.cwd(), app.getAppPath(), path.dirname(app.getPath("exe"))];
-    const name = platform === "win32" ? "exiftool.exe" : "exiftool";
-    const executable = await firstExistingPath([
-      ...(app.isPackaged && platform === "win32" ? [path.join(process.resourcesPath, name)] : []),
-      ...roots.map(root => path.join(root, ".tools", "exiftool", name)),
-    ]);
-    if (shutdown.isQuitting()) return [];
-    const samples = await extractDjiOrientation(source.sourcePath, executable ?? name, source.durationSeconds);
-    if (!shutdown.isQuitting()) await resources.write("snapshots", key, samples).catch(console.warn);
-    return samples;
-  })().catch((error: unknown) => {
-    if (!shutdown.isQuitting()) {
-      const failure = error as NodeJS.ErrnoException & {signal?: NodeJS.Signals};
-      console.warn(`[media] DJI orientation unavailable for ${source.sourceName}`,
-        failure?.signal ?? failure?.code ?? failure?.message ?? String(error));
-    }
-    return [];
-  });
-  mediaOrientation.set(revision, pending);
-  void pending.then(() => {
-    if (mediaOrientation.get(revision) === pending) mediaOrientation.delete(revision);
-  });
-  return pending;
-}
+const mediaOrientation = new MediaOrientation(resources, async () => {
+  const roots = [path.resolve(process.cwd(), ".."), process.cwd(), app.getAppPath(), path.dirname(app.getPath("exe"))];
+  const name = platform === "win32" ? "exiftool.exe" : "exiftool";
+  return await firstExistingPath([
+    ...(app.isPackaged && platform === "win32" ? [path.join(process.resourcesPath, name)] : []),
+    ...roots.map(root => path.join(root, ".tools", "exiftool", name)),
+  ]) ?? name;
+}, () => shutdown.isQuitting());
 
 async function waitMediaOrientation(source: MediaSource, revision: string, signal: AbortSignal) {
   signal.throwIfAborted();
   let cancel: () => void = () => {};
   const aborted = new Promise<OrientationSample[]>(resolve => { cancel = () => resolve([]); });
   signal.addEventListener("abort", cancel, {once: true});
-  try { return await Promise.race([getMediaOrientation(source, revision), aborted]); }
+  try { return await Promise.race([mediaOrientation.get(source, revision), aborted]); }
   finally { signal.removeEventListener("abort", cancel); }
 }
 
 async function probeAlignedMedia(sourcePath: string) {
   const info = await stat(sourcePath);
-  const revision = JSON.stringify([sourcePath, info.size, info.mtimeMs, info.ino]);
+  const revision = mediaFileRevision(sourcePath, info);
   if (alignmentProbe?.revision !== revision) {
     const source = probeMediaFile(sourcePath);
     alignmentProbe = {revision, source};
@@ -1532,14 +1367,13 @@ async function probeAlignedMedia(sourcePath: string) {
   }
   const source = await alignmentProbe.source;
   const containerTime = source.creationTimeSeconds;
-  const residualMs = userArchive.mediaClockAdjustments?.[sourcePath]?.find(record =>
-    record.size === info.size && record.containerTime === containerTime)?.residualMs ?? 0;
+  const residualMs = mediaClockResidual(userArchive.mediaClockAdjustments?.[sourcePath], info.size, containerTime);
   const aligned = containerTime === undefined ? source : {...source, creationTimeSeconds: alignedMediaStart(containerTime, residualMs / 1000)};
   return {source: aligned, info, revision, containerTime, residualMs};
 }
 
 async function mediaHeadingColumns(source: MediaSource, revision: string) {
-  const samples = await getMediaOrientation(source, revision);
+  const samples = await mediaOrientation.get(source, revision);
   return orientationHeadingColumns(samples);
 }
 
@@ -1557,7 +1391,7 @@ ipcMain.handle("cache:media", async () => {
   const restored = await probeAlignedMedia(source.sourcePath);
   source = restored.source;
   openedMediaPaths.add(source.sourcePath);
-  void getMediaOrientation(source, restored.revision);
+  void mediaOrientation.get(source, restored.revision);
   return source;
 });
 
@@ -1572,7 +1406,7 @@ ipcMain.handle(OPEN_MEDIA_CHANNEL, async (): Promise<MediaSource | null> => {
   if (result.canceled || !selectedFilePath) return null;
   openedMediaPaths.add(selectedFilePath);
   const {source, revision} = await probeAlignedMedia(selectedFilePath);
-  void getMediaOrientation(source, revision);
+  void mediaOrientation.get(source, revision);
   updateUserArchive(current=>({...current,lastMedia:source}));
   return source;
 });

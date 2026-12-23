@@ -6,7 +6,7 @@ import { AstronomyOverlay } from "../astronomy/AstronomyOverlay";
 import type { AstronomyMapState, ObservationPoint } from "../astronomy/astronomy";
 import { nativeFootprintGeometry, type FootprintDensityData } from "../../render-engine/FootprintDensityPass";
 import { FootprintDensity, footprintRadius } from "./footprintDensity";
-import { compileFootprintPaths } from "../../shared/geography";
+import { compileFootprintPaths, excludeFootprintIntervals } from "../../shared/geography";
 import { FootprintLodQueue } from "./FootprintLodQueue";
 import type { FootprintLod } from "../../../shared/footprintLod";
 import { cachedMapRequest, readCached, writeCached } from "../../shared/cache";
@@ -179,30 +179,12 @@ export function MapViewport({
   const buildingCacheLimitRef=useRef(buildingCacheLimitMB);
   const nativeBasemap = Boolean(window.replaymod?.nativeMapTransport);
   const nativeFootprint = nativeBasemap && pointDataset?.nativeDatasetId !== undefined;
+  const excludedFootprintIntervals = useMemo(() =>
+    flightRouteSegments.map(segment => [segment.startTime, segment.endTime] as const), [flightRouteSegments]);
   const renderedFootprint = useMemo(() => {
-    if (nativeFootprint) return {coordinates: [], timestamps: []};
-    if (!pointDataset || !flightRouteSegments.length) return {
-      coordinates: pointDataset?.footprintCoordinates ?? [],
-      timestamps: pointDataset?.footprintTimestamps ?? [],
-    };
-    const ranges = [...flightRouteSegments]
-      .map(segment => [segment.startTime, segment.endTime] as const)
-      .sort((a, b) => a[0] - b[0]);
-    const coordinates: number[] = [];
-    const timestamps: number[] = [];
-    let rangeIndex = 0;
-    const count = Math.min(pointDataset.footprintTimestamps.length,
-      Math.floor(pointDataset.footprintCoordinates.length / 2));
-    for (let index = 0; index < count; index += 1) {
-      const timestamp = pointDataset.footprintTimestamps[index];
-      while (rangeIndex < ranges.length && timestamp > ranges[rangeIndex][1]) rangeIndex += 1;
-      const range = ranges[rangeIndex];
-      if (range && timestamp >= range[0] && timestamp <= range[1]) continue;
-      coordinates.push(pointDataset.footprintCoordinates[index * 2], pointDataset.footprintCoordinates[index * 2 + 1]);
-      timestamps.push(timestamp);
-    }
-    return {coordinates, timestamps};
-  }, [pointDataset, flightRouteSegments, nativeFootprint]);
+    if (nativeFootprint || !pointDataset) return {coordinates: [], timestamps: []};
+    return excludeFootprintIntervals(pointDataset.footprintCoordinates, pointDataset.footprintTimestamps, excludedFootprintIntervals);
+  }, [pointDataset, excludedFootprintIntervals, nativeFootprint]);
   const [status, setStatus] = useState<"loading" | "ready" | "error" | "graphics-error">(
     "loading",
   );
@@ -847,8 +829,7 @@ export function MapViewport({
     const queue = desktop?.evaluateFootprintLod && new FootprintLodQueue(async view => {
       const query = {...view, nativePaths: nativeBasemap};
       if (pointDataset.nativeDatasetId !== undefined) {
-        return desktop.queryDatasetFootprint(pointDataset.nativeDatasetId, query,
-          flightRouteSegments.map(segment => [segment.startTime, segment.endTime]));
+        return desktop.queryDatasetFootprint(pointDataset.nativeDatasetId, query, excludedFootprintIntervals);
       }
       if (started) return desktop.evaluateFootprintLod(sessionId, query);
       started = true;
@@ -920,7 +901,7 @@ export function MapViewport({
     return () => {
       lodChannels.destroy();
     };
-  }, [pointDataset, renderedFootprint, status, scene, nativeBasemap, nativeFootprint, flightRouteSegments]);
+  }, [pointDataset, renderedFootprint, status, scene, nativeBasemap, nativeFootprint, excludedFootprintIntervals]);
 
   useEffect(() => {
     const mapReady = mapRef.current;

@@ -1,12 +1,11 @@
 import { homedir } from "node:os";
-import { createHash } from "node:crypto";
 import path from "node:path";
 import { readFile, stat } from "node:fs/promises";
-import { extractDjiOrientation, probeMediaFile } from "../../../../packages/media/src";
-import type { OrientationSample } from "../../../../packages/media/src/types";
+import { probeMediaFile } from "../../../../packages/media/src";
+import { MediaOrientation, mediaClockResidual, mediaFileRevision } from "./mediaOrientation";
 import { findCompositeAudioMuxer, findCompositeVideoEncoder, findTransparentVideoEncoder } from "../../../../packages/media/src/raw-video";
 import { parseAnnotationProject } from "../renderer/features/annotations/annotations";
-import { MAP_TRAJECTORY_HZ, mapCourseTrack, mediaHeadingAnchors } from "../renderer/features/export/MinimapHeading";
+import { MAP_TRAJECTORY_HZ } from "../renderer/features/export/MinimapHeading";
 import { compileAnnotationGeometry } from "../renderer/render-engine/AnnotationGeometry";
 import { defaultLayerVisibility } from "../renderer/render-engine/LayerVisibility";
 import { nativeMotionDataset } from "../shared/nativeMotionDataset";
@@ -66,8 +65,7 @@ export async function exportSavedProject(sourceRoot: string, destination: string
     if (!transparent && (!video?.width || !video.height || duration === null || containerTime === undefined)) {
       throw new Error("原生导出需要带拍摄时间的原片");
     }
-    const residual = (mediaPath && info ? archive.mediaClockAdjustments?.[mediaPath]?.find(record =>
-      record.size === info.size && record.containerTime === containerTime)?.residualMs : undefined) ?? 0;
+    const residual = mediaPath && info ? mediaClockResidual(archive.mediaClockAdjustments?.[mediaPath], info.size, containerTime) : 0;
     const alignedStart = containerTime === undefined ? undefined : alignedMediaStart(containerTime, residual / 1000);
     const mediaStart = alignedStart === undefined ? undefined : Math.round(alignedStart * 1000);
     const start = transparent ? range[0] : Math.max(mediaStart!, range[0]);
@@ -89,11 +87,8 @@ export async function exportSavedProject(sourceRoot: string, destination: string
       Intl.DateTimeFormat().resolvedOptions().locale, visibility,
       annotations ? compileAnnotationGeometry(parseAnnotationProject(annotations, "annotations"), null) : null, signal);
     const exiftool = path.resolve(sourceRoot, "..", ".tools", "exiftool", "exiftool.exe");
-    const revision = info ? JSON.stringify([mediaPath, info.size, info.mtimeMs, info.ino]) : undefined;
-    const orientationKey = createHash("sha256").update(`dji-orientation-v1:${revision}`).digest("hex");
-    const orientation = source && (source.isLikelyDji || source.djiMetadataTrackIndexes.length)
-      ? await cache.read<OrientationSample[]>("snapshots", orientationKey).catch(() => null)
-        ?? await extractDjiOrientation(source.sourcePath, exiftool, source.durationSeconds) : [];
+    const revision = info && mediaPath ? mediaFileRevision(mediaPath, info) : undefined;
+    const orientation = source && revision ? await new MediaOrientation(cache, () => exiftool).get(source, revision) : [];
     const columns = orientationHeadingColumns(orientation);
     let fitted = dataset;
     const fitDuration = source?.durationSeconds;
@@ -105,17 +100,18 @@ export async function exportSavedProject(sourceRoot: string, destination: string
       console.info(`[export] 拟合点 ${fit.pointCount} · 姿态约束 ${fit.attitudeConstraints}`);
       fitted = nativeMotionDataset(dataset, fit);
     }
-    const movement = mapCourseTrack(fitted, start, end);
-    const heading = mediaStart !== undefined && columns.times.length
-      ? {...columns, start: mediaStart, anchors: mediaHeadingAnchors(movement, columns.times, columns.headings, mediaStart)} : undefined;
-    const trajectory = await datasets.exportSlice(fitted.nativeDatasetId!, start - 61_000, end + 4_000);
+    const trajectoryId = fitted.nativeDatasetId!;
+    const [tracks, heading] = await Promise.all([
+      datasets.exportTracks(trajectoryId, start, end, true),
+      mediaStart !== undefined ? datasets.headingTrack(trajectoryId, start, end, mediaStart, columns) : undefined,
+    ]);
     let lastProgress = 0;
     job = new GpuExportJob(path.join(build, amf ? "export-texture-amf-map-win.exe" : "export-texture-map-win.exe"),
       ffmpeg, mediaPath ?? "", path.resolve(destination),
       fps, plan.totalFrames, transparent ? 0 : (start - mediaStart!) / 1000, bitrate, "map", amf ? fps : undefined,
       !transparent && (source?.tracks.some(track => track.kind === "audio") ?? false), {
         style, libraries: path.resolve(sdk, "bin"), cachePath: path.join(paths.cache, "native-map.sqlite3"),
-        trajectory, movement, drawTrail: visibility.trajectory, meterTerrain: Boolean(key) && visibility.elevation, heading, hdr10,
+        trajectory: tracks.trajectory, movement: tracks.movement!, drawTrail: visibility.trajectory, meterTerrain: Boolean(key) && visibility.elevation, heading, hdr10,
         frameGrid: {start, showStats: settings?.showStats ?? true, onFrame: completed => {
           const now = Date.now();
           if (now - lastProgress >= 1000 || completed === plan.totalFrames) {

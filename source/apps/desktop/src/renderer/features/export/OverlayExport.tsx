@@ -1,5 +1,5 @@
 import type {MapLanguage} from "../../../shared/settings";
-import {minimapTrailPoints, minimapZoom} from "../../shared/geography";
+import {minimapTrailPoints} from "../../shared/geography";
 import {createPublicBasemap, publicBasemapStyle} from "../map/PublicBasemap";
 import {composeNavigationFrame, FrameRenderError, waitNavigationFrame as waitForNavigationFrame} from "./NavigationFrame";
 import {type TrailPoint} from "./MinimapTrail";
@@ -21,8 +21,8 @@ import { registerMapStyleChannels } from "../../render-engine/MapRenderChannels"
 import type { ReplayScene } from "../../render-engine/ReplayScene";
 import { committedAnnotationGeometry } from "../../render-engine/AnnotationGeometry";
 import { timelineMetricClientFor, useTimelineMetricClient } from "../timeline/TimelineMetricClient";
-import {calibrateMediaHeading, mapCourseTrack, MAP_TRAJECTORY_HZ} from "./MinimapHeading";
-import {clipOverlayDataset, sample} from "./OverlayTrajectory";
+import {calibrateMediaHeading, MAP_TRAJECTORY_HZ} from "./MinimapHeading";
+import {clipPreviewTrail, sample} from "./OverlayTrajectory";
 import {pinExportDatasets} from "./exportDatasetPins";
 import {frameMetricQuery, frameMetricStride} from "../../../shared/timelineMetrics";
 
@@ -342,7 +342,7 @@ function OverlayExport({dataset, movementDataset, range, apiKey, mapLanguage, sc
 
   const updateNavigationMap = (dataset: PointDataset, timestamp: number, value: ReturnType<typeof sample>, useBasemap = true, moveCamera = true, renderTrail = true) => {
     const map = useBasemap ? navigationMapRef.current : null;
-    const zoom = minimapZoom(value.mapSpeed);
+    const {zoom} = value;
     if (moveCamera) {
       map?.jumpTo({center: [value.longitude, value.latitude], bearing: value.course, zoom});
       map?.triggerRepaint();
@@ -390,14 +390,12 @@ function OverlayExport({dataset, movementDataset, range, apiKey, mapLanguage, sc
       // sample for the same preview, then request the newest timestamp.
       if (!values || !canDraw()) return;
       const covered = values[1] === 1;
-      const value = sample(frame.dataset, timestamp, values[0], values[3]);
-      if (frame.settings.showMap && covered) {
-        value.course = values[2];
-        value.bearing = headingAt(timestamp) ?? value.course;
-      }
+      const showMap = frame.settings.showMap && covered;
+      const value = sample(frame.dataset, timestamp, values[0], values[3],
+        showMap ? values[2] : 0, showMap ? headingAt(timestamp) : null);
       const hud = nativeHudRef.current;
       const showTrail = scene.current.visibility.trajectory;
-      const zoom = minimapZoom(value.mapSpeed);
+      const {zoom} = value;
       if (hud && hudCanvasRef.current) {
         const {speed, altitude, grade, bearing, course} = value;
         hudCanvasRef.current.style.visibility = covered && hud.ready ? "visible" : "hidden";
@@ -509,9 +507,7 @@ function OverlayExport({dataset, movementDataset, range, apiKey, mapLanguage, sc
       trajectoryVisible = visibility.trajectory;
       void requestPreviewRef.current();
     });
-    const clipped = clipOverlayDataset(dataset, previewTrailStart - 61_000, previewTrailEnd + 2_000);
-    const trajectory = {timelineTimestamps: clipped.timelineTimestamps, timelineCoordinates: clipped.timelineCoordinates,
-      processedMotion: clipped.processedMotion};
+    const trajectory = clipPreviewTrail(dataset, previewTrailStart - 61_000, previewTrailEnd + 2_000);
     void bridge.openNativeHud(id, trajectory).then(available => {
       if (!current) return;
       if (!available) { setNativeHudFailed(true); return; }
@@ -712,14 +708,12 @@ function OverlayExport({dataset, movementDataset, range, apiKey, mapLanguage, sc
         });
         const cancel = () => { void bridge.cancelGpuExport(id).catch(() => {}); };
         controller.signal.addEventListener("abort", cancel, {once: true});
-        const gpuPipeline = hdr10 ? "HDR10 · HEVC Main 10" : !useNativeFfmpeg && settings.showMap && !(amfSelected || autoAmf
-          ? bridge.amfNativeMapExportAvailable : bridge.nativeMapExportAvailable) ? "D3D11 共享纹理" : "D3D11 原生导出";
+        const gpuPipeline = hdr10 ? "HDR10 · HEVC Main 10" : "D3D11 原生导出";
         setActiveEncoder(`${gpuPipeline} · ${useNativeFfmpeg ? preferHardware ? "自动选择编码器" : "软件编码" : "硬件编码"}`);
         try {
           controller.signal.throwIfAborted();
           const result = await bridge.runGpuExport(id, plan.options, {...nativeRequest, gpuEncoder: useNativeFfmpeg ? "software" : amfSelected || autoAmf ? "amf" : undefined}, hasOverlay ? {
             trajectoryId: exportDataset.nativeDatasetId!,
-            movement: settings.showMap ? mapCourseTrack(exportDataset, plan.options.start, plan.options.end) : undefined,
             visibility: scene.current.visibility,
             annotations: settings.showMap
               ? committedAnnotationGeometry(scene.current.annotationGeometry) : {type: "FeatureCollection", features: []},
@@ -766,7 +760,7 @@ function OverlayExport({dataset, movementDataset, range, apiKey, mapLanguage, sc
       const exportScene = createExportScene(scene), navigationMap = navigationMapRef.current;
       const navigationPixelRatio = navigationMap?.getPixelRatio();
       let annotationCapture: ReplayCanvasCapture | undefined;
-      let capturedMap: {longitude: number; latitude: number; course: number; zoomSpeed: number; annotations: HTMLCanvasElement | null} | undefined;
+      let capturedMap: {longitude: number; latitude: number; course: number; zoom: number; annotations: HTMLCanvasElement | null} | undefined;
       let annotationSnapshot: HTMLCanvasElement | undefined;
       let lastProgress = -Infinity;
       let sampleBytes: number | undefined;
@@ -817,16 +811,15 @@ function OverlayExport({dataset, movementDataset, range, apiKey, mapLanguage, sc
             frameIndex = work.frame;
             const started = performance.now();
             const {speed, covered, course, mapSpeed} = await frameMetrics(work.frame);
-            const value = sample(exportDataset, work.timestamp, speed, mapSpeed);
+            const showMap = settings.showMap && covered;
+            const value = sample(exportDataset, work.timestamp, speed, mapSpeed,
+              showMap ? course : 0, showMap ? headingAt(work.timestamp) : null);
             let navigation = null, annotations = null;
-            if (settings.showMap && covered) {
-              value.course = course;
-              value.bearing = headingAt(work.timestamp) ?? value.course;
+            if (showMap) {
               const map = navigationMapRef.current;
               if (!map) throw new Error("地图尚未就绪。");
-              const zoomSpeed = Math.min(value.mapSpeed, 140);
               const sameView = capturedMap?.longitude === value.longitude && capturedMap.latitude === value.latitude
-                && capturedMap.course === value.course && capturedMap.zoomSpeed === zoomSpeed;
+                && capturedMap.course === value.course && capturedMap.zoom === value.zoom;
               updateNavigationMap(exportDataset, work.timestamp, value, true, !sameView);
               if (sameView && capturedMap) {
                 annotations = capturedMap.annotations;
@@ -849,7 +842,7 @@ function OverlayExport({dataset, movementDataset, range, apiKey, mapLanguage, sc
                   snapshotContext.drawImage(annotations, 0, 0);
                   annotations = snapshot;
                 }
-                capturedMap = {longitude: value.longitude, latitude: value.latitude, course: value.course, zoomSpeed, annotations};
+                capturedMap = {longitude: value.longitude, latitude: value.latitude, course: value.course, zoom: value.zoom, annotations};
               }
               navigation = navigationCanvas(exportScene.current.visibility.trajectory);
             }

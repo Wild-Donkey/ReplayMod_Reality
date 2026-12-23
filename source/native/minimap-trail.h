@@ -5,6 +5,7 @@
 #include "core/map_rotation.h"
 #include "core/media_heading.h"
 #include "core/minimap_trail_geometry.h"
+#include "core/replay_frame.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -102,28 +103,12 @@ public:
         if (count || processed_count) stream.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
     }
 
-    TrailPoint position(double time) const {
-        if (timeline.empty()) throw std::runtime_error("Native map camera requires a trajectory");
-        const auto bound = std::lower_bound(timeline.begin(), timeline.end(), time,
-            [](const TrailPoint& point, double value) { return point.time < value; });
-        const auto right = std::min(bound, std::prev(timeline.end()));
-        const auto left = right == timeline.begin() ? right : std::prev(right);
-        return minimap_trail::interpolate(*left, *right, time);
-    }
-
-    std::array<double, 3> metrics(double time, const std::vector<double>& altitudes) const {
-        const double missing = std::numeric_limits<double>::quiet_NaN();
-        if (timeline.empty()) return {missing, missing, 0.};
-        if (timeline.size() == 1) return {altitudes.front(), missing, 0.};
-        const auto bound = std::lower_bound(timeline.begin(), timeline.end(), time,
-            [](const TrailPoint& point, double value) { return point.time < value; });
-        const auto right = std::clamp(bound - timeline.begin(), std::ptrdiff_t{1},
-            static_cast<std::ptrdiff_t>(timeline.size() - 1));
-        const auto& a = timeline[right - 1];
-        const auto& b = timeline[right];
-        const auto value = geography::sample_instruments(a.x, a.y, b.x, b.y, a.time, b.time,
-                                                         time, altitudes[right - 1], altitudes[right]);
-        return {value.altitude, value.grade, value.speed};
+    replay_frame::Frame frame(double time, const std::vector<double>* altitudes, double speed,
+                              double map_speed, double course, double heading) const {
+        return replay_frame::sample(timeline.size(), [this](std::size_t i) { return timeline[i].time; },
+            [this](std::size_t i) { return timeline[i]; },
+            [&](std::size_t i) { return altitudes ? (*altitudes)[i] : std::numeric_limits<double>::quiet_NaN(); },
+            time, speed, map_speed, course, heading);
     }
 
     double course(double time) {

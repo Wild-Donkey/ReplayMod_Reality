@@ -1,4 +1,4 @@
-import type { FilterSpecification, LineLayerSpecification, VectorSourceSpecification } from "maplibre-gl";
+import type { ExpressionSpecification, FilterSpecification, LineLayerSpecification, VectorSourceSpecification } from "maplibre-gl";
 import { TRANSIT_MAX_ZOOM, TRANSIT_MIN_ZOOM, TRANSIT_NETWORKS, TRANSIT_TILE_ORIGIN } from "./transitTiles";
 
 export const loomTransitSources = TRANSIT_NETWORKS.map(network => `urban-transit-${network}`);
@@ -14,8 +14,10 @@ export function loomTransitSource(index: number): VectorSourceSpecification {
   };
 }
 
+export const loomTransitMatchingColors: ExpressionSpecification = ["==", ["get", "color"], ["get", "line-color"]];
+
 export function loomTransitFilter(components: string[]): FilterSpecification {
-  return ["all", ["==", ["get", "color"], ["get", "line-color"]],
+  return ["all", loomTransitMatchingColors,
     ["in", ["to-string", ["get", "component"]], ["literal", components]]];
 }
 

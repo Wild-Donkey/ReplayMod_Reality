@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstddef>
+#include <iosfwd>
 #include <memory>
 #include <string>
 #include <vector>
@@ -29,5 +30,6 @@ struct LocationDataset {
 std::shared_ptr<LocationDataset> load_location_dataset(const std::string& footprint,
                                                        const std::string& photos);
 
+std::shared_ptr<LocationDataset> read_legacy_location_columns(std::istream& input);
 std::shared_ptr<LocationDataset> read_location_snapshot(const std::string& filename);
 bool write_location_snapshot(const std::string& filename, const LocationDataset& dataset);

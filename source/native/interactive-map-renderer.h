@@ -91,7 +91,7 @@ private:
             if (style.rfind("https://", 0) == 0) renderer->load_style_url(style);
             else renderer->load_style(style);
 
-            TransitSelector transit_selector;
+            TransitSelector transit_selector(style);
             TransitSelector::Filters applied_filters;
             LayerVisibility applied_basemap_visibility;
             terrain_meter::Meter terrain_meter(reuse_camera);
@@ -182,7 +182,7 @@ private:
                 if (transit_visible) {
                     if (!*transit_visible) select_transit = select_when_loaded = false;
                     const auto visibility = *transit_visible ? "\"visible\"" : "\"none\"";
-                    for (const auto* layer : {"urban-transit-native-entrances-labels", "urban-transit-current-casing",
+                    for (const auto* layer : {"urban-transit-native-entrances-labels", "urban-transit-native-entrances-feed", "urban-transit-current-casing",
                         "urban-transit-current-lines", "urban-transit-stations", "urban-transit-station-labels"})
                         renderer->set_layer_property(layer, "visibility", visibility);
                     for (const auto* source : loom_transit_sources) each_loom_layer(source, [&](const auto& layer) {
@@ -231,6 +231,10 @@ private:
                     }
                     if (filters.stations != applied_filters.stations) {
                         renderer->set_features("urban-transit-station-points", filters.stations);
+                        viewport_updated = true;
+                    }
+                    if (filters.entrances != applied_filters.entrances) {
+                        renderer->set_features("urban-transit-entrances", filters.entrances);
                         viewport_updated = true;
                     }
                     applied_filters = std::move(filters);

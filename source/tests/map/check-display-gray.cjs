@@ -4,7 +4,8 @@ const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm'),ts=r
 const root=path.resolve(__dirname,'../../apps/desktop/src/renderer/features/map');
 const compile=file=>ts.transpileModule(fs.readFileSync(path.join(root,file),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
 const hdrCode=ts.transpileModule(fs.readFileSync(path.resolve(root,'../../shared/hdr.ts'),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
-const exposure={exports:{}};vm.runInNewContext(compile('terrainExposure.ts'),{exports:exposure.exports});
+require('../load-typescript.cjs');
+const exposure={exports:require('../../apps/desktop/src/renderer/features/map/terrainExposure.ts')};
 const shaders={exports:{}};vm.runInNewContext(compile('terrainShaders.ts'),{exports:shaders.exports,require:()=>exposure.exports});
 if (!app.commandLine.hasSwitch('user-data-dir')) {
  app.setPath('userData',fs.mkdtempSync(path.join(os.tmpdir(), 'replay-gray-test-')));

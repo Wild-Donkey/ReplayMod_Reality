@@ -1,7 +1,7 @@
-const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm'),ts=require('typescript'),assert=require('node:assert/strict');
-const mod={exports:{}};
-vm.runInNewContext(ts.transpileModule(fs.readFileSync(path.resolve(__dirname,'../../apps/desktop/src/renderer/features/map/terrainExposure.ts'),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText,{exports:mod.exports});
-const {adaptExposure}=mod.exports;
+const assert = require('node:assert/strict');
+require('../load-typescript.cjs');
+const exposure = require('../../apps/desktop/src/renderer/features/map/terrainExposure.ts');
+const {adaptExposure}=exposure;
 const histogram=(height,count=576)=>{const data=new Uint32Array(256);data[Math.max(0,Math.min(255,Math.floor((height+12000)/22000*256)))]=count;return data;};
 let one=adaptExposure(-1,6,1000),many=-1;
 for(let i=0;i<100;i++)many=adaptExposure(many,6,10);
@@ -9,7 +9,7 @@ assert(Math.abs(one-many)<1e-12,'adaptation is independent of frame rate');
 assert(one>-1&&one<6,'adaptation never overshoots');
 assert.equal(adaptExposure(1,2,0),1);
 console.log('Terrain exposure adaptation passed: frame-rate invariance, no overshoot and zero elapsed time.');
-const {toneWindowFromHistogram,mappedTerrainLuminance,rangeFromMeter}=mod.exports;
+const {toneWindowFromHistogram,mappedTerrainLuminance,rangeFromMeter}=exposure;
 assert.equal(toneWindowFromHistogram(new Uint32Array(256)),null);
 const regional=histogram(4000);regional.fill(0);for(let h=4000;h<=5000;h+=10)regional[Math.floor((h+12000)/22000*256)]++;
 const window=toneWindowFromHistogram(regional);
@@ -47,7 +47,7 @@ assert(oceanMid>linear(.05)&&oceanMid<linear(.08),'8% is a soft highlight ceilin
 assert(mappedTerrainLuminance(-9100,-9200,-8800,2.67,true)<oceanMid,'ocean retains depth contrast');
 console.log('Ocean shoulder regression passed: visible midtones below the 8% ceiling.');
 
-const {materialToneWindow}=mod.exports;
+const {materialToneWindow}=exposure;
 const split=new Uint32Array(516);split.set(histogram(100,900));split[200]=1;
 split.set(histogram(-9000,10000),256);
 const independentLand=materialToneWindow(split),independentOcean=materialToneWindow(split,true);
@@ -61,12 +61,12 @@ console.log('Independent metering passed: land/ocean windows are invariant to th
 for(const headroom of [1,2.67,16]) {
  for(const height of [-100,0,4500]) {
   const floor=mappedTerrainLuminance(height,height,height+1000,headroom,false);
-  assert.equal(floor,mod.exports.LAND_MIN_LINEAR,'land P2 must hit the 10% gray anchor exactly');
+  assert.equal(floor,exposure.LAND_MIN_LINEAR,'land P2 must hit the 10% gray anchor exactly');
   assert.equal(mappedTerrainLuminance(height-100,height,height+1000,headroom,false),floor,'lower outliers retain the gray floor');
   assert(mappedTerrainLuminance(height+100,height,height+1000,headroom,false)>floor,'higher ground retains contrast');
  }
 }
 const flatLandWindow=materialToneWindow(meter);
 assert.equal(flatLandWindow[0],4500,'flat-land protection cannot lower the black anchor');
-assert.equal(mappedTerrainLuminance(4500,...flatLandWindow,2.67,false),mod.exports.LAND_MIN_LINEAR);
+assert.equal(mappedTerrainLuminance(4500,...flatLandWindow,2.67,false),exposure.LAND_MIN_LINEAR);
 console.log('Land black-point anchor passed: P2 reaches 10% gray, including flat terrain; higher terrain preserves contrast.');

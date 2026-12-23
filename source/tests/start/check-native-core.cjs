@@ -14,10 +14,10 @@ const { NativeTimelineMetrics } = require('../../apps/desktop/src/main/nativeTim
 const { NativeDatasets, encodeFlightGroundSnapshot } = require('../../apps/desktop/src/main/nativeDatasets.ts');
 const { detectNativeFlights } = require('../../apps/desktop/src/main/nativeFlightDetection.ts');
 const { unpackFlightSummary } = require('../../apps/desktop/src/shared/flightDetection.ts');
-const { restorePointColumns } = require('../../apps/desktop/src/main/restorePointColumns.ts');
 const { fitNativeTrajectory } = require('../../apps/desktop/src/main/nativeTrajectoryFit.ts');
 const { NativeFootprintLod } = require('../../apps/desktop/src/main/nativeFootprintLod.ts');
 const { FootprintLodQueue } = require('../../apps/desktop/src/renderer/features/map/FootprintLodQueue.ts');
+const { excludeFootprintIntervals } = require('../../apps/desktop/src/renderer/shared/geography.ts');
 const { packMotionGpsResult, unpackMotionGpsResult } = require('../../apps/desktop/src/shared/motionGpsWire.ts');
 
 function checkMissingCompiler() {
@@ -57,10 +57,22 @@ async function checkCsv(service) {
   assert(mixed.timelineTimestamps.every((time, i, times) => i === 0 || time >= times[i - 1]));
 
   const oldTimes = Array.from(footprint.footprintTimestamps);
-  const restored = restorePointColumns({ ...footprint, footprintTimestamps: oldTimes, timelineTimestamps: oldTimes });
+  const restored = await service.restoreLegacySnapshot({ ...footprint, footprintTimestamps: oldTimes, timelineTimestamps: oldTimes });
   assert(restored.timelineTimestamps instanceof Float64Array);
   assert.strictEqual(restored.timelineTimestamps, restored.footprintTimestamps);
-  assert.deepEqual(restored, footprint);
+  assert.deepEqual({...restored, nativeDatasetId: footprint.nativeDatasetId}, footprint);
+  await service.release(restored.nativeDatasetId);
+
+  const restoredMixed = await service.restoreLegacySnapshot({
+    ...mixed, footprintCoordinates: Array.from(mixed.footprintCoordinates), photoTimestamps: Array.from(mixed.photoTimestamps),
+  });
+  assert.deepEqual({...restoredMixed, nativeDatasetId: mixed.nativeDatasetId}, mixed, 'Legacy mixed archives preserve timeline order and altitude');
+  const pixels = await service.timeline(restoredMixed.nativeDatasetId, {
+    operation: 'photoPixels', start: mixed.timeBounds[0], end: mixed.timeBounds[1], count: 1,
+  });
+  assert.deepEqual(Array.from(pixels), [mixed.photoPointCount], 'A restored archive is directly queryable by its native handle');
+  await assert.rejects(service.restoreLegacySnapshot({...mixed, timelineAltitudes: []}), /列长度无效/);
+  await service.release(restoredMixed.nativeDatasetId);
   await service.release(mixed.nativeDatasetId);
   await service.release(footprint.nativeDatasetId);
 }
@@ -294,6 +306,18 @@ async function checkDatasetService(executable) {
       uploaded.close();
     }
 
+    const overlaps = [[(start + 5) * 1000, (start + 8) * 1000], [(start + 3) * 1000, (start + 6) * 1000],
+      [(start + 4) * 1000, (start + 4) * 1000]];
+    const webColumns = excludeFootprintIntervals(source.footprintCoordinates, source.footprintTimestamps, overlaps);
+    const webLod = new NativeFootprintLod(executable, webColumns);
+    try {
+      const resident = await service.footprint(id, pathView, overlaps);
+      assert.deepEqual(await webLod.evaluate(pathView), resident, 'The browser and resident dataset omit the same overlapping flight intervals');
+      assert.equal(resident.paths[0].length, 15);
+    } finally {
+      webLod.close();
+    }
+
     const dateline = new NativeFootprintLod(executable, {
       coordinates: Float64Array.of(179.9, 0, -179.9, 4, -179.7, 0, 0, 0, 1, 0),
       timestamps: Float64Array.of(0, 1000, 2000, 303000, 304000),
@@ -322,6 +346,23 @@ async function checkDatasetService(executable) {
     assert.equal(exportSlice.timelineTimestamps.at(-1), (start + 5) * 1000);
     assert.deepEqual(exportSlice.footprintTimestamps, source.footprintTimestamps.slice(3, 6));
     assert.deepEqual(exportSlice.processedMotion.timeBounds, [(start + 3) * 1000, (start + 7) * 1000]);
+    const course = await service.courseTrack(motion.nativeDatasetId, (start + 4) * 1000, (start + 5) * 1000);
+    assert.equal(course.timelineTimestamps[0], source.timelineTimestamps[0], 'Course needs positions before the render slice');
+    assert.equal(course.timelineTimestamps.at(-1), (start + 5) * 1000);
+    assert.deepEqual(course.processedMotion.footprintTimestamps, source.footprintTimestamps.slice(0, 6));
+    assert.deepEqual(course.processedMotion.timeBounds, source.timeBounds);
+    const tracks = await service.exportTracks(motion.nativeDatasetId, (start + 4) * 1000, (start + 5) * 1000, true);
+    assert.deepEqual(tracks.movement, course, 'The shared map export preparation uses the same course history');
+    assert.equal(tracks.trajectory.timelineTimestamps[0], source.timelineTimestamps[0]);
+    assert.equal((await service.exportTracks(motion.nativeDatasetId, (start + 4) * 1000, (start + 5) * 1000, false)).movement, undefined);
+    const fullHeading = await service.headingTrack(motion.nativeDatasetId, (start + 4) * 1000, (start + 5) * 1000, start * 1000, {
+      times: Float64Array.from({length: 20}, (_, index) => 500 + index * 1000),
+      headings: new Float64Array(20).fill(80),
+    });
+    assert.deepEqual(Array.from(fullHeading.times), [3500, 4500, 5500]);
+    assert.equal(fullHeading.anchors.length, 1);
+    assert.equal(fullHeading.anchors[0].time, 10_000, 'The anchor uses the whole recording, even for a one-second export');
+    assert.ok(Math.abs(fullHeading.anchors[0].offset - 10) < .001);
     const coverage = await service.timeline(motion.nativeDatasetId, {
       operation:'coverage', start:0, end:0,count:1,times:Float64Array.of((start + 5) * 1000),
     });

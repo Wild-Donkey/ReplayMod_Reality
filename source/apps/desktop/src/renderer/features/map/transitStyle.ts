@@ -4,7 +4,7 @@ import { transitStationPoints, type TransitFeature } from "./transitStations";
 import { addCurrentTransit } from "./currentTransit";
 import { networkHull, networkFillsViewport, type NetworkPoint } from "../../shared/geography";
 import { addTransitEntranceLayers } from "./transitEntrances";
-import { loomTransitFilter, loomTransitLineLayers, loomTransitSource, loomTransitSources } from "../../../shared/loomTransitStyle";
+import { loomTransitFilter, loomTransitLineLayers, loomTransitMatchingColors, loomTransitSource, loomTransitSources } from "../../../shared/loomTransitStyle";
 
 export function addUrbanTransitLayers(map: MapLibreMap, apiKey?: string) {
   const symbols = map.getStyle().layers.filter(layer => layer.type === "symbol");
@@ -31,9 +31,9 @@ export function addUrbanTransitLayers(map: MapLibreMap, apiKey?: string) {
       boundaries.set(source, networks);
       if (collect) {
         const additions = new Map<string, NetworkPoint[]>();
-        for (const feature of map.querySourceFeatures(source, {sourceLayer: "lines"})) {
+        for (const feature of map.querySourceFeatures(source, {sourceLayer: "lines", filter: loomTransitMatchingColors})) {
           const component = String(feature.properties.component ?? "");
-          if (!component || feature.properties.color !== feature.properties["line-color"]) continue;
+          if (!component) continue;
           const geometry = feature.geometry;
           const coordinates = geometry.type === "LineString" ? geometry.coordinates
             : geometry.type === "MultiLineString" ? geometry.coordinates.flat() : [];
@@ -78,16 +78,7 @@ export function addUrbanTransitLayers(map: MapLibreMap, apiKey?: string) {
         }
       }
     }
-    const points = transitStationPoints(stations, lines);
-    if (current?.available()) {
-      const fresh = current.stations().features;
-      points.features = points.features.filter(feature => !fresh.some(replacement =>
-        replacement.properties.name === feature.properties.name && Math.hypot(
-          (replacement.geometry.coordinates[0] - feature.geometry.coordinates[0]) * Math.cos(feature.geometry.coordinates[1] * Math.PI / 180),
-          replacement.geometry.coordinates[1] - feature.geometry.coordinates[1],
-        ) * 111320 < 150));
-      points.features.push(...fresh);
-    }
+    const points = transitStationPoints({stations, lines}, current?.available() && current.visible() ? current.stationInput() : undefined);
     const next = JSON.stringify(points);
     if (next === signature) return;
     signature = next;

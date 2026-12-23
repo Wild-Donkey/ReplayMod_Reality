@@ -1,9 +1,9 @@
-export const METER_BINS = 256;
+import {terrainExposureSettings, terrainLuminance, terrainToneWindow} from "../../shared/geography";
+
+export const [METER_BINS, METER_MIN, METER_MAX, TERRAIN_EXPOSURE_STOPS, LAND_MIN_LINEAR, OCEAN_MAX_LINEAR] = terrainExposureSettings;
 export const METER_RANGE_OFFSET = METER_BINS*2;
 export const METER_TONE_OFFSET = METER_RANGE_OFFSET+4;
 export const METER_BYTES = (METER_TONE_OFFSET+2)*4;
-export const METER_MIN = -12000;
-export const METER_MAX = 10000;
 export function adaptExposure(current: number, target: number, elapsedMs: number) {
   return current + (target - current) * (1 - Math.exp(-Math.max(0, elapsedMs) / 450));
 }
@@ -18,67 +18,33 @@ export interface TerrainAppearance {
   oceanWhite: number;
 }
 export function toneWindowFromHistogram(histogram: Uint32Array, anchorLow = false): readonly [number,number] | null {
-  const bins = histogram.subarray(0,METER_BINS);
-  const total = bins.reduce((sum,count) => sum+count,0);
-  if (!total) return null;
-  const percentile = (fraction:number) => {
-    let sum = 0;
-    for (let i=0;i<bins.length;i++) {
-      sum += bins[i];
-      if (sum >= total*fraction) return METER_MIN+(i+.5)/METER_BINS*(METER_MAX-METER_MIN);
-    }
-    return METER_MAX;
-  };
-  const land = rangeFromMeter(histogram), depth = rangeFromMeter(histogram,true);
-  const minimum = Math.min(land?.[0] ?? Infinity,depth ? -depth[1] : Infinity);
-  const maximum = Math.max(land?.[1] ?? -Infinity,depth ? -depth[0] : -Infinity);
-  const low = Math.max(minimum === Infinity ? METER_MIN : minimum,percentile(.02));
-  const high = Math.min(maximum === -Infinity ? METER_MAX : maximum,percentile(.999));
-  const actualLow = Math.min(low,high), actualHigh = Math.max(low,high);
-  // Do not amplify tiny DEM noise into black/white on nearly flat ground.
-  const span = Math.max(400, actualHigh-actualLow);
-  const center = Number.isFinite(minimum) && Number.isFinite(maximum) && maximum-minimum < 400 ? (minimum+maximum)/2 : (actualLow+actualHigh)/2;
-  if (anchorLow) {
-    // Expand only the white side: a flat-ground guard must not move the
-    // visible low ground away from its 10% gray anchor.
-    const black = Number.isFinite(minimum) && maximum-minimum < 400 ? minimum : actualLow;
-    return [black,Math.max(black+400,actualHigh)];
-  }
-  return [center-span/2,center+span/2];
-}
-export function rangeFromMeter(meter: Uint32Array, ocean=false): TerrainRange | null {
-  const offset = METER_RANGE_OFFSET+(ocean?2:0);
-  if (!meter[offset+1]) return null;
-  const value = (bits:number) => new Float32Array(new Uint32Array([bits]).buffer)[0];
-  return [20000-value(meter[offset]),value(meter[offset+1])-(ocean?1:20000)];
-}
-// Bounds are sRGB 10% and 8%, converted to linear light and rounded inward
-// to representable float16 values so final storage cannot cross the limits.
-// Darken the terrain by one photographic stop before the output shoulder.
-export const TERRAIN_EXPOSURE_STOPS = -1;
-// Include final float16 sRGB encoding in the inward rounding.
-export const LAND_MIN_LINEAR = 0.01003265380859375;
-export const OCEAN_MAX_LINEAR = 0.007190704345703125;
-export function mappedTerrainLuminance(height: number, black: number, white: number, headroom: number, ocean = height < 0) {
-  const limit = Math.max(1,headroom);
-  const t = .25 + .5*(height-black)/Math.max(1,white-black);
-  const radiance = Math.exp(Math.log(.01)+(Math.log(-limit*Math.log(.04))-Math.log(.01))*t)*2**TERRAIN_EXPOSURE_STOPS;
-  const normalized = 1-Math.exp(-radiance/limit);
-  const luminance = limit*normalized;
-  if (ocean) return OCEAN_MAX_LINEAR*luminance/(OCEAN_MAX_LINEAR+luminance);
-  const anchorRadiance = Math.exp(Math.log(.01)+(Math.log(-limit*Math.log(.04))-Math.log(.01))*.25)*2**TERRAIN_EXPOSURE_STOPS;
-  const anchored = 1-Math.exp(-Math.max(0,radiance-anchorRadiance)/limit);
-  return LAND_MIN_LINEAR+(limit-LAND_MIN_LINEAR)*anchored;
+  const land = rangeFromMeter(histogram), depth = rangeFromMeter(histogram, true);
+  const minimum = Math.min(land?.[0] ?? Infinity, depth ? -depth[1] : Infinity);
+  const maximum = Math.max(land?.[1] ?? -Infinity, depth ? -depth[0] : -Infinity);
+  return terrainToneWindow(histogram, minimum, maximum, anchorLow);
 }
 
-export function materialToneWindow(meter: Uint32Array, ocean=false) {
-  const isolated = new Uint32Array(METER_TONE_OFFSET+2);
+function readRange(meter: Uint32Array, offset: number, ocean: boolean): TerrainRange | null {
+  if (!meter[offset + 1]) return null;
+  const values = new Float32Array(meter.buffer, meter.byteOffset + offset * 4, 2);
+  return [20_000 - values[0], values[1] - (ocean ? 1 : 20_000)];
+}
+
+export function rangeFromMeter(meter: Uint32Array, ocean = false): TerrainRange | null {
+  return readRange(meter, METER_RANGE_OFFSET + (ocean ? 2 : 0), ocean);
+}
+
+export function mappedTerrainLuminance(height: number, black: number, white: number, headroom: number, ocean = height < 0) {
+  return terrainLuminance(height, black, white, headroom, Number(ocean));
+}
+
+export function materialToneWindow(meter: Uint32Array, ocean = false) {
   const start = ocean ? METER_BINS : 0;
-  isolated.set(meter.subarray(start,start+METER_BINS));
-  const offset = METER_RANGE_OFFSET+(ocean?2:0);
+  const offset = METER_RANGE_OFFSET + (ocean ? 2 : 0);
   // Land exposure uses the effective surface (terrain + exaggerated vector
   // buildings), while the public elevation range remains terrain-only.
-  const toneOffset=!ocean&&meter[METER_TONE_OFFSET+1]?METER_TONE_OFFSET:offset;
-  isolated[offset] = meter[toneOffset]; isolated[offset+1] = meter[toneOffset+1];
-  return toneWindowFromHistogram(isolated,!ocean);
+  const toneOffset = !ocean && meter[METER_TONE_OFFSET + 1] ? METER_TONE_OFFSET : offset;
+  const range = readRange(meter, toneOffset, ocean);
+  const [low, high] = range ? ocean ? [-range[1], -range[0]] : range : [Infinity, -Infinity];
+  return terrainToneWindow(meter.subarray(start, start + METER_BINS), low, high, !ocean);
 }

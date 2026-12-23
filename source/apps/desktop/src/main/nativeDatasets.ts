@@ -4,10 +4,11 @@ import type { NativeMotionDisplay } from "../shared/trajectoryColumns";
 import type { PointDataset } from "../../../../packages/data/src";
 import { decodeFootprintPaths, footprintLodModes, type FootprintLodResult, type FootprintLodView } from "../shared/footprintLod";
 import { frameMetricStride, timelineMetricOperations, timelineQueryTimes, type TimelineMetricQuery } from "../shared/timelineMetrics";
+import type { NativeHeadingTrack, NativeTrailInput } from "../shared/gpuOverlay";
 import { NativeBinarySession } from "./nativeBinarySession";
 
 const MAX_FRAME_BYTES = 256 * 1024 * 1024;
-enum Operation { Import, Timeline, Footprint, Select, Release, Fit, Cancel, Ping = 10, GroundBegin, GroundPlan, GroundTile, GroundCheckpoint, GroundFlights, ExportSlice, FitExport }
+enum Operation { Import, Timeline, Footprint, Select, Release, Fit, Cancel, Ping = 10, GroundBegin, GroundPlan, GroundTile, GroundCheckpoint, GroundFlights, ExportSlice, FitExport, CourseTrack, HeadingTrack, RestoreLegacy }
 
 interface Pending {
   resolve: (payload: Buffer) => void;
@@ -44,6 +45,25 @@ export class NativeDatasets {
     if (filename.includes("\0") || photoFilename?.includes("\0") || snapshot.includes("\0")) throw new Error("Invalid CSV source");
     const nativeDatasetId = ++this.datasetId;
     const buffer = await this.request(Operation.Import, nativeDatasetId, [Buffer.from(filename + "\0" + (photoFilename ?? "") + "\0" + snapshot + "\0")]);
+    return this.displayDataset(buffer, nativeDatasetId,
+      sourceName ?? (photoFilename ? `${path.basename(filename)} + ${path.basename(photoFilename)}` : path.basename(filename)));
+  }
+
+  async restoreLegacySnapshot(dataset: PointDataset): Promise<PointDataset> {
+    const {footprintTimestamps, footprintCoordinates, photoTimestamps, photoCoordinates, timelineAltitudes} = dataset;
+    const ground = footprintTimestamps.length, photos = photoTimestamps.length;
+    if (footprintCoordinates.length !== ground * 2 || photoCoordinates.length !== photos * 2 ||
+        timelineAltitudes.length !== ground + photos) throw new Error("旧版位置快照的列长度无效。");
+    const column = (values: readonly number[] | Float64Array) => values instanceof Float64Array ? values : Float64Array.from(values);
+    const id = ++this.datasetId;
+    const buffer = await this.request(Operation.RestoreLegacy, id, [
+      Float64Array.of(ground, photos, dataset.skippedRowCount, ...dataset.bounds, ...dataset.timeBounds),
+      column(footprintTimestamps), column(footprintCoordinates), column(photoTimestamps), column(photoCoordinates), column(timelineAltitudes),
+    ]);
+    return this.displayDataset(buffer, id, dataset.sourceName);
+  }
+
+  private displayDataset(buffer: Buffer, nativeDatasetId: number, sourceName: string): PointDataset {
     const values = this.columns(buffer, 9);
     const [footprintPointCount, photoPointCount, skippedRowCount, west, south, east, north, start, end] = values;
     const pointCount = footprintPointCount + photoPointCount;
@@ -64,7 +84,7 @@ export class NativeDatasets {
     const timelineCoordinates = mixed ? take(pointCount * 2) : footprintPointCount ? footprintCoordinates : photoCoordinates;
     return {
       nativeDatasetId,
-      sourceName: sourceName ?? (photoFilename ? `${path.basename(filename)} + ${path.basename(photoFilename)}` : path.basename(filename)),
+      sourceName,
       footprintTimestamps, footprintCoordinates, photoTimestamps, photoCoordinates, timelineTimestamps, timelineCoordinates,
       timelineAltitudes: take(pointCount), footprintPointCount, photoPointCount, pointCount, skippedRowCount,
       bounds: [west, south, east, north], timeBounds: [start, end],
@@ -77,6 +97,14 @@ export class NativeDatasets {
       throw new Error("Invalid native trajectory range");
     }
     return [values[0], values[1]];
+  }
+
+  async exportTracks(id: number, start: number, end: number, showMap: boolean, signal?: AbortSignal) {
+    const [trajectory, movement] = await Promise.all([
+      this.exportSlice(id, start - 61_000, end + 4_000, signal),
+      showMap ? this.courseTrack(id, start, end, signal) : undefined,
+    ]);
+    return {trajectory, movement};
   }
 
   async exportSlice(id: number, start: number, end: number, signal?: AbortSignal): Promise<PointDataset> {
@@ -100,6 +128,35 @@ export class NativeDatasets {
       footprintTimestamps, footprintCoordinates, processedMotion, footprintPointCount: gpsCount, pointCount: timelineCount,
       photoPointCount: 0, skippedRowCount: 0, photoTimestamps: [], photoCoordinates: [],
       bounds: [west, south, east, north], timeBounds: [first, last]};
+  }
+
+  async courseTrack(id: number, start: number, end: number, signal?: AbortSignal): Promise<NativeTrailInput> {
+    const values = this.columns(await this.request(Operation.CourseTrack, id, [Float64Array.of(start, end)], signal), 4);
+    const [positionCount, coverageCount, first, last] = values;
+    if (![positionCount, coverageCount].every(count => Number.isSafeInteger(count) && count >= 0) ||
+        values.length !== 4 + positionCount * 3 + coverageCount) {
+      throw new Error("Invalid native export course columns");
+    }
+    return {
+      timelineTimestamps: values.subarray(4, 4 + positionCount),
+      timelineCoordinates: values.subarray(4 + positionCount, 4 + positionCount * 3),
+      processedMotion: {footprintTimestamps: values.subarray(4 + positionCount * 3), footprintCoordinates: [], timeBounds: [first, last]},
+    };
+  }
+
+  async headingTrack(id: number, start: number, end: number, mediaStart: number,
+    columns: Pick<NativeHeadingTrack, "times" | "headings">, signal?: AbortSignal): Promise<NativeHeadingTrack | undefined> {
+    const {times, headings} = columns;
+    if (!times.length) return undefined;
+    if (times.length !== headings.length) throw new Error("Invalid heading source columns");
+    const values = this.columns(await this.request(Operation.HeadingTrack, id,
+      [Float64Array.of(start, end, mediaStart, times.length), times, headings], signal), 2);
+    const [sampleCount, anchorCount] = values;
+    if (![sampleCount, anchorCount].every(count => Number.isSafeInteger(count) && count >= 0) ||
+        values.length !== 2 + (sampleCount + anchorCount) * 2) throw new Error("Invalid native export heading columns");
+    const anchorsOffset = 2 + sampleCount * 2;
+    return {start: mediaStart, times: values.subarray(2, 2 + sampleCount), headings: values.subarray(2 + sampleCount, anchorsOffset),
+      anchors: Array.from({length: anchorCount}, (_, i) => ({time: values[anchorsOffset + i * 2], offset: values[anchorsOffset + i * 2 + 1]}))};
   }
 
   async timeline(id: number, query: TimelineMetricQuery) {

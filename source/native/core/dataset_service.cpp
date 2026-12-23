@@ -1,7 +1,9 @@
 #include "dataset_service.h"
 #include "binary_columns.h"
 #include "trajectory_range.h"
+#include "media_heading.h"
 #include "footprint_lod.h"
+#include "footprint_ranges.h"
 #include "flight_detection.h"
 #include "flight_ground.h"
 #include "location_dataset.h"
@@ -35,7 +37,7 @@ namespace {
 using Id = std::uint64_t;
 constexpr double max_id = 9'007'199'254'740'991.;
 constexpr double max_frame = 256 * 1024 * 1024;
-enum Command { open_csv, timeline, footprint, select_trajectory, release, fit, cancel, ping = 10, ground_begin, ground_plan, ground_tile, ground_checkpoint, ground_flights, export_slice, fit_export };
+enum Command { open_csv, timeline, footprint, select_trajectory, release, fit, cancel, ping = 10, ground_begin, ground_plan, ground_tile, ground_checkpoint, ground_flights, export_slice, fit_export, course_track, heading_track, restore_legacy };
 
 using binary_columns::read;
 using binary_columns::write;
@@ -93,6 +95,69 @@ bool write_export_slice(const Dataset& dataset, std::istream& input, std::ostrea
     write_columns(timeline, timeline_range, true);
     write_columns(original.footprint, gps_range, false);
     if (dataset.derived) write_columns(dataset.derived->processed, processed_range, false);
+    return bool(output);
+}
+
+bool write_course_track(const Dataset& dataset, std::istream& input, std::ostream& output) {
+    std::array<double, 2> times;
+    if (!read(input, times) || !std::isfinite(times[0]) || !std::isfinite(times[1]) || times[1] < times[0] ||
+        input.peek() != std::char_traits<char>::eof()) return false;
+    constexpr std::size_t track_limit = 2'000'000;
+    const auto& original = *dataset.source;
+    const auto& positions = dataset.derived ? dataset.derived->timeline : original.timeline();
+    const auto& fixes = original.footprint;
+    const auto bound = [](const auto& stamps, double time) {
+        return static_cast<std::size_t>(std::lower_bound(stamps.begin(), stamps.end(), time) - stamps.begin());
+    };
+    const auto preceding = [](std::size_t index) { return index > 0 ? index - 1 : 0; };
+    const auto following = [](std::size_t index, std::size_t size) { return std::min(index + 1, size); };
+    // Keep the prefix for arrival direction when an export begins during a stop.
+    const auto end = following(bound(positions.timestamps, times[1]), positions.timestamps.size());
+    const auto begin = end - std::min(end, track_limit);
+    const auto coverage_end = following(bound(fixes.timestamps, end ? positions.timestamps[end - 1] : times[1]), fixes.timestamps.size());
+    const auto coverage_begin = std::max(coverage_end - std::min(coverage_end, track_limit),
+        preceding(bound(fixes.timestamps, end ? positions.timestamps[begin] : times[1])));
+    write(output, std::array<double, 4>{double(end - begin), double(coverage_end - coverage_begin),
+        original.time_bounds[0], original.time_bounds[1]});
+    const auto write_column = [&](const auto& column, std::size_t first, std::size_t last) {
+        if (last > first)
+            output.write(reinterpret_cast<const char*>(column.data() + first), (last - first) * sizeof(double));
+    };
+    write_column(positions.timestamps, begin, end);
+    write_column(positions.coordinates, begin * 2, end * 2);
+    write_column(fixes.timestamps, coverage_begin, coverage_end);
+    return bool(output);
+}
+
+bool write_heading_track(const LocationColumns& raw, std::istream& input, std::ostream& output) {
+    std::array<double, 4> header;
+    if (!read(input, header)) return false;
+    const auto [start, end, media_start, samples] = header;
+    if (!std::isfinite(start) || !std::isfinite(end) || !std::isfinite(media_start) ||
+        start > end || !valid_count(samples, max_frame / (2 * sizeof(double)))) return false;
+    const auto count = static_cast<std::size_t>(samples);
+    std::vector<double> times(count), headings(count);
+    if (!read(input, times) || !read(input, headings) || input.peek() != std::char_traits<char>::eof() ||
+        !std::all_of(times.begin(), times.end(), [](double value) { return std::isfinite(value); }) ||
+        !std::is_sorted(times.begin(), times.end())) return false;
+    std::vector<double> anchors(raw.timestamps.size() / 3 * 2);
+    const auto anchor_count = media_heading::anchors(raw.timestamps.data(), raw.coordinates.data(),
+        raw.timestamps.size(), times.data(), headings.data(), count, media_start, anchors.data());
+
+    // Calibrate over the full recording. Slice only what the encoder needs,
+    // including the neighboring calibration anchors on either side.
+    const auto [first, last] = trajectory_range::with_neighbors(count, start - media_start - 250., end - media_start + 250.,
+        [&](std::size_t i) { return times[i]; });
+    const auto [anchor_first, anchor_last] = trajectory_range::with_neighbors(anchor_count, start - media_start, end - media_start,
+        [&](std::size_t i) { return anchors[2 * i]; });
+    if (last - first > 2'000'000) return false;
+    write(output, std::array<double, 2>{double(last - first), double(anchor_last - anchor_first)});
+    if (last > first) {
+        output.write(reinterpret_cast<const char*>(times.data() + first), (last - first) * sizeof(double));
+        output.write(reinterpret_cast<const char*>(headings.data() + first), (last - first) * sizeof(double));
+    }
+    if (anchor_last > anchor_first)
+        output.write(reinterpret_cast<const char*>(anchors.data() + 2 * anchor_first), (anchor_last - anchor_first) * 2 * sizeof(double));
     return bool(output);
 }
 
@@ -182,8 +247,11 @@ public:
             std::lock_guard<std::mutex> lock(jobs_mutex);
             jobs.emplace(request.id, request.cancelled);
         }
-        const auto worker_id = command == export_slice ? export_slice : command == fit || command == fit_export ? select_trajectory :
-            command >= ground_begin ? ground_flights : command;
+        auto worker_id = command;
+        if (command == restore_legacy) worker_id = open_csv;
+        else if (command == course_track || command == heading_track) worker_id = export_slice;
+        else if (command == fit || command == fit_export) worker_id = select_trajectory;
+        else if (command >= ground_begin && command < export_slice) worker_id = ground_flights;
         auto& worker = workers[worker_id];
         if (!worker) worker = std::make_unique<Worker>([this](Request current) { run(std::move(current)); });
         // The shared trajectory worker handles selection and fitting in the order requested.
@@ -215,16 +283,22 @@ private:
     const char* execute(const Request& request, std::istream& input, std::ostream& output) {
         const auto command = request.command;
         const auto id = request.dataset;
-        if (command == open_csv) {
-            std::string main_path, photo_path, snapshot;
-            if (!std::getline(input, main_path, '\0') || !std::getline(input, photo_path, '\0') ||
-                !std::getline(input, snapshot, '\0') || input.peek() != std::char_traits<char>::eof()) return "Invalid CSV source";
-            auto loaded = read_location_snapshot(snapshot);
-            if (!loaded && !main_path.empty()) {
-                loaded = load_location_dataset(main_path, photo_path);
-                if (loaded) write_location_snapshot(snapshot, *loaded);
+        if (command == open_csv || command == restore_legacy) {
+            std::shared_ptr<LocationDataset> loaded;
+            if (command == restore_legacy) {
+                loaded = read_legacy_location_columns(input);
+                if (!loaded) return "无法读取旧版位置快照。";
+            } else {
+                std::string main_path, photo_path, snapshot;
+                if (!std::getline(input, main_path, '\0') || !std::getline(input, photo_path, '\0') ||
+                    !std::getline(input, snapshot, '\0') || input.peek() != std::char_traits<char>::eof()) return "Invalid CSV source";
+                loaded = read_location_snapshot(snapshot);
+                if (!loaded && !main_path.empty()) {
+                    loaded = load_location_dataset(main_path, photo_path);
+                    if (loaded) write_location_snapshot(snapshot, *loaded);
+                }
+                if (!loaded) return "无法读取位置 CSV 或原生快照。";
             }
-            if (!loaded) return "无法读取位置 CSV 或原生快照。";
             {
                 std::lock_guard<std::mutex> lock(datasets_mutex);
                 datasets[id] = std::make_shared<Dataset>(Dataset{loaded, nullptr, nullptr, {}, std::make_shared<RawTimelineCache>()});
@@ -236,6 +310,8 @@ private:
         if (!source) return "Native dataset is closed";
         const auto& raw = source->source->footprint;
         if (command == export_slice) return write_export_slice(*source, input, output) ? nullptr : "Invalid export trajectory range";
+        if (command == course_track) return write_course_track(*source, input, output) ? nullptr : "Invalid export course range";
+        if (command == heading_track) return write_heading_track(raw, input, output) ? nullptr : "Invalid export heading track";
         if (command == fit || command == fit_export) return fit_dataset(request, *source, input, output);
         if (command == timeline) {
             // The timeline thread owns both the raw speed index and the derived views.
@@ -254,7 +330,7 @@ private:
             std::array<double, 8> query;
             std::array<double, 1> count;
             if (!read(input, query) || !read(input, count) || !valid_count(count[0], 100'000)) return "Invalid footprint viewport";
-            std::vector<std::array<double, 2>> excluded(static_cast<std::size_t>(count[0]));
+            std::vector<footprint_ranges::Interval> excluded(static_cast<std::size_t>(count[0]));
             for (auto& range : excluded) {
                 if (!read(input, range) || !std::isfinite(range[0]) || !std::isfinite(range[1]) ||
                     range[1] < range[0]) return "Invalid footprint interval";
@@ -265,22 +341,17 @@ private:
             const auto* columns = &raw;
             if (!excluded.empty()) {
                 if (excluded != source->footprint_exclusions) {
-                    const auto original = excluded;
-                    std::sort(excluded.begin(), excluded.end());
                     LocationColumns filtered;
                     filtered.timestamps.reserve(raw.timestamps.size());
                     filtered.coordinates.reserve(raw.coordinates.size());
-                    auto interval = excluded.begin();
-                    for (std::size_t i = 0; i < raw.timestamps.size(); ++i) {
-                        const auto time = raw.timestamps[i];
-                        while (interval != excluded.end() && time > (*interval)[1]) ++interval;
-                        if (interval != excluded.end() && time >= (*interval)[0] && time <= (*interval)[1]) continue;
-                        filtered.timestamps.push_back(time);
-                        filtered.coordinates.push_back(raw.coordinates[2 * i]);
-                        filtered.coordinates.push_back(raw.coordinates[2 * i + 1]);
-                    }
+                    footprint_ranges::retained(raw.timestamps.size(), [&](std::size_t i) { return raw.timestamps[i]; },
+                        excluded, [&](std::size_t first, std::size_t last) {
+                            filtered.timestamps.insert(filtered.timestamps.end(), raw.timestamps.begin() + first, raw.timestamps.begin() + last);
+                            filtered.coordinates.insert(filtered.coordinates.end(),
+                                raw.coordinates.begin() + first * 2, raw.coordinates.begin() + last * 2);
+                        });
                     source->filtered_footprint = std::move(filtered);
-                    source->footprint_exclusions = original;
+                    source->footprint_exclusions = std::move(excluded);
                 }
                 columns = &source->filtered_footprint;
             }
@@ -406,7 +477,7 @@ int serve_datasets() {
     std::array<double, 4> header;
     while (read(std::cin, header)) {
         const auto [request, command, dataset, size] = header;
-        if (request < 1 || !valid_count(request, max_id) || !valid_count(command, fit_export) ||
+        if (request < 1 || !valid_count(request, max_id) || !valid_count(command, restore_legacy) ||
             dataset < 1 || !valid_count(dataset, max_id) || !valid_count(size, max_frame)) return 2;
         std::string bytes(static_cast<std::size_t>(size), '\0');
         if (!read(std::cin, bytes)) return 2;

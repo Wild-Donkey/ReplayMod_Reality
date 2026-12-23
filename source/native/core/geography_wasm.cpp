@@ -1,11 +1,61 @@
 #include "geography.h"
 #include "footprint_geometry.h"
+#include "footprint_ranges.h"
 #include "media_heading.h"
 #include "minimap_trail_geometry.h"
 #include "trajectory_range.h"
 #include "transit_network_geometry.h"
+#include "transit_stations.h"
+#include "transit_entrances.h"
+#include "terrain_exposure.h"
+#include "replay_frame.h"
 
 #include <cstddef>
+#include <cstring>
+
+namespace {
+char* copy_json(const std::string& json, std::size_t* output_size) {
+    auto* output = static_cast<char*>(std::malloc(json.size()));
+    if (!output) return nullptr;
+    std::memcpy(output, json.data(), json.size());
+    *output_size = json.size();
+    return output;
+}
+}
+
+extern "C" char* geo_transit_station_points(const char* input, std::size_t size, std::size_t* output_size) {
+    const std::string_view data(input, size);
+    transit_stations::Stations stations;
+    stations.add_features(native_json::json_member(data, "loom"), false);
+    stations.add_features(native_json::json_member(data, "current"), true);
+    return copy_json(stations.geojson(), output_size);
+}
+
+extern "C" char* geo_transit_entrance_points(const char* input, std::size_t size, std::size_t* output_size) {
+    const std::string_view data(input, size);
+    transit_entrances::Entrances entrances;
+    for (const auto feature : transit_feature::elements(native_json::json_member(data, "detailed"))) entrances.add(feature, true);
+    for (const auto feature : transit_feature::elements(native_json::json_member(data, "base"))) entrances.add(feature, false);
+    return copy_json(entrances.geojson(), output_size);
+}
+
+extern "C" const double* geo_terrain_exposure_settings() {
+    using namespace terrain_exposure;
+    static constexpr double settings[] = {double(bin_count), minimum_height, maximum_height, exposure_stops, land_floor, ocean_ceiling};
+    return settings;
+}
+
+extern "C" const double* geo_terrain_window(const std::uint32_t* bins, double minimum, double maximum, int anchor_low) {
+    static terrain_exposure::Window result;
+    const auto window = terrain_exposure::window(bins, minimum, maximum, anchor_low != 0);
+    if (!window) return nullptr;
+    result = *window;
+    return result.data();
+}
+
+extern "C" double geo_terrain_luminance(double height, double black, double white, double headroom, int ocean) {
+    return terrain_exposure::luminance(height, black, white, headroom, ocean != 0);
+}
 
 extern "C" double geo_distance(double lon_a, double lat_a, double lon_b, double lat_b) {
     return geography::haversine_metres(lon_a, lat_a, lon_b, lat_b);
@@ -27,6 +77,12 @@ extern "C" double geo_nearest_heading(double time, double left_time, double left
 extern "C" double geo_calibrated_heading(double time, double yaw, double left_time, double left_offset,
                                          double right_time, double right_offset) {
     return media_heading::calibrated(time, yaw, left_time, left_offset, right_time, right_offset);
+}
+
+extern "C" std::size_t geo_heading_anchors(const double* gps, const double* coordinates, std::size_t count,
+                                           const double* times, const double* headings, std::size_t heading_count,
+                                           double start, double* output) {
+    return media_heading::anchors(gps, coordinates, count, times, headings, heading_count, start, output);
 }
 
 extern "C" void geo_trajectory_columns(const double* positions, std::size_t length,
@@ -88,17 +144,6 @@ extern "C" const double* geo_sample_position(double lon_a, double lat_a, double 
     return result;
 }
 
-extern "C" const double* geo_sample_instruments(double lon_a, double lat_a, double lon_b, double lat_b,
-                                                 double time_a, double time_b, double timestamp,
-                                                 double altitude_a, double altitude_b, double speed) {
-    static double result[3];
-    const auto value = geography::sample_instruments(lon_a, lat_a, lon_b, lat_b, time_a, time_b,
-                                                     timestamp, altitude_a, altitude_b);
-    result[0] = std::isfinite(speed) ? speed : value.speed;
-    result[1] = value.altitude;
-    result[2] = value.grade;
-    return result;
-}
 
 extern "C" std::size_t geo_clip_trail(const double* points, std::size_t count, double center,
                                      double* output) {
@@ -130,11 +175,36 @@ extern "C" double geo_trail_duration() {
 extern "C" __attribute__((import_module("trajectory"), import_name("timestamp_at")))
 double trajectory_timestamp_at(std::size_t index);
 
+extern "C" std::size_t geo_footprint_ranges(std::size_t count, const double* intervals, std::size_t interval_count, double* output) {
+    std::vector<footprint_ranges::Interval> excluded;
+    excluded.reserve(interval_count);
+    for (std::size_t i = 0; i < interval_count; ++i) {
+        const auto start = intervals[2 * i], end = intervals[2 * i + 1];
+        if (std::isfinite(start) && std::isfinite(end) && start <= end) excluded.push_back({start, end});
+    }
+    auto* next = output;
+    footprint_ranges::retained(count, trajectory_timestamp_at, std::move(excluded), [&](std::size_t first, std::size_t last) {
+        *next++ = static_cast<double>(first);
+        *next++ = static_cast<double>(last);
+    });
+    return static_cast<std::size_t>(next - output);
+}
+
 extern "C" __attribute__((import_module("trajectory"), import_name("coordinate_at")))
 double trajectory_coordinate_at(std::size_t index);
 
-extern "C" double geo_minimap_zoom(double speed) {
-    return minimap_trail::zoom(speed);
+extern "C" __attribute__((import_module("trajectory"), import_name("altitude_at")))
+double trajectory_altitude_at(std::size_t index);
+
+extern "C" const double* geo_replay_frame(std::size_t count, double time, double speed, double map_speed,
+                                          double course, double heading) {
+    const auto frame = replay_frame::sample(count, trajectory_timestamp_at, [](std::size_t i) {
+        return minimap_trail::Point{trajectory_coordinate_at(i * 2), trajectory_coordinate_at(i * 2 + 1),
+            trajectory_timestamp_at(i)};
+    }, trajectory_altitude_at, time, speed, map_speed, course, heading);
+    static std::array<double, 8> result;
+    result = {frame.longitude, frame.latitude, frame.speed, frame.altitude, frame.grade, frame.zoom, frame.course, frame.bearing};
+    return result.data();
 }
 
 extern "C" const double* geo_sample_trail(std::size_t count, double from, double time, double lon, double lat,

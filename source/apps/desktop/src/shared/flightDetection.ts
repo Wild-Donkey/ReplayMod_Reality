@@ -71,7 +71,7 @@ export const EMPTY_FLIGHT_SUMMARY: FlightSummary = {
   peakHeightAboveGround: NaN, trips: [], untrackedLegs: [],
 };
 
-/** Airport matching inputs and screening summaries shared by both IPC paths. */
+/** Decode the native screening result for airport matching and presentation. */
 export function unpackFlightSummary(output: Uint8Array, thresholdMeters: number): FlightSummary {
   const frame = new DataView(output.buffer, output.byteOffset, output.byteLength);
   let offset = 0;

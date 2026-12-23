@@ -22,7 +22,7 @@ import {
   type AirportConfidence,
 } from "../map/flights";
 import type { MapLanguage } from "../../../shared/settings";
-import type { ConfirmedFlightRecord, FlightScreeningCache } from "../../../shared/confirmedFlight";
+import type { ConfirmedFlightRecord, FlightScreeningProgress, NativeFlightScreeningProgress } from "../../../shared/confirmedFlight";
 
 const MAX_AIRPORT_KM = 40;
 
@@ -99,7 +99,7 @@ export function FlightPanel({ dataset, apiKey, active, mapLanguage, systemLangua
   const [confirmedRecords, setConfirmedRecords] = useState<readonly ConfirmedFlightRecord[] | null>(null);
   const [confirmingId, setConfirmingId] = useState("");
   const [deletingId, setDeletingId] = useState("");
-  const [screeningProgress, setScreeningProgress] = useState<FlightScreeningCache | null>(null);
+  const [screeningProgress, setScreeningProgress] = useState<FlightScreeningProgress | null>(null);
   const [dayProgress, setDayProgress] = useState<{day:string;completed:number;total:number} | null>(null);
   const detectionRef = useRef<FlightSummary | null>(null);
   const controllerRef = useRef<AbortController | null>(null);
@@ -173,16 +173,11 @@ export function FlightPanel({ dataset, apiKey, active, mapLanguage, systemLangua
     setError("");
     // 地图只显示已确认航线，扫描期间保持不动，不清空也不重建。
     try {
-      let cache: FlightScreeningCache | null = null;
+      let cache: FlightScreeningProgress | null = null;
       if (!full) {
-        try {
-          cache = await window.replaymod?.loadFlightScreeningCache() ?? null;
-        } catch (cacheError) {
-          // 旧主进程尚未注册进度 IPC 时允许继续识别；重启后自动恢复持久化。
-          if (!(cacheError instanceof Error) || !cacheError.message.includes("No handler registered")) throw cacheError;
-        }
+        cache = await window.replaymod?.loadFlightScreeningCache() ?? null;
         const compatibleWatermark = cache && cache.datasetStartTime === dataset.timelineTimestamps[0]
-          && dataset.timelineTimestamps.includes(cache.throughTimestamp);
+          && cache.pointCount > 0 && dataset.timelineTimestamps[cache.pointCount - 1] === cache.throughTimestamp;
         if (!compatibleWatermark) {
           setError("没有可用的识别时间水位线，请使用“全量重新识别”。");
           return;
@@ -194,11 +189,7 @@ export function FlightPanel({ dataset, apiKey, active, mapLanguage, systemLangua
         cache,
         onCheckpoint: async checkpoint => {
           setScreeningProgress(checkpoint);
-          try {
-            await window.replaymod?.saveFlightScreeningCache(checkpoint);
-          } catch (checkpointError) {
-            if (!(checkpointError instanceof Error) || !checkpointError.message.includes("No handler registered")) throw checkpointError;
-          }
+          await window.replaymod?.saveFlightScreeningCache(checkpoint);
         },
         onDayProgress: setDayProgress,
       });
@@ -208,16 +199,12 @@ export function FlightPanel({ dataset, apiKey, active, mapLanguage, systemLangua
         maxAirportKm: MAX_AIRPORT_KM,
       });
       const flights = mergedFlights(recent);
-      const completedCache: FlightScreeningCache = {
+      const completedCache: NativeFlightScreeningProgress = {
         ...run.cache,
         candidates:flights,
         candidateThroughTimestamp:run.cache.throughTimestamp,
       };
-      try {
-        await window.replaymod?.saveFlightScreeningCache(completedCache);
-      } catch (checkpointError) {
-        if (!(checkpointError instanceof Error) || !checkpointError.message.includes("No handler registered")) throw checkpointError;
-      }
+      await window.replaymod?.saveFlightScreeningCache(completedCache);
       setScreeningProgress(completedCache);
       candidateHistoryRef.current = flights;
       detectionRef.current = run.detection;
