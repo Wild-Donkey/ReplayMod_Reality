@@ -12,6 +12,14 @@
 
 后续可以接入在线航班信息，补充从本地 GPS 轨迹识别和手动确认的航班记录。
 
+## 手机向笔记本共享 GPS 定位
+
+探索用现有设备给 ReplayMod 提供实时位置。手机用内置 GNSS 和系统定位服务生成位置，笔记本用自带的蓝牙或 Wi‑Fi 接收带采样时间和水平精度的位置点。同一人携带两台设备或两台设备同车时，可以用手机位置代表当前位置。定位精度取决于手机的收星条件和摆放位置，两台设备分开时会额外引入位置偏差。[Apple Core Location 文档](https://developer.apple.com/documentation/corelocation)
+
+- **优先试低功耗蓝牙（BLE）**。两端支持 BLE 即可尝试，传输位置点无需路由器或蜂窝网络。实际连接距离和稳定性要用手头设备测，尤其是手机放入口袋、背包或车内时。[Apple BLE 数据传输示例](https://developer.apple.com/documentation/CoreBluetooth/transferring-data-between-bluetooth-low-energy-devices) · [Bluetooth SIG 的距离说明](https://www.bluetooth.com/learn-about-bluetooth/key-attributes/range/)
+- **同一局域网内用 Wi‑Fi 做对照**。位置数据可在本地传输，适合已有局域网的场景。车内长期使用时，可另测带供电的 USB 数据连接，是否能传输取决于两端系统和连接方式。
+- **待做实机验证**。先用手头的手机和笔记本，在无外网条件下做一次户外步行测试。分别测试亮屏、锁屏、手机放入口袋或背包，以及走出连接范围再返回。记录手机端的定位精度和采样间隔，以及电脑端的到达延迟、漏点和重连表现，区分手机停止出点与传输中断。
+
 ## 公共交通
 
 继续补充站厅轮廓及数据覆盖；现有线路、站点和出入口的更新时间取决于在线数据源。
