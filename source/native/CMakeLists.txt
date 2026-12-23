@@ -14,6 +14,7 @@ if(REPLAYMOD_NATIVE_TARGET STREQUAL "replaymod-core")
     core/flight_ground.cpp
     core/footprint_lod.cpp
     core/location_csv.cpp
+    core/map_resource_service.cpp
     core/terrain_tiles.cpp
     core/timeline_metrics.cpp
     core/trajectory_columns.cpp
@@ -25,6 +26,15 @@ if(REPLAYMOD_NATIVE_TARGET STREQUAL "replaymod-core")
   target_compile_options(replaymod-core PRIVATE -O2 -ffp-contract=off)
   if(WIN32)
     target_link_options(replaymod-core PRIVATE -static)
+    target_link_libraries(replaymod-core PRIVATE winhttp)
+  elseif(APPLE)
+    find_library(CURL_LIBRARY curl REQUIRED)
+    find_library(SQLITE3_LIBRARY sqlite3 REQUIRED)
+    target_link_libraries(replaymod-core PRIVATE "${CURL_LIBRARY}" "${SQLITE3_LIBRARY}")
+  else()
+    find_package(CURL REQUIRED)
+    find_package(SQLite3 REQUIRED)
+    target_link_libraries(replaymod-core PRIVATE CURL::libcurl SQLite::SQLite3)
   endif()
   if(NOT APPLE)
     target_compile_options(replaymod-core PRIVATE -pthread)

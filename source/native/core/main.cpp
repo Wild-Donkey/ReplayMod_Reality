@@ -2,6 +2,7 @@
 #include <string>
 #include <string_view>
 #include "dataset_service.h"
+#include "map_resource_service.h"
 #include "flight_detection.h"
 #include "footprint_lod.h"
 #include "trajectory_columns.h"
@@ -17,6 +18,7 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--timeline-metrics") return serve_timeline_metrics();
     if (argc == 2 && std::string_view(argv[1]) == "--trajectory-columns") return process_trajectory_columns();
     if (argc == 2 && std::string_view(argv[1]) == "--datasets") return serve_datasets();
+    if (argc == 2 && std::string_view(argv[1]) == "--map-resources") return serve_map_resources();
     if (argc != 1) return 2;
     std::string command;
     bool ready = false;

@@ -13,7 +13,7 @@ npm --prefix source start
 
 源码启动需要 CMake 3.20+。Windows 和 Linux 还需要 Ninja。C++ 核心和 Windows 地图及导出程序由 CMake 配置，构建工具按源文件和头文件依赖增量编译，并显示已完成的任务数。中间文件保存在系统临时目录的 `replaymod-native-build` 下，启动和打包继续从 `source/native/build/` 读取最终程序。可使用对应的 `Start-*-Rebuild` 入口强制重编原生组件。
 
-macOS 编译需要 Xcode Command Line Tools。缺少 Ninja 时自动使用系统 Make。双击启动和安装脚本会查找 Homebrew 默认路径、`/Applications/CMake.app` 和项目下的 `.tools/cmake-*-macos-*/CMake.app`。触控板模块还需要 Node.js C headers。可用 `REPLAYMOD_NODE_HEADERS` 指定包含 `node_api.h` 的目录。Linux 编译 C++ 核心需要 C++17 编译器。
+macOS 编译需要 Xcode Command Line Tools。缺少 Ninja 时自动使用系统 Make。双击启动和安装脚本会查找 Homebrew 默认路径、`/Applications/CMake.app` 和项目下的 `.tools/cmake-*-macos-*/CMake.app`。触控板模块还需要 Node.js C headers。可用 `REPLAYMOD_NODE_HEADERS` 指定包含 `node_api.h` 的目录。Linux 编译 C++ 核心需要 C++17 编译器、libcurl 和 SQLite3 开发包。
 
 已有项目本地工具链时，可在 macOS / Linux 使用：
 
@@ -65,6 +65,8 @@ Windows 的主地图、视频小地图、仪表预览和带叠层的成片导出
 从源码目录上一级运行 `node source/scripts/native/export-saved-project.cjs <成片.mp4> [秒数]` 可读取当前 Windows 用户的保存项目并执行原生带地图导出。需要预先构建 `replaymod-core.exe` 和 `export-texture-map-win.exe`。SDK 的查找规则与 Windows 启动一致。Node 读取已有存档、原片和轨迹 CSV。视频和轨迹时间重叠时，入口按导出帧率调用与桌面端相同的原生轨迹拟合，并共用桌面端的导出轨迹选窗和 DJI 姿态缓存。C++ 负责拟合、渲染与编码。
 
 桌面端的原生主地图、视频预览和 GPU 导出共用应用缓存目录中的 `native-map.sqlite3`，缓存底图与 DEM 等资源。缓存读取在原生渲染进程执行，显示端保留上一张已完成的纹理。独立命令可通过 `REPLAYMOD_NATIVE_MAP_CACHE` 指定同一个数据库。未指定路径或数据库无法打开时，MapLibre 使用内存缓存。
+
+桌面端的地图样式、天文图层、网页地图和机场数据由 `replaymod-core --map-resources` 处理。C++ 服务负责 URL 校验、并发队列、取消、读取和刷新，并直接管理 `map-resources.sqlite3`。机场目录与译名的有效期和离线回退也由原生服务处理。
 
 原生主地图在同一个 C++ 地图会话内查询 MapTiler 和 LOOM 矢量瓦片、筛选线路、合并站点并绘制。浏览器在视口停止移动后请求刷新。轨道交通开关在当前会话内切换线路、站点和出入口。地铁出入口在街道级缩放按同一份 C++ 规则合并当前和历史瓦片。两端优先显示新版点位及明确的出入口编号，并补充新版瓦片缺少的旧点。 浏览器地图通过 WebAssembly 和原生地图共用同一套 C++ 站点归并、线路关联和换乘判定。
 

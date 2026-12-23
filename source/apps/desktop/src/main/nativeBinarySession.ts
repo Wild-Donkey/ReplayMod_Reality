@@ -39,4 +39,12 @@ export class NativeBinarySession {
   close() {
     if (this.child.pid && this.child.exitCode === null && this.child.signalCode === null) this.child.kill("SIGKILL");
   }
+
+  async end() {
+    if (this.child.exitCode !== null || this.child.signalCode !== null) return;
+    await new Promise<void>(resolve => {
+      this.child.once("close", () => resolve());
+      this.child.stdin.end();
+    });
+  }
 }

@@ -45,11 +45,11 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
 import { access, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { app, BrowserWindow, dialog, ipcMain, shell, net, Menu, powerSaveBlocker, type OpenDialogOptions, type WebContents } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, shell, Menu, powerSaveBlocker, type OpenDialogOptions, type WebContents } from "electron";
 import { installScrollInput } from "./scrollInput";
 import { MENU_ACTION_CHANNEL, MENU_STATE_CHANNEL, type MenuAction, type MenuState } from "../shared/menu";
-import { buildAirportNameZhQueryUrl, pickChineseNameFromCsv } from "../shared/airportNameZh";
-import { MapResources } from "./mapResources";
+import { NativeMapResources } from "./nativeMapResources";
+import { flightTerrainTile } from "./flightTerrainTile";
 import type { ConfirmedFlightRecord, ConfirmedFlightsFile, FlightGroundResume, FlightScreeningCache, FlightScreeningProgress, NativeFlightScreeningProgress } from "../shared/confirmedFlight";
 import { defaultUserArchive, type UserArchive } from "../shared/userArchive";
 import path from "node:path";
@@ -73,8 +73,6 @@ declare const MAIN_WINDOW_VITE_NAME: string;
 
 const OPEN_LOCATION_CSV_CHANNEL = "data:open-location-csv";
 const LOAD_DEFAULT_LOCATION_CSV_CHANNEL = "data:load-default-location-csv";
-const AIRPORTS_URL = "https://davidmegginson.github.io/ourairports-data/airports.csv";
-const AIRPORTS_CACHE_KEY = "airports-ourairports-v1";
 const OPEN_MEDIA_CHANNEL = "media:open";
 const TRANSCRIBE_MEDIA_CHANNEL = "media:transcribe";
 const SAVE_SUBTITLES_CHANNEL = "media:save-subtitles";
@@ -466,6 +464,7 @@ if (!app.requestSingleInstanceLock()) process.exit(0);
 
 const storage = new AppStorage(platform, home, appData, env);
 const nativeMapCachePath = path.join(storage.paths.cache, "native-map.sqlite3");
+const mapResourceCachePath = storage.paths.mapResources;
 const localSpeech = new LocalSpeech(app.getAppPath(),process.resourcesPath,app.isPackaged,storage.paths.localSpeech);
 ipcMain.handle("speech:status",()=>localSpeech.status());
 ipcMain.handle("speech:download",(event,id:string)=>localSpeech.download(id,update=>{if(!event.sender.isDestroyed())event.sender.send("speech:progress",update);}));
@@ -776,6 +775,7 @@ ipcMain.on("settings:save", (event, value: unknown) => {
     updateUserArchive(current=>({...current,settings}));
     if (settings.cacheLimitMB !== previousLimit) {
       void resources.setLimit(settings.cacheLimitMB * 1024 * 1024).catch(console.warn);
+      mapResources.setLimit(settings.cacheLimitMB * 1024 * 1024);
     }
     event.returnValue = null;
   } catch { event.returnValue = "配置保存失败，请检查配置格式及应用数据目录权限。"; }
@@ -789,10 +789,12 @@ ipcMain.handle("workspace:save", (_event, state: Record<string, unknown>) => {
 });
 ipcMain.handle("cache:open", () => shell.openPath(storage.paths.cache));
 ipcMain.handle("cache:usage", async () => {
-  const [usage, files] = await Promise.all([resources.usage(), Promise.all(["", "-wal", "-shm", "-journal"].map(suffix =>
-    stat(nativeMapCachePath + suffix).catch(error => { if (error.code !== "ENOENT") throw error; return null; })))]);
-  return {bytes: usage.bytes + files.reduce((total, file) => total + (file?.size ?? 0), 0),
-    entries: usage.entries + Number(files[0] !== null)};
+  const cacheFiles = [nativeMapCachePath, mapResourceCachePath];
+  const [usage, ...databases] = await Promise.all([resources.usage(), ...cacheFiles.map(filename =>
+    Promise.all(["", "-wal", "-shm", "-journal"].map(suffix =>
+      stat(filename + suffix).catch(error => { if (error.code !== "ENOENT") throw error; return null; }))))]);
+  return {bytes: usage.bytes + databases.flat().reduce((total, file) => total + (file?.size ?? 0), 0),
+    entries: usage.entries + databases.filter(([file]) => file !== null).length};
 });
 
 const buildingCachePrefix = (source: string) => {
@@ -810,8 +812,12 @@ ipcMain.handle("cache:buildings-write", (_event, source: string, batch: string) 
   const key = buildingCachePrefix(source) + createHash("sha256").update(batch).digest("hex");
   return resources.write("buildings", key, batch);
 });
-const mapResources = new MapResources(resources, (url, options) => net.fetch(url, options),
-  process.env.REPLAYMOD_PERFORMANCE_DEBUG === "1" ? timing => console.info("[map-download]", JSON.stringify(timing)) : undefined);
+const nativeCoreFilename = process.platform === "win32" ? "replaymod-core.exe" : "replaymod-core";
+const nativeCoreExecutable = path.join(
+  app.isPackaged ? process.resourcesPath : path.join(app.getAppPath(), "native", "build"),
+  nativeCoreFilename,
+);
+const mapResources = new NativeMapResources(nativeCoreExecutable, mapResourceCachePath, userArchive.settings.cacheLimitMB * 1024 * 1024);
 const mapConsumers = new Map<string, AbortController>();
 const timelineSessions = new Map<string, NativeTimelineMetrics>();
 const footprintSessions = new Map<number, { id: number; native: NativeFootprintLod }>();
@@ -919,6 +925,25 @@ async function runFlightJob<T>(sender: Electron.WebContents, id: string, run: (s
   }
 }
 
+async function useFlightTerrainTile<T>(rawUrl: string, signal: AbortSignal, use: (filename: string) => Promise<T>) {
+  const url = new URL(rawUrl);
+  if (url.protocol !== "https:" || url.hostname !== "api.maptiler.com" || url.port ||
+    url.username || url.password || !url.pathname.startsWith("/tiles/terrain-rgb-v2/")) {
+    throw new Error("不支持的地形瓦片地址");
+  }
+  signal.throwIfAborted();
+  const key = createHash("sha256").update(url.href).digest("hex");
+  return resources.useRawFile("maps", "flight-dem-rgba-" + key, async () => {
+    const bytes = await mapResources.load(url.href, signal);
+    const tile = await flightTerrainTile(bytes);
+    signal.throwIfAborted();
+    return tile;
+  }, filename => {
+    signal.throwIfAborted();
+    return use(filename);
+  });
+}
+
 const NATIVE_FLIGHT_GROUND_KEY = "native-ground-last";
 ipcMain.handle("flights:ground-begin", (_event, dataset: number, session: number, resume?: FlightGroundResume) => {
   if (!resume?.pointCount) return nativeDatasets.beginFlightGround(dataset, session, 0, 0, 0, "");
@@ -952,7 +977,7 @@ ipcMain.handle("flights:ground-day", (event, requestId: string, dataset: number,
         const index = nextIndex++;
         const url = tileUrl.replace("{z}", String(zoom)).replace("{x}", String(tiles[2 * index]))
           .replace("{y}", String(tiles[2 * index + 1]));
-        await mapResources.useFlightTerrainTile(url, batchSignal, filename =>
+        await useFlightTerrainTile(url, batchSignal, filename =>
           nativeDatasets.sampleFlightGround(dataset, session, index, filename));
       }
     });
@@ -980,7 +1005,7 @@ ipcMain.handle("cache:map", async (event, rawUrl: string, requestId?: string) =>
   if (mapConsumers.has(key)) throw new Error("地图请求编号重复");
   const controller = new AbortController();
   mapConsumers.set(key, controller);
-  try { return await mapResources.load(rawUrl, false, controller.signal); }
+  try { return await mapResources.load(rawUrl, controller.signal); }
   catch (error) {
     // The renderer checks its signal before consuming bytes. A normal pan
     // cancellation should not become an Electron IPC error in the main log.
@@ -992,59 +1017,15 @@ ipcMain.handle("cache:map", async (event, rawUrl: string, requestId?: string) =>
 ipcMain.on("cache:map-cancel", (event, requestId: string) => {
   mapConsumers.get(event.sender.id + ":" + requestId)?.abort();
 });
-// 固定拉取 OurAirports 全量机场 CSV（Public Domain）。成功后写入地图磁盘
-// 缓存，离线或请求失败时回退缓存；force 用于用户手动更新。内置临时表在
-// 渲染进程，这里只负责在线全量数据。
 ipcMain.handle("data:airports", async (_event, force = false) => {
-  const saved = await resources.read<{ at: number; data: Uint8Array }>("maps", AIRPORTS_CACHE_KEY);
-  if (saved && !force && Date.now() - saved.at < 30 * 86400_000) {
-    if (!userArchive.services.airportsUpdatedAt) {
-      updateUserArchive(current=>({...current,services:{...current.services,airportsUpdatedAt:new Date(saved.at).toISOString()}}));
-    }
-    return new TextDecoder().decode(saved.data);
+  const {data, updatedAt} = await mapResources.airports(force === true);
+  if (userArchive.services.airportsUpdatedAt !== updatedAt) {
+    updateUserArchive(current => ({...current, services: {...current.services, airportsUpdatedAt: updatedAt}}));
   }
-  try {
-    const response = await net.fetch(AIRPORTS_URL);
-    if (!response.ok) throw new Error(`机场数据请求失败 (${response.status})`);
-    const data = new Uint8Array(await response.arrayBuffer());
-    if (data.byteLength <= 32 * 1024 * 1024) {
-      await resources.write("maps", AIRPORTS_CACHE_KEY, { at: Date.now(), data }).catch(console.warn);
-    }
-    updateUserArchive(current=>({...current,services:{...current.services,airportsUpdatedAt:new Date().toISOString()}}));
-    return new TextDecoder().decode(data);
-  } catch (error) {
-    if (saved) return new TextDecoder().decode(saved.data);
-    throw error;
-  }
+  return data;
 });
-
-// 随用随拉单个机场的中文名（Wikidata，CC0）。仅当界面显示到缺少内置中文名
-// 的机场时才请求，一个 ICAO 一条缓存，绝不批量拉取。查无结果做短期负缓存，
-// 网络错误不缓存并抛出，由界面静默回退英文名。
-const AIRPORT_ZH_TTL_MS = 30 * 86400_000;
-const AIRPORT_ZH_NEGATIVE_TTL_MS = 7 * 86400_000;
-ipcMain.handle("data:airport-name-zh", async (_event, icao: string) => {
-  const code = typeof icao === "string" ? icao.toUpperCase() : "";
-  const url = buildAirportNameZhQueryUrl(code);
-  const key = `airport-zh-${code.toLowerCase()}`;
-  const saved = await resources.read<{ at: number; name: string | null }>("maps", key);
-  if (saved) {
-    const ttl = saved.name === null ? AIRPORT_ZH_NEGATIVE_TTL_MS : AIRPORT_ZH_TTL_MS;
-    if (Date.now() - saved.at < ttl) return saved.name;
-  }
-  try {
-    const response = await net.fetch(url, {
-      headers: { Accept: "text/csv", "User-Agent": "replaymod-reality" },
-    });
-    if (!response.ok) throw new Error(`机场中文名请求失败 (${response.status})`);
-    const name = pickChineseNameFromCsv(await response.text());
-    await resources.write("maps", key, { at: Date.now(), name }).catch(console.warn);
-    return name;
-  } catch (error) {
-    if (saved) return saved.name;
-    throw error;
-  }
-});
+ipcMain.handle("data:airport-name-zh", (_event, icao: unknown) =>
+  mapResources.airportName(typeof icao === "string" ? icao : ""));
 
 const openedMediaPaths = new Set<string>();
 
@@ -1865,16 +1846,12 @@ const createWindow = () => {
   });
 };
 
-const nativeCoreFilename = process.platform === "win32" ? "replaymod-core.exe" : "replaymod-core";
-const nativeCoreExecutable = path.join(
-  app.isPackaged ? process.resourcesPath : path.join(app.getAppPath(), "native", "build"),
-  nativeCoreFilename,
-);
 const nativeDatasets = new NativeDatasets(nativeCoreExecutable);
 
 const shutdown = installShutdown(async () => {
   gpsJobs.cancel(() => true);
   nativeDatasets.close();
+  const closeMapResources = mapResources.close();
   const gpu = [...gpuExports.values()];
   for (const {controller} of gpu) controller.abort();
   const results = await Promise.allSettled([
@@ -1882,7 +1859,7 @@ const shutdown = installShutdown(async () => {
     Promise.allSettled(gpu.map(({done}) => done)),
     localSpeech.close(),
     closeTrajectoryWorker(),
-    stopChildren(),
+    closeMapResources.finally(() => stopChildren()),
     Promise.allSettled([screeningMigration, confirmedFlightSaveQueue]).then(() => resources.drain()),
   ]);
   for (const result of results) {

@@ -9,6 +9,7 @@ export function storagePaths(platform: NodeJS.Platform, home: string, appData: s
   const cache = filesystem.join(data, "resource-cache-v1");
   return Object.freeze({
     data, cache, legacyCache,
+    mapResources: filesystem.join(cache, "map-resources.sqlite3"),
     recordings: filesystem.join(data, "audio-recordings"),
     localSpeech: filesystem.join(data,"local-speech"),
     config: filesystem.join(data, "config.json"),

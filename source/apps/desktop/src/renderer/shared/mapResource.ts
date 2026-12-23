@@ -1,7 +1,11 @@
 /** Keep cancellation attached through IPC, including DEM and style requests. */
 export async function loadMapBytes(url: string, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {
   signal?.throwIfAborted();
-  if (!window.replaymod) return new Uint8Array(await (await fetch(url, { signal })).arrayBuffer());
+  if (!window.replaymod) {
+    const response = await fetch(url, {signal});
+    if (!response.ok) throw new Error(`地图资源请求失败 (${response.status})`);
+    return new Uint8Array(await response.arrayBuffer());
+  }
   const id = crypto.randomUUID();
   const cancel = () => window.replaymod!.cancelMapResource?.(id);
   signal?.addEventListener("abort", cancel, { once: true });

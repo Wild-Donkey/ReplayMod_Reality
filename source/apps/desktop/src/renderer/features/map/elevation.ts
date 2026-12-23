@@ -5,7 +5,8 @@ import { updateWaterOpacity } from "./water";
 import { TerrainWaterShapes } from "./terrainWaterMask";
 import { locateTerrainSamples, prepareTerrainTileInBackground, sampleTerrainTileInBackground } from "./terrainTileClient";
 import type { MapCoordinate } from "../../../../../../packages/data/src";
-import { loadTerrainBytes, loadTerrainMetadata, loadTerrainTileJSON } from "./terrainResources";
+import { loadMapBytes } from "../../shared/mapResource";
+import { loadTerrainMetadata, loadTerrainTileJSON } from "./terrainResources";
 
 export type TerrainProfilePoint = [number, number, number];
 
@@ -24,7 +25,7 @@ async function loadElevationDEM(request: {url: string}, controller: {signal: Abo
   const signal = AbortSignal.any([controller.signal, session.signal]);
   const match = url.pathname.match(/\/tiles\/(terrain-rgb-v2|ocean-rgb)\/(\d+)\/(\d+)\/(\d+)/);
   if (!match) throw new Error("Invalid elevation tile URL");
-  const bytes = await loadTerrainBytes(url.href, signal);
+  const bytes = await loadMapBytes(url.href, signal);
   signal.throwIfAborted();
   const tile = {z: +match[2], x: +match[3], y: +match[4]};
   const ocean = match[1] === "ocean-rgb";
@@ -84,7 +85,7 @@ export async function sampleGroundElevations(
   for(let start=0;start<unique.length;start+=16){
     signal.throwIfAborted();
     const batch=unique.slice(start,start+16);
-    const bytesList = await Promise.all(batch.map(group => loadTerrainBytes(group.url, signal)));
+    const bytesList = await Promise.all(batch.map(group => loadMapBytes(group.url, signal)));
     await Promise.all(batch.map(async (group, offset) => {
       signal.throwIfAborted();
       const positions = new Float64Array(group.points.length * 2);

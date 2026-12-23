@@ -27,7 +27,7 @@ ReplayMod Reality 基于 [Electron](https://www.electronjs.org/)、[React](https
 
 ## 安装与启动
 
-需要 Node.js **20.19+ 或 22.12+**、npm，以及用于在线地图的 MapTiler API Key。源码启动还需要 CMake 3.20+。macOS 需要 14.3 或更新版本、Xcode Command Line Tools 和 [MapLibre Native SDK](docs/development.md#macos-原生主地图)，可用系统 Make 或 Ninja。Windows 和 Linux 需要 Ninja。
+需要 Node.js **20.19+ 或 22.12+**、npm，以及用于在线地图的 MapTiler API Key。源码启动还需要 CMake 3.20+。macOS 需要 14.3 或更新版本、Xcode Command Line Tools 和 [MapLibre Native SDK](docs/development.md#macos-原生主地图)，可用系统 Make 或 Ninja。Windows 和 Linux 需要 Ninja，Linux 还需要 libcurl 和 SQLite3 开发包。
 
 在项目根目录运行：
 

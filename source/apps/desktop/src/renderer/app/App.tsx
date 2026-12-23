@@ -847,16 +847,16 @@ export function App() {
               </select>
             </label>
             <p>切换后底图地名会立即更新；缺少翻译时使用当地名称。</p>
-            <h3>统一磁盘缓存</h3>
+            <h3>磁盘缓存</h3>
             <label className="settings-row" htmlFor="settings-cache-limit">
-              <span>总容量上限</span>
+              <span>可淘汰资源容量</span>
               <select id="settings-cache-limit" value={cacheLimitMB} onChange={event => saveCacheLimit(Number(event.target.value))}>
                 {[...new Set([256, 512, 1024, 2048, 4096, 8192, 16384, 32768, cacheLimitMB])].sort((a, b) => a - b).map(value =>
                   <option key={value} value={value}>{value % 1024 === 0 ? `${value / 1024} GB` : `${value} MB`}</option>)}
               </select>
             </label>
-            <div className="settings-row"><span>磁盘已用</span><strong>{cacheUsage ? `${(cacheUsage.bytes / 1024 / 1024).toFixed(1)} MB · ${cacheUsage.entries.toLocaleString("zh-CN")} 项` : "—"}</strong></div>
-            <p>地图、地形、建筑、轨迹和飞行筛查共用此空间。超过上限时优先淘汰最久未使用的条目。</p>
+            <div className="settings-row"><span>磁盘已用</span><strong>{cacheUsage ? `${(cacheUsage.bytes / 1024 / 1024).toFixed(1)} MB` : "—"}</strong></div>
+            <p>普通地图资源和项目缓存分别使用此上限。超过上限时优先淘汰最久未使用的条目。全球 0–7 级瓦片受保护。</p>
             <h3>建筑 LOD 内存</h3>
             <label className="settings-row" htmlFor="settings-building-cache-limit">
               <span>内存上限</span>

@@ -53,18 +53,6 @@ assert.equal(systemCacheDirectory('linux', '/home/test', '/home/test/.config', {
     compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022},
   }).outputText, {exports: transit.exports});
   const transitUrl = 'https://loom.cs.uni-freiburg.de/tiles/subway-lightrail/geo/12/3430/1673.mvt';
-  assert(transit.exports.isTransitTileUrl(new URL(transitUrl)));
-  assert(transit.exports.isTransitTileUrl(new URL('https://loom.cs.uni-freiburg.de/tiles/subway-lightrail/geo/10/857/418.mvt')));
-  assert(transit.exports.isTransitTileUrl(new URL('https://loom.cs.uni-freiburg.de/tiles/subway-lightrail/geo/6/50/31.mvt')));
-  for (const url of [
-    'https://loom.cs.uni-freiburg.de/tiles/subway-lightrail/geo/5/25/15.mvt',
-    transitUrl.replace('subway-lightrail', 'rail'),
-    transitUrl.replace('/geo/', '/octi/'),
-    transitUrl.replace('/12/', '/18/'),
-    transitUrl.replace('/3430/', '/4096/'),
-    transitUrl.replace('.de/', '.de.example.com/'),
-    transitUrl + '?override=1',
-  ]) assert(!transit.exports.isTransitTileUrl(new URL(url)), url);
   const rendererCode = ts.transpileModule(fs.readFileSync('apps/desktop/src/renderer/shared/cache.ts', 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
   }).outputText;

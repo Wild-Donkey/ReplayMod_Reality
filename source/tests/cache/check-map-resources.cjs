@@ -1,304 +1,229 @@
-const fs = require('node:fs');
-const path = require('node:path');
-const os = require('node:os');
-const vm = require('node:vm');
-const {createHash} = require('node:crypto');
-const ts = require('typescript');
 const assert = require('node:assert/strict');
+const {once} = require('node:events');
+const fs = require('node:fs');
+const {createServer} = require('node:http');
+const {tmpdir} = require('node:os');
+const path = require('node:path');
+const {setTimeout: delay} = require('node:timers/promises');
+require('../load-typescript.cjs');
+const {buildMapResourceFixture, seedMapResourceCache} = require('./native-map-fixture.cjs');
 
-function load(file) {
-  const module = {exports: {}};
-  const code = ts.transpileModule(fs.readFileSync(file, 'utf8'), {
-    compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true},
-  }).outputText;
-  vm.runInNewContext(code, {
-    exports: module.exports, URL, Uint8Array, AbortController, AbortSignal, Buffer, console,
-    require: name => {
-      if (name.endsWith('.wasm?url&inline')) {
-        return 'data:application/wasm;base64,' + fs.readFileSync(require.resolve(name.split('?')[0]), 'base64');
-      }
-      return name.startsWith('.') ? load(path.resolve(path.dirname(file), name + '.ts')) : require(name);
-    },
-  });
-  return module.exports;
-}
-const {MapResources} = load(path.resolve('apps/desktop/src/main/mapResources.ts'));
-const {ResourceCache} = load(path.resolve('apps/desktop/src/main/storage/resourceCache.ts'));
+const {NativeMapResources} = require('../../apps/desktop/src/main/nativeMapResources.ts');
 const url = name => 'https://api.maptiler.com/tiles/v3/' + name;
 const transit = 'https://loom.cs.uni-freiburg.de/tiles/subway-lightrail/geo/12/3430/1673.mvt';
-const key = url => createHash('sha256').update(url).digest('hex');
-const tick = () => new Promise(resolve => setImmediate(resolve));
-const deferred = () => {
-  let resolve, reject;
-  const promise = new Promise((yes, no) => {resolve = yes; reject = no;});
-  return {promise, resolve, reject};
-};
-function memoryDisk() {
-  const values = new Map();
-  return {
-    values, reads: 0, writes: 0,
-    async readMapTile(key) {this.reads++; return values.get(key) ?? null;},
-    async write(_namespace, key, value) {this.writes++; values.set(key, value); return true;},
-  };
-}
+const atlas = 'https://djlorenz.github.io/astronomy/image_tiles/tiles2025/';
+const atlasSamples = 'https://djlorenz.github.io/astronomy/binary_tiles/2025/';
 function controlledNetwork() {
-  const started = [];
-  const pending = new Map();
+  const started = [], pending = new Map();
   return {
     started, pending,
-    fetch(url, {signal}) {
-      started.push(url);
-      const request = deferred();
-      pending.set(url, {...request, signal});
-      signal.addEventListener('abort', () => request.reject(signal.reason), {once: true});
-      return request.promise;
+    handle(address, response) {
+      started.push(address);
+      const request = {response, cancelled: false};
+      pending.set(address, request);
+      response.on('close', () => {if (!response.writableFinished) request.cancelled = true;});
     },
-    complete(url) {pending.get(url).resolve(new Response(new Uint8Array([1, 2, 3])));},
+    complete(address, status = 200, body = Buffer.of(1, 2, 3)) {
+      const {response} = pending.get(address);
+      response.writeHead(status).end(body);
+    },
   };
 }
 
-async function checkSharing() {
-  const cache = memoryDisk(), network = controlledNetwork();
-  const resources = new MapResources(cache, network.fetch);
-  const first = new AbortController();
-  const a = resources.load(url('shared'), false, first.signal);
-  const b = resources.load(url('shared'));
-  await tick();
-  assert.equal(cache.reads, 1);
-  assert.equal(network.started.length, 1);
-  first.abort();
-  await assert.rejects(a, {name: 'AbortError'});
-  assert.equal(network.pending.get(url('shared')).signal.aborted, false, 'Other map carriers still need this tile');
-  network.complete(url('shared'));
-  assert.deepEqual([...await b], [1, 2, 3]);
-  await resources.load(url('shared'));
-  assert.equal(cache.reads, 1, 'Repeat requests use memory without another disk lookup');
-  assert.equal(network.started.length, 1);
-
-  const abandoned = new AbortController();
-  const pending = resources.load(url('abandoned'), false, abandoned.signal);
-  await tick();
-  abandoned.abort();
-  await assert.rejects(pending, {name: 'AbortError'});
-  assert(network.pending.get(url('abandoned')).signal.aborted, 'Last consumer aborts the download');
-  const retry = resources.load(url('abandoned'));
-  await tick();
-  network.complete(url('abandoned'));
-  await retry;
-
-  const before = cache.reads;
-  await assert.rejects(resources.load('https://example.com/tile'));
-  await assert.rejects(resources.load(transit, true));
-  assert.equal(cache.reads, before, 'URL validation precedes cache access');
+async function until(check, description) {
+  const end = Date.now() + 5000;
+  while (Date.now() < end) {
+    if (check()) return;
+    await delay(10);
+  }
+  assert.fail(description);
 }
 
-async function checkAstronomyAtlas() {
-  const directory = 'https://djlorenz.github.io/astronomy/image_tiles/tiles2025/';
-  const missing = directory + 'tile_6_12_34.png', black = directory + 'black.png';
-  const cache = memoryDisk(), downloaded = [];
-  const resources = new MapResources(cache, async (address, options) => {
-    downloaded.push(address);
-    assert.equal(options.redirect, 'error');
-    return address === black ? new Response(Uint8Array.of(5, 6)) : new Response(null, {status:404});
+async function main() {
+  const directory = fs.mkdtempSync(path.join(tmpdir(), 'replay-native-resources-'));
+  let executable;
+  let handler = (_address, response) => response.writeHead(500).end();
+  const server = createServer((request, response) => {
+    const value = new URL(request.url, 'http://127.0.0.1').searchParams.get('provider');
+    handler(Buffer.from(value, 'hex').toString(), response, request);
   });
-  assert.deepEqual([...await resources.load(missing)], [5, 6]);
-  assert.deepEqual(downloaded, [missing, black]);
-  const offline = new MapResources(cache, async () => {throw new Error('network is offline');});
-  assert.deepEqual([...await offline.load(missing)], [5, 6]);
-  await assert.rejects(offline.load(missing + '?redirect=1'), /不支持/);
-  await assert.rejects(offline.load(directory + '../unrelated.png'), /不支持/);
-  await assert.rejects(offline.load(missing, true), /不支持/);
-}
-
-async function checkQueues() {
-  const network = controlledNetwork();
-  const resources = new MapResources(memoryDisk(), network.fetch);
-  const controllers = Array.from({length: 12}, () => new AbortController());
-  const base = controllers.slice(0, 8).map((controller, index) => resources.load(url('base-' + index), false, controller.signal));
-  const queuedController = new AbortController();
-  const queued = resources.load(url('obsolete'), false, queuedController.signal);
-  const metadata = resources.load(url('tiles.json'));
-  const rails = controllers.slice(8).map((controller, index) => resources.load(transit.replace('/3430/', '/' + (3430 + index) + '/'), false, controller.signal));
-  const outcomes = Promise.allSettled([...base, queued, metadata, ...rails]);
-  await tick();
-  assert.equal(network.started.length, 12, 'Slow transit downloads do not consume the eight basemap slots');
-  assert(!network.started.includes(url('obsolete')));
-  assert(!network.started.includes(url('tiles.json')));
-  queuedController.abort();
-  network.complete(url('base-0'));
-  await tick();
-  assert.equal(network.started.at(-1), url('tiles.json'), 'Metadata starts ahead of queued tiles');
-  assert(!network.started.includes(url('obsolete')), 'Aborted queued requests never use the network');
-  network.complete(url('tiles.json'));
-  controllers.forEach(controller => controller.abort());
-  await outcomes;
-  assert.equal(network.started.length, 13);
-}
-
-async function checkRefreshAndPersistence() {
-  const cache = memoryDisk(), network = controlledNetwork();
-  const saved = {at: Date.now() - 8 * 86400_000, data: new Uint8Array([8])};
-  cache.values.set(key(url('old')), saved);
-  const resources = new MapResources(cache, network.fetch);
-  assert.deepEqual([...await resources.load(url('old'))], [8], 'Expired disk tiles display immediately');
-  assert.equal(network.started.length, 1);
-  assert.deepEqual([...await resources.load(url('old'))], [8]);
-  assert.equal(network.started.length, 1, 'Only one background refresh is allowed');
-  network.pending.get(url('old')).reject(new Error('offline'));
-  await tick();
-  assert.deepEqual([...await resources.load(url('old'))], [8]);
-  assert.equal(network.started.length, 1, 'Failed refreshes have a cooldown');
-
-  const batchNetwork = controlledNetwork();
-  const batch = new MapResources(cache, batchNetwork.fetch);
-  await batch.load(url('old'), true);
-  assert.equal(batchNetwork.started.length, 0, 'Terrain batch input retains indefinite disk reuse');
-
-  const write = deferred();
-  const slowDisk = {...memoryDisk(), write: () => write.promise};
-  const immediate = new MapResources(slowDisk, async () => new Response(new Uint8Array([7])));
-  const downloaded = await Promise.race([
-    immediate.load(url('new')),
-    new Promise((_, reject) => setTimeout(() => reject(Error('Rendering waited for disk write')), 1000)),
-  ]);
-  assert.equal(downloaded[0], 7);
-  write.resolve(true);
-
-  let downloads = 0;
-  const empty = new MapResources(memoryDisk(), async () => {downloads++; return new Response(null, {status: 404});});
-  assert.equal((await empty.load(transit)).length, 0);
-  assert.equal((await empty.load(transit)).length, 0);
-  assert.equal(downloads, 1, 'Missing transit tiles are cached');
-
-  const evictionCache = memoryDisk();
-  const bounded = new MapResources(evictionCache, async () => new Response(new Uint8Array([1])));
-  for (let index = 0; index < 513; index++) await bounded.load(url('bounded-' + index));
-  const reads = evictionCache.reads;
-  await bounded.load(url('bounded-0'));
-  assert.equal(evictionCache.reads, reads + 1, 'Memory entry count is bounded and evicted tiles remain on disk');
-}
-
-async function checkRefreshIsolation() {
-  const cache = memoryDisk(), network = controlledNetwork();
-  const resources = new MapResources(cache, network.fetch);
-  const stale = Array.from({length: 8}, (_, index) => url('stale-' + index));
-  for (const address of stale) {
-    cache.values.set(key(address), {at: Date.now() - 8 * 86400_000, data: new Uint8Array([8])});
+  let counter = 0;
+  const newDisk = () => path.join(directory, `cache-${++counter}.sqlite3`);
+  async function use(disk, network, check, limit = 1024 * 1024) {
+    handler = network;
+    const native = new NativeMapResources(executable, disk, limit);
+    try { await check(native); } finally { await native.close(); }
   }
-  await Promise.all(stale.map(address => resources.load(address)));
-  assert.equal(network.started.length, 2, 'Background refresh uses two slots');
-  const fresh = url('visible-tile');
-  const visible = resources.load(fresh);
-  await tick();
-  assert(network.started.includes(fresh), 'A missing visible tile starts while stale refreshes are stalled');
-  network.complete(fresh);
-  assert.deepEqual([...await visible], [1, 2, 3]);
-  for (const address of stale) {
-    network.complete(address);
-    await tick();
-  }
-}
+  const seed = (disk, entries) => seedMapResourceCache(executable, disk, entries);
 
-async function checkSlowDownloadTiming() {
-  const timings = [];
-  const resources = new MapResources(memoryDisk(), async () => {
-    await new Promise(resolve => setTimeout(resolve, 1050));
-    return new Response(new Uint8Array([7]));
-  }, timing => timings.push(timing));
-  await resources.load(url('visible.mvt?key=private'));
-  assert.equal(timings.length, 1);
-  const [timing] = timings;
-  assert.equal(timing.resource, 'api.maptiler.com/tiles/v3/visible.mvt');
-  assert.equal(timing.queue, 'basemap');
-  assert.equal(timing.outcome, 'completed');
-  assert.equal(timing.status, 200);
-  assert(timing.headersMs >= 1000 && timing.totalMs >= 1000);
-}
-
-async function checkDiskIndexIsolation() {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'replay-map-index-'));
-  const migration = deferred();
-  let disk;
   try {
-    const address = url('already-cached');
-    const writer = new ResourceCache(directory, 1024 * 1024, async () => {});
-    await writer.write('maps', key(address), {at: Date.now(), data: new Uint8Array([5])});
-    await writer.drain();
-    disk = new ResourceCache(directory, 1024 * 1024, () => migration.promise);
-    const resources = new MapResources(disk, async () => {throw Error('Cached tile must be read from disk');});
-    const tile = await Promise.race([
-      resources.load(address),
-      new Promise((_, reject) => {const timeout = setTimeout(() => reject(Error('Tile waited for indexing')), 1000); timeout.unref();}),
-    ]);
-    assert.deepEqual([...tile], [5]);
+    executable = buildMapResourceFixture(directory);
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    process.env.REPLAYMOD_MAP_FIXTURE_PORT = String(server.address().port);
+
+    const shared = controlledNetwork();
+    const disk = newDisk();
+    await use(disk, shared.handle, async native => {
+      const first = new AbortController();
+      const abandoned = new AbortController();
+      const a = native.load(url('shared'), first.signal);
+      const b = native.load(url('shared'));
+      await until(() => shared.started.length === 1, 'The shared request did not start');
+      first.abort();
+      await assert.rejects(a, {name: 'AbortError'});
+      assert.equal(shared.pending.get(url('shared')).cancelled, false);
+      shared.complete(url('shared'));
+      assert.deepEqual([...await b], [1, 2, 3]);
+      assert.deepEqual([...await native.load(url('shared'))], [1, 2, 3]);
+      assert.equal(shared.started.length, 1, 'A memory hit must not use the network');
+
+      const pending = native.load(url('abandoned'), abandoned.signal);
+      await until(() => shared.pending.has(url('abandoned')), 'The cancellable download did not start');
+      abandoned.abort();
+      await assert.rejects(pending, {name: 'AbortError'});
+      await until(() => shared.pending.get(url('abandoned')).cancelled, 'The last consumer did not cancel HTTP');
+      const retry = native.load(url('abandoned'));
+      await until(() => shared.started.filter(address => address === url('abandoned')).length === 2, 'Retry did not start');
+      shared.complete(url('abandoned'));
+      await retry;
+
+      const reads = disk.reads;
+      for (const address of ['https://example.com/tile', transit + '?override=1',
+        transit.replace('/3430/', '/4096/'), transit.replace('/12/', '/5/'), transit.replace('/12/', '/18/'),
+        transit.replace('/geo/', '/octi/'), transit.replace('subway-lightrail', 'rail'),
+        transit.replace('.de/', '.de.example.com/'), atlas + '../unrelated.png',
+        atlas + 'black.png?redirect=1']) await assert.rejects(native.load(address), /不支持/);
+      assert.equal(disk.reads, reads, 'URL validation must precede disk access');
+    });
+    await use(disk, () => assert.fail('A saved tile must not download again'), async native => {
+      assert.deepEqual([...await native.load(url('shared'))], [1, 2, 3]);
+    });
+    const bounded = newDisk();
+    seed(bounded, Array.from({length:513}, (_, index) => [url('bounded-' + index), Date.now(), '1']));
+    await use(bounded, () => assert.fail('Cached entries must be read by the native backend'), async native => {
+      for (let index = 0; index < 513; index++) assert.equal((await native.load(url('bounded-' + index)))[0], 49);
+      await native.load(url('bounded-512'));
+      await native.load(url('bounded-0'));
+    });
+
+    const levels = newDisk();
+    const inside = url('7/64/63.pbf');
+    const outside = url('8/128/127.pbf');
+    await use(levels, (_address, response) => response.end(Buffer.alloc(600, 4)), async native => {
+      await native.load(inside);
+      await native.load(outside);
+    });
+    const evictions = [];
+    await use(levels, (address, response) => {evictions.push(address); response.end(Buffer.of(9));}, async native => {
+      assert.equal((await native.load(inside))[0], 4, 'The global tier survived the zero ordinary quota');
+      assert.equal((await native.load(outside))[0], 9, 'The ordinary tier was evicted by the native cache');
+      assert.deepEqual(evictions, [outside]);
+    }, 0);
+
+    const queued = controlledNetwork();
+    await use(newDisk(), queued.handle, async native => {
+      const slots = Array.from({length: 8}, (_, index) => native.load(url('base-' + index)));
+      await until(() => queued.started.length === 8, 'The eight basemap slots did not start');
+      const controller = new AbortController();
+      const obsolete = native.load(url('obsolete'), controller.signal);
+      const metadata = native.load(url('tiles.json'));
+      const rails = [3430, 3431, 3432, 3433].map(x => native.load(transit.replace('/3430/', '/' + x + '/')));
+      const replies = Promise.allSettled([...slots, obsolete, metadata, ...rails]);
+      await until(() => queued.started.length === 12, 'The basemap and transit lanes did not run independently');
+      assert(!queued.started.includes(url('tiles.json')));
+      controller.abort();
+      queued.complete(url('base-0'));
+      await until(() => queued.pending.has(url('tiles.json')), 'Metadata did not take the newly available slot');
+      assert(!queued.started.includes(url('obsolete')));
+      for (const [address, {response}] of queued.pending) if (!response.writableEnded) queued.complete(address);
+      const outcomes = await replies;
+      assert.equal(outcomes.filter(outcome => outcome.status === 'fulfilled').length, 13);
+    });
+
+    const staleDisk = newDisk();
+    const stale = Array.from({length: 5}, (_, index) => url('stale-' + index));
+    seed(staleDisk, stale.map(address => [address, Date.now() - 8 * 86400_000, '8']));
+    const refresh = controlledNetwork();
+    await use(staleDisk, refresh.handle, async native => {
+      const values = await Promise.all(stale.map(address => native.load(address)));
+      assert(values.every(tile => tile[0] === 56), 'Stale tiles must return before refresh completes');
+      await until(() => refresh.started.length === 2, 'Background refresh did not use two slots');
+      const visible = native.load(url('visible'));
+      await until(() => refresh.pending.has(url('visible')), 'Stale tiles blocked an ordinary request');
+      refresh.complete(url('visible'));
+      assert.deepEqual([...await visible], [1, 2, 3]);
+      for (const address of stale) {
+        await until(() => refresh.pending.has(address), 'Queued stale tile did not refresh');
+        refresh.complete(address, 503);
+      }
+      await delay(75);
+      assert.deepEqual([...await native.load(stale[0])], [56]);
+      assert.equal(refresh.started.filter(address => address === stale[0]).length, 1);
+    });
+    let transitLoads = 0;
+    const mapDisk = newDisk();
+    await use(mapDisk, (address, response, request) => {
+      if (address === transit) {
+        transitLoads++;
+        response.writeHead(404).end();
+      } else if (address === atlas + 'tile_6_12_34.png') response.writeHead(404).end();
+      else if (address === atlas + 'black.png') response.end(Buffer.of(5, 6));
+      else if (address === atlas + 'tile_6_12_35.png') {
+        response.writeHead(302, {Location: '/?provider=' + Buffer.from(atlas + 'black.png').toString('hex')}).end();
+      } else if (address === atlasSamples + 'binary_tile_72_28.dat.gz') response.end(Buffer.of(42));
+      else assert.fail('Unexpected fixture request ' + address);
+    }, async native => {
+      assert.equal((await native.load(transit)).length, 0);
+      assert.equal((await native.load(transit)).length, 0);
+      assert.equal(transitLoads, 1);
+      assert.deepEqual([...await native.load(atlas + 'tile_6_12_34.png')], [5, 6]);
+      await assert.rejects(native.load(atlas + 'tile_6_12_35.png'), /302/);
+      assert.deepEqual([...await native.load(atlasSamples + 'binary_tile_72_28.dat.gz')], [42]);
+      await assert.rejects(native.load(atlasSamples + 'binary_tile_73_28.dat.gz'), /不支持/);
+    });
+
+    const catalogs = newDisk();
+    const airportNames = 'https://query.wikidata.org/sparql?query=';
+    const airportList = 'https://davidmegginson.github.io/ourairports-data/airports.csv';
+    let nameRequests = 0, listRequests = 0;
+    await use(catalogs, (address, response, request) => {
+      if (address === airportList) {
+        listRequests++;
+        if (listRequests === 2) response.writeHead(503).end();
+        else response.end('id,name\n1,Airport');
+      } else {
+        assert(address.startsWith(airportNames));
+        assert(decodeURIComponent(address).includes('"ZBAA"'));
+        assert.equal(request.headers.accept, 'text/csv');
+        assert.equal(request.headers['user-agent'], 'replaymod-reality');
+        nameRequests++;
+        response.end('hans,zh,hant\n北京首都,,首都');
+      }
+    }, async native => {
+      await assert.rejects(native.load(airportNames + 'test'), /不支持/);
+      await assert.rejects(native.airportName('ZBAA"'), /ICAO/);
+      assert.equal(await native.airportName('zbaa'), '北京首都');
+      assert.equal(await native.airportName('ZBAA'), '北京首都');
+      assert.equal(nameRequests, 1, 'The backend should cache the parsed name');
+      const airports = await native.airports();
+      assert.equal(airports.data, 'id,name\n1,Airport');
+      assert.deepEqual(await native.airports(), airports);
+      assert.deepEqual(await native.airports(true), airports, 'A forced refresh can fall back to the existing catalog');
+      assert.equal(listRequests, 2);
+    });
+    await use(catalogs, () => assert.fail('Restart should reuse the catalog and name from native storage'), async native => {
+      assert.equal((await native.airports()).data, 'id,name\n1,Airport');
+      assert.equal(await native.airportName('ZBAA'), '北京首都');
+    });
+
+    console.log('Native map resource service passed sharing, cancellation, prioritization, stale refresh, native disk retention and eviction.');
   } finally {
-    migration.resolve();
-    await disk?.drain();
+    delete process.env.REPLAYMOD_MAP_FIXTURE_PORT;
+    server.closeAllConnections();
+    server.close();
     fs.rmSync(directory, {recursive: true, force: true});
   }
 }
 
-async function checkFlightTerrainFile() {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'replay-flight-terrain-'));
-  try {
-    const disk = new ResourceCache(directory, 1024, async () => {});
-    const address = 'https://api.maptiler.com/tiles/terrain-rgb-v2/12/1/2.png';
-    const {PNG} = require('pngjs');
-    const pixels = Buffer.from([
-      1, 134, 160, 255, 1, 134, 161, 255, 1, 134, 162, 255, 1, 134, 163, 255,
-    ]);
-    const bytes = PNG.sync.write({width: 2, height: 2, data: pixels});
-    const expected = Buffer.concat([Buffer.from('RMRRGBA1'), Buffer.of(0, 2, 0, 2), pixels]);
-    let downloads = 0;
-    const resources = new MapResources(disk, async () => {
-      downloads++;
-      return new Response(bytes);
-    });
-    const signal = new AbortController().signal;
-    const filename = await resources.useFlightTerrainTile(address, signal, async file => {
-      assert.deepEqual(fs.readFileSync(file), expected, 'PNG uses the shared RGBA format');
-      return file;
-    });
-    assert.equal(await disk.read('maps', key(address)), null, 'Raw tiles have no duplicate V8 cache entry');
-    await resources.useFlightTerrainTile(address, signal, async file => {
-      assert.equal(file, filename);
-      await disk.setLimit(0);
-      assert(fs.existsSync(file), 'LRU cannot remove a file while the native consumer has it pinned');
-    });
-    assert.equal(downloads, 1);
-    assert(!fs.existsSync(filename), 'The cache enforces its limit when the native consumer releases the file');
-    await assert.rejects(resources.useFlightTerrainTile(url('not-dem'), signal, async () => {}), /地形瓦片地址/);
-    assert.equal(downloads, 1);
-
-    const webpAddress = address.replace('.png', '.webp');
-    const webp = Buffer.from('UklGRiIAAABXRUJQVlA4TBUAAAAvAUAAAB8whhPw0f/5jyUi7EJE/yMA', 'base64');
-    await disk.setLimit(1024);
-    const rawFile = await disk.useRawFile('maps', 'flight-dem-' + key(webpAddress),
-      async () => webp, async file => file);
-    const webpResources = new MapResources(disk, async () => {
-      downloads++;
-      return new Response(webp);
-    });
-    for (let attempt = 0; attempt < 2; attempt++) {
-      await webpResources.useFlightTerrainTile(webpAddress, signal, async file => {
-        assert.notEqual(file, rawFile);
-        assert.deepEqual(fs.readFileSync(file), expected, 'WebP uses the same RGBA format as PNG');
-      });
-    }
-    assert.equal(downloads, 2, 'The converted WebP is cached for later runs');
-  } finally {
-    fs.rmSync(directory, {recursive:true,force:true});
-  }
-}
-
-(async () => {
-  await checkSharing();
-  await checkAstronomyAtlas();
-  await checkQueues();
-  await checkRefreshAndPersistence();
-  await checkRefreshIsolation();
-  await checkSlowDownloadTiming();
-  await checkDiskIndexIsolation();
-  await checkFlightTerrainFile();
-  console.log('Map resources passed: memory reuse, shared consumers, active/queued cancellation, provider isolation, stale refresh, nonblocking writes and bounded LRU.');
-})().catch(error => {console.error(error); process.exitCode = 1;});
+main().catch(error => {console.error(error); process.exitCode = 1;});

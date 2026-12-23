@@ -2,22 +2,22 @@ import { annotationVisualGeometry } from "../renderer/render-engine/AnnotationGe
 import { mapStyleWithLanguage } from "../shared/mapLanguage";
 import { nativeBasemapStyle, styleWithAnnotations } from "../shared/nativeMapStyle";
 import { publicBasemapStyle } from "../shared/basemapStyle";
-import type { MapResources } from "./mapResources";
+import type { NativeMapResources } from "./nativeMapResources";
 import type { StyleSpecification } from "maplibre-gl";
 
 export async function loadProviderMapStyle(
-  resources: MapResources,
+  resources: Pick<NativeMapResources, "load">,
   key: string,
   language: Parameters<typeof mapStyleWithLanguage>[1],
   locale: string,
   signal: AbortSignal,
 ): Promise<StyleSpecification> {
-  const payload = await resources.load(publicBasemapStyle(key), false, signal);
+  const payload = await resources.load(publicBasemapStyle(key), signal);
   return mapStyleWithLanguage(JSON.parse(new TextDecoder().decode(payload)), language, locale);
 }
 
 export async function loadNativeExportMapStyle(
-  resources: MapResources,
+  resources: Pick<NativeMapResources, "load">,
   key: string,
   language: Parameters<typeof mapStyleWithLanguage>[1],
   locale: string,

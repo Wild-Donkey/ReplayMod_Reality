@@ -1,5 +1,6 @@
 import type {ObservationPoint} from "./astronomy";
 import {lightPollutionAtlas as atlas, lightPollutionCoverage as coverage} from "../../../shared/lightPollutionAtlas";
+import {loadMapBytes} from "../../shared/mapResource";
 
 export const lightPollutionColorKey = `${atlas}/lp/colors.html`;
 const cellsPerTile = 600;
@@ -82,9 +83,8 @@ export async function sampleLightPollution([longitude, latitude]: ObservationPoi
   const x = Math.min(cellsPerTile - 1, Math.floor((east - tileX * 5) * 120));
   const y = Math.min(cellsPerTile - 1, Math.floor((north - tileY * 5) * 120));
 
-  const response = await fetch(`${atlas}/binary_tiles/2025/binary_tile_${tileX + 1}_${tileY + 1}.dat.gz`, { signal });
-  if (!response.ok || !response.body) throw new Error(`光污染数据加载失败 (${response.status})`);
-  const stream = response.body.pipeThrough(new DecompressionStream("gzip"));
+  const bytes = await loadMapBytes(`${atlas}/binary_tiles/2025/binary_tile_${tileX + 1}_${tileY + 1}.dat.gz`, signal);
+  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
   const data = new Int8Array(await new Response(stream).arrayBuffer());
   signal.throwIfAborted();
   if (data.length !== cellsPerTile ** 2 + 1) throw new Error("光污染图块格式异常");

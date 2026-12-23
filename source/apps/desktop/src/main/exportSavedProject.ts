@@ -12,7 +12,7 @@ import { nativeMotionDataset } from "../shared/nativeMotionDataset";
 import { alignedMediaStart } from "../shared/mediaAlignment";
 import { compositeSourceDuration, OfflineFramePlan } from "../shared/overlayExport";
 import { GpuExportJob } from "./gpuExportJob";
-import { MapResources } from "./mapResources";
+import { NativeMapResources } from "./nativeMapResources";
 import { loadNativeExportMapStyle } from "./nativeExportMapStyle";
 import { NativeDatasets } from "./nativeDatasets";
 import { UserArchiveStore } from "./storage/archive";
@@ -46,7 +46,8 @@ export async function exportSavedProject(sourceRoot: string, destination: string
   const datasets = new NativeDatasets(path.join(build, "replaymod-core.exe"));
   const signal = AbortSignal.timeout(60_000);
   const cache = new ResourceCache(paths.cache, archive.settings.cacheLimitMB * 1024 * 1024, async () => {});
-  const resources = new MapResources(cache, fetch);
+  const resources = new NativeMapResources(path.join(build, "replaymod-core.exe"), paths.mapResources,
+    archive.settings.cacheLimitMB * 1024 * 1024);
   let job: GpuExportJob | undefined;
   try {
     const mediaPath = typeof media?.sourcePath === "string" ? media.sourcePath : undefined;
@@ -125,6 +126,6 @@ export async function exportSavedProject(sourceRoot: string, destination: string
     return result;
   } finally {
     datasets.close();
-    await job?.cancel();
+    await Promise.all([resources.close(), job?.cancel()]);
   }
 }
