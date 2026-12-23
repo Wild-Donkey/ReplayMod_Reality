@@ -35,7 +35,9 @@ elseif(APPLE AND REPLAYMOD_NATIVE_TARGET STREQUAL "interactive-map-mac")
   target_compile_options(interactive-map-mac PRIVATE -O2)
   target_include_directories(interactive-map-mac PRIVATE "${REPLAYMOD_MAP_FRAMEWORK}/Headers")
   find_library(IOSURFACE_FRAMEWORK IOSurface REQUIRED)
-  target_link_libraries(interactive-map-mac PRIVATE "${REPLAYMOD_MAP_FRAMEWORK}" "${IOSURFACE_FRAMEWORK}")
+  find_library(SQLITE3_LIBRARY sqlite3 REQUIRED)
+  find_library(CURL_LIBRARY curl REQUIRED)
+  target_link_libraries(interactive-map-mac PRIVATE "${REPLAYMOD_MAP_FRAMEWORK}" "${IOSURFACE_FRAMEWORK}" "${SQLITE3_LIBRARY}" "${CURL_LIBRARY}")
   set_target_properties(interactive-map-mac PROPERTIES
     BUILD_RPATH "@executable_path"
     BUILD_WITH_INSTALL_RPATH TRUE
@@ -53,7 +55,7 @@ elseif(WIN32 AND REPLAYMOD_NATIVE_TARGET MATCHES "^export-texture(-amf)?(-map)?-
   if(REPLAYMOD_MAP_SDK)
     target_compile_definitions("${exporter}" PRIVATE REPLAYMOD_NATIVE_MAP)
     target_include_directories("${exporter}" PRIVATE "${REPLAYMOD_MAP_SDK}/include")
-    target_link_libraries("${exporter}" PRIVATE "${REPLAYMOD_MAP_SDK}/lib/maplibre-native-c.lib")
+    target_link_libraries("${exporter}" PRIVATE "${REPLAYMOD_MAP_SDK}/lib/maplibre-native-c.lib" winhttp)
   endif()
   target_link_libraries("${exporter}" PRIVATE
     d3d11 dxgi d3dcompiler d2d1 dwrite mfplat mfreadwrite mfuuid ole32 uuid psapi

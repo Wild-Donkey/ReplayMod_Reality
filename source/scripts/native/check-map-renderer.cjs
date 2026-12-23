@@ -45,7 +45,7 @@ const server = createServer((_request, response) => {
 server.listen(0, '127.0.0.1', async () => {
   try {
     execFileSync(process.env.CXX || 'g++.exe', ['-std=c++17', '-O2', '-static', '-I', path.resolve(sdk, 'include'),
-      path.join(native, 'map-renderer-probe-win.cpp'), path.resolve(sdk, 'lib/maplibre-native-c.lib'), '-ld3d11', '-o', executable],
+      path.join(native, 'map-renderer-probe-win.cpp'), path.resolve(sdk, 'lib/maplibre-native-c.lib'), '-ld3d11', '-lwinhttp', '-o', executable],
     {stdio: 'inherit', windowsHide: true});
     const run = () => promisify(execFile)(executable, [`http://127.0.0.1:${server.address().port}/{z}/{x}/{y}.png`], {
       env: {...process.env, PATH: `${path.resolve(sdk, 'bin')}${path.delimiter}${process.env.PATH ?? ''}`,

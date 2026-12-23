@@ -1,8 +1,10 @@
 #pragma once
 
 #include "core/geography.h"
+#include "map-tile-retention.h"
 
 #include <maplibre_native_c.h>
+#include <array>
 #include <chrono>
 #include <algorithm>
 #include <cmath>
@@ -99,6 +101,13 @@ public:
             }
             if (runtime == MLN_HANDLE_NULL) {
                 check(mln_runtime_create(nullptr, &runtime, &diagnostic), "Create map runtime", diagnostic.message);
+            } else if (!cache.empty()) {
+                try {
+                    configure_tile_retention(std::filesystem::u8path(cache));
+                    cache_file = std::filesystem::u8path(cache);
+                } catch (const std::exception& error) {
+                    std::cerr << "Native map tile retention unavailable: " << error.what() << '\n';
+                }
             }
             mln_map_options options{sizeof(mln_map_options)};
             options.fields = MLN_MAP_OPTION_SYSTEM_FONTS_ENABLED;
@@ -142,6 +151,28 @@ public:
         wait("Load native map style URL", [&](auto completion, auto error) {
             return mln_map_set_style_url(map, {url.data(), url.size()}, completion, error);
         });
+    }
+
+    void set_tile_prefetch(uint32_t zoom_delta) {
+        mln_map_tile_options options{sizeof(mln_map_tile_options)};
+        options.fields = MLN_MAP_TILE_OPTION_PREFETCH_ZOOM_DELTA;
+        options.prefetch_zoom_delta = zoom_delta;
+        wait("Configure native map tile prefetch", [&](auto completion, auto error) {
+            return mln_map_set_tile_options(map, &options, completion, error);
+        });
+    }
+
+    const std::filesystem::path& cache_path() const { return cache_file; }
+
+    std::optional<std::array<mln_lat_lng, 4>> viewport_corners(uint32_t width, uint32_t height) {
+        const std::array<mln_screen_point, 4> points{{{0., 0.}, {double(width), 0.},
+            {double(width), double(height)}, {0., double(height)}}};
+        std::array<mln_lat_lng, 4> coordinates{};
+        Projection projection;
+        if (mln_map_projection_create(map, nullptr, &projection.handle, nullptr) != MLN_STATUS_OK ||
+            mln_map_projection_lat_lngs_for_pixels(projection.handle, points.data(), points.size(), coordinates.data(), nullptr) != MLN_STATUS_OK)
+            return {};
+        return coordinates;
     }
 
     void set_features(const std::string& source, const std::string& json) {
@@ -280,6 +311,34 @@ public:
     }
 
 private:
+    void configure_tile_retention(const std::filesystem::path& cache) {
+        const auto name = map_tile_retention::region_name;
+        auto region = await_result<std::optional<int64_t>>("List native map cache regions", [&](auto completion, auto diagnostic) {
+            return mln_runtime_list_offline_regions(runtime, completion, diagnostic);
+        }, [name](const mln_completion_result& result) -> std::optional<int64_t> {
+            for (size_t i = 0; i < result.value_count; ++i) {
+                const auto* entry = MLN_STRIDED_AT(mln_offline_region_info, result.value, result.value_size, i);
+                if (entry->metadata_size == name.size() &&
+                    std::string_view(reinterpret_cast<const char*>(entry->metadata), name.size()) == name) return entry->id;
+            }
+            return {};
+        });
+        if (!region) {
+            constexpr std::string_view style = "asset://replaymod-global-cache.json";
+            mln_offline_region_definition definition{sizeof(mln_offline_region_definition)};
+            definition.type = MLN_OFFLINE_REGION_DEFINITION_TILE_PYRAMID;
+            definition.data.tile_pyramid = {{style.data(), style.size()}, {{-85.05112878, -180.}, {85.05112878, 180.}},
+                0., 7., 1., false};
+            region = await_result<int64_t>("Create inactive native map cache region", [&](auto completion, auto diagnostic) {
+                return mln_runtime_create_offline_region(runtime, &definition,
+                    reinterpret_cast<const uint8_t*>(name.data()), name.size(), completion, diagnostic);
+            }, [](const mln_completion_result& result) {
+                return static_cast<const mln_offline_region_info*>(result.value)->id;
+            });
+        }
+        map_tile_retention::install(cache, *region);
+    }
+
     std::optional<Frame> acquire_frame() {
         mln_diagnostic diagnostic{sizeof(mln_diagnostic)};
         mln_acquired_frame acquired = MLN_HANDLE_NULL;
@@ -350,4 +409,5 @@ private:
     mln_runtime runtime = MLN_HANDLE_NULL;
     mln_map map = MLN_HANDLE_NULL;
     mln_render_session session = MLN_HANDLE_NULL;
+    std::filesystem::path cache_file;
 };

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "map-renderer.h"
+#include "map-tile-prefetch.h"
 #include "transit-selector.h"
 #include "terrain-meter.h"
 #include "footprint-geometry.h"
@@ -84,12 +85,22 @@ public:
 private:
     struct Request { Camera camera; uint64_t revision; };
 
+    static bool same_camera(const Camera& a, const Camera& b) {
+        return a.longitude == b.longitude && a.latitude == b.latitude && a.zoom == b.zoom &&
+            a.bearing == b.bearing && a.pitch == b.pitch;
+    }
+
     void run(uint32_t width, uint32_t height, double scale, const std::string& style, bool reuse_camera) noexcept {
         try {
             auto renderer = std::make_shared<NativeMapRenderer>(width, height, scale, 4,
                 reuse_camera ? MLN_MAP_MODE_STATIC : MLN_MAP_MODE_CONTINUOUS);
             if (style.rfind("https://", 0) == 0) renderer->load_style_url(style);
             else renderer->load_style(style);
+            // Use available parent tiles without prefetching a second zoom level.
+            if (!reuse_camera) renderer->set_tile_prefetch(0);
+            std::optional<map_tile_prefetch::Worker> prefetch;
+            if (!reuse_camera && scale == 1 && !renderer->cache_path().empty())
+                prefetch.emplace(renderer->cache_path(), style);
 
             TransitSelector transit_selector(style);
             TransitSelector::Filters applied_filters;
@@ -100,6 +111,8 @@ private:
             bool select_when_loaded = false;
             bool meter_when_loaded = false;
             bool viewport_redraw = false;
+            bool prefetch_when_loaded = false;
+            std::optional<bool> applied_transit_visibility;
             uint64_t sequence = 0;
             uint64_t footprint_revision = 0;
             std::optional<footprint::Geometry> footprint_geometry;
@@ -180,6 +193,7 @@ private:
                     }
                 }
                 if (transit_visible) {
+                    applied_transit_visibility = transit_visible;
                     if (!*transit_visible) select_transit = select_when_loaded = false;
                     const auto visibility = *transit_visible ? "\"visible\"" : "\"none\"";
                     for (const auto* layer : {"urban-transit-native-entrances-labels", "urban-transit-native-entrances-feed", "urban-transit-current-casing",
@@ -196,9 +210,12 @@ private:
                 } else {
                     select_when_loaded |= select_transit;
                     meter_when_loaded |= meter_terrain;
-                    if (new_request && (!rendered_camera || rendered_camera->longitude != request.camera.longitude
-                        || rendered_camera->latitude != request.camera.latitude || rendered_camera->zoom != request.camera.zoom
-                        || rendered_camera->bearing != request.camera.bearing || rendered_camera->pitch != request.camera.pitch)) {
+                    const bool camera_changed = new_request && (!rendered_camera || !same_camera(*rendered_camera, request.camera));
+                    if (prefetch && (camera_changed || basemap_visibility || transit_visible)) {
+                        prefetch->cancel();
+                        prefetch_when_loaded = true;
+                    }
+                    if (camera_changed) {
                         renderer->set_camera(request.camera);
                         rendered_camera = request.camera;
                         project_footprints = true;
@@ -211,6 +228,12 @@ private:
                     }
                     publish(std::move(frame->texture), frame->camera, request, &frame->projection, frame->full);
                     if (!frame->full) continue;
+                    if (prefetch_when_loaded && same_camera(frame->camera, request.camera)) {
+                        prefetch_when_loaded = false;
+                        if (const auto corners = renderer->viewport_corners(width, height))
+                            prefetch->submit(*corners, request.camera.longitude, request.camera.zoom,
+                                applied_basemap_visibility, applied_transit_visibility);
+                    }
                     select_transit = std::exchange(select_when_loaded, false);
                     meter_terrain = std::exchange(meter_when_loaded, false);
                 }
