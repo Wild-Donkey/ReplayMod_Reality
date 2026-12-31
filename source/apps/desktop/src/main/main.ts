@@ -45,7 +45,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
 import { access, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { app, BrowserWindow, dialog, ipcMain, shell, Menu, powerSaveBlocker, type OpenDialogOptions, type WebContents } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, shell, Menu, powerSaveBlocker, screen, type Rectangle, type OpenDialogOptions, type WebContents } from "electron";
 import { installScrollInput } from "./scrollInput";
 import { MENU_ACTION_CHANNEL, MENU_STATE_CHANNEL, type MenuAction, type MenuState } from "../shared/menu";
 import { NativeMapResources } from "./nativeMapResources";
@@ -1762,11 +1762,26 @@ ipcMain.on(MENU_STATE_CHANNEL, (event, state: MenuState) => {
 
 const createWindow = () => {
   if (shutdown.isQuitting()) return;
+  const saved = storage.state.readSync<{bounds: Rectangle; maximized:boolean; fullscreen:boolean}>("main-window");
+  let position: Partial<Rectangle> = {};
+  if (saved?.bounds && [saved.bounds.x,saved.bounds.y,saved.bounds.width,saved.bounds.height].every(Number.isFinite) &&
+      saved.bounds.width >= 1024 && saved.bounds.height >= 680) {
+    const {bounds} = saved;
+    const area = screen.getDisplayMatching(bounds).workArea;
+    const width = Math.min(bounds.width,Math.max(1024,area.width));
+    const height = Math.min(bounds.height,Math.max(680,area.height));
+    position = {
+      width,height,
+      x:Math.max(area.x,Math.min(bounds.x,area.x+area.width-width)),
+      y:Math.max(area.y,Math.min(bounds.y,area.y+area.height-height)),
+    };
+  }
   const mainWindow = new BrowserWindow({
     width: 1440,
     height: 900,
     minWidth: 1024,
     minHeight: 680,
+    ...position,
     ...windowBackgroundOptions(),
     title: "ReplayMod Reality",
     webPreferences: {
@@ -1776,6 +1791,32 @@ const createWindow = () => {
       sandbox: true,
     },
   });
+  if (saved?.maximized) mainWindow.maximize();
+  if (saved?.fullscreen) mainWindow.setFullScreen(true);
+  let windowSaveTimer: ReturnType<typeof setTimeout> | undefined;
+  const saveWindow = () => {
+    clearTimeout(windowSaveTimer);
+    windowSaveTimer = undefined;
+    try {
+      storage.state.writeSync("main-window",{
+        bounds:mainWindow.getNormalBounds(),maximized:mainWindow.isMaximized(),fullscreen:mainWindow.isFullScreen(),
+      });
+    } catch (error) {
+      console.warn("窗口位置保存失败",error);
+    }
+  };
+  const scheduleWindowSave = () => {
+    clearTimeout(windowSaveTimer);
+    windowSaveTimer = setTimeout(saveWindow,300);
+  };
+  mainWindow.on("move",scheduleWindowSave);
+  mainWindow.on("resize",scheduleWindowSave);
+  mainWindow.on("maximize",scheduleWindowSave);
+  mainWindow.on("unmaximize",scheduleWindowSave);
+  mainWindow.on("enter-full-screen",scheduleWindowSave);
+  mainWindow.on("leave-full-screen",scheduleWindowSave);
+  mainWindow.once("ready-to-show",scheduleWindowSave);
+  mainWindow.on("close",saveWindow);
 
   mainWindow.webContents.setUserAgent(
     `ReplayModReality/${app.getVersion()} (${process.platform}; Electron)`,
