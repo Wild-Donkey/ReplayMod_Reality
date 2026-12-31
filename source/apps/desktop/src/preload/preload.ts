@@ -213,7 +213,7 @@ export interface DesktopBridge {
   softwareNativeMapExportAvailable: boolean;
   amfNativeMapExportAvailable: boolean;
   openNativeMap(id: string, width: number, height: number, visibility: NativeBasemapVisibility,
-    annotations: FeatureCollection<Geometry>, preview?: boolean): Promise<boolean>;
+    annotations: FeatureCollection<Geometry>, preview?: boolean, scale?: number): Promise<boolean>;
   moveNativeMap(id: string, camera: InteractiveMapCamera, refresh?: boolean): void;
   updateNativeMapAnnotations(id: string, annotations: FeatureCollection<Geometry>): void;
   updateNativeMapOverlay(id: string, layer: InteractiveMapOverlay, features: FeatureCollection<Geometry>): void;
@@ -327,8 +327,8 @@ const bridge: DesktopBridge = Object.freeze({
   softwareNativeMapExportAvailable: bootstrap.softwareNativeMapExportAvailable === true,
   amfNativeMapExportAvailable: bootstrap.amfNativeMapExportAvailable === true,
   openNativeMap: (id: string, width: number, height: number, visibility: NativeBasemapVisibility,
-    annotations: FeatureCollection<Geometry>, preview?: boolean) =>
-    ipcRenderer.invoke("native-map:open", id, width, height, visibility, annotations, preview),
+    annotations: FeatureCollection<Geometry>, preview?: boolean, scale?: number) =>
+    ipcRenderer.invoke("native-map:open", id, width, height, visibility, annotations, preview, scale),
   moveNativeMap: (id: string, camera: InteractiveMapCamera, refresh?: boolean) =>
     ipcRenderer.send("native-map:camera", id, camera, refresh),
   updateNativeMapAnnotations: (id: string, annotations: FeatureCollection<Geometry>) => ipcRenderer.send("native-map:annotations", id, annotations),

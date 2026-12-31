@@ -46,6 +46,8 @@ export function attachNativeViewport(map: GLMap, canvas: HTMLCanvasElement, scen
     return () => {};
   }
   let resize: ReturnType<typeof setTimeout> | undefined;
+  let viewport = {width: 0, height: 0, scale: 1};
+  let displayResolution: MediaQueryList | undefined;
   const hdrCanvas = canvas.nextElementSibling as HTMLCanvasElement | null;
   let presented: ReturnType<typeof captureViewport> | undefined;
   const paintCamera = () => {
@@ -99,7 +101,7 @@ export function attachNativeViewport(map: GLMap, canvas: HTMLCanvasElement, scen
     const camera = canvas.dataset.frameCamera?.split(" ").map(Number);
     if (camera?.length !== 5 || !camera.every(Number.isFinite)) return;
     const [lng, lat, zoom, bearing, pitch] = camera;
-    const {width, height} = hdrCanvas && !hdrCanvas.hidden ? hdrCanvas : canvas;
+    const {width, height} = viewport;
     const transform = map.transform.clone();
     transform.resize(width, height, false);
     transform.setZoom(zoom);
@@ -143,10 +145,14 @@ export function attachNativeViewport(map: GLMap, canvas: HTMLCanvasElement, scen
   const start = () => {
     const {clientWidth: width, clientHeight: height} = map.getContainer();
     if (!width || !height) return;
+    const scale = bridge.nativeMapTransport === "rgba-pipe"
+      ? Math.max(1, Math.min(window.devicePixelRatio, 4, 4096 / Math.max(width, height))) : 1;
+    if (viewport.width === width && viewport.height === height && viewport.scale === scale) return;
+    viewport = {width, height, scale};
     lastPaint = undefined;
     onTerrain(null);
     delete canvas.dataset.nativeFrame;
-    session.open(width, height);
+    session.open(width, height, scale);
   };
   const scheduleResize = () => {
     paintCamera();
@@ -154,15 +160,25 @@ export function attachNativeViewport(map: GLMap, canvas: HTMLCanvasElement, scen
     clearTimeout(viewportTimer);
     resize = setTimeout(start, 120);
   };
+  const watchResolution = () => {
+    displayResolution = matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`);
+    displayResolution.addEventListener("change", resolutionChanged, {once: true});
+  };
+  const resolutionChanged = () => {
+    watchResolution();
+    scheduleResize();
+  };
   if (map.isMoving()) moveStart();
   map.on("movestart", moveStart);
   map.on("move", move);
   map.on("moveend", moveEnd);
   map.on("resize", scheduleResize);
+  if (bridge.nativeMapTransport === "rgba-pipe") watchResolution();
   start();
   return () => {
     clearTimeout(resize);
     clearTimeout(viewportTimer);
+    displayResolution?.removeEventListener("change", resolutionChanged);
     delete canvas.dataset.nativeCameraTarget;
     delete canvas.dataset.nativeCameraMoving;
     map.off("movestart", moveStart);

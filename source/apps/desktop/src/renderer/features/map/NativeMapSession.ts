@@ -78,14 +78,14 @@ export function createNativeMapSession(bridge: NonNullable<Window["replaymod"]>,
   return {
     get openedId() { return opened ? id : undefined; },
     get ready() { return ready; },
-    open(width: number, height: number) {
+    open(width: number, height: number, scale = 1) {
       close();
       const next = `replay-map-${crypto.randomUUID()}`;
       id = canvas.id = next;
       headroom = 1;
       const initial = scene.current;
       if (!options.preview) waitForFirstFrame();
-      void bridge.openNativeMap(next, width, height, initial.visibility, options.annotations(initial), options.preview).then(available => {
+      void bridge.openNativeMap(next, width, height, initial.visibility, options.annotations(initial), options.preview, scale).then(available => {
         if (id !== next) return;
         if (!available) { fail(); return; }
         opened = true;

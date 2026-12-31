@@ -160,8 +160,13 @@ export function openInteractiveTexture(options: TextureTarget, map?: MapTextureI
     let receiving: number | null = null;
     try {
       const message = JSON.parse(line) as TextureMessage;
-      const pixelData = macPixels && message.frame !== null && map
-        ? await readPixels(map.width * map.height * 4) : undefined;
+      let pixelData: MacPixelFrame["pixels"] | undefined;
+      if (macPixels && message.frame !== null) {
+        if (![message.width, message.height].every(size => Number.isInteger(size) && size >= 1 && size <= 4096)) {
+          throw new Error("Invalid native map frame dimensions");
+        }
+        pixelData = await readPixels(message.width * message.height * 4);
+      }
       polling = false;
       if (closed) {
         if (message.frame !== null) giveBack(message.frame);

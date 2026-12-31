@@ -99,8 +99,8 @@ private:
             // Use available parent tiles without prefetching a second zoom level.
             if (!reuse_camera) renderer->set_tile_prefetch(0);
             std::optional<map_tile_prefetch::Worker> prefetch;
-            if (!reuse_camera && scale == 1 && !renderer->cache_path().empty())
-                prefetch.emplace(renderer->cache_path(), style);
+            if (!reuse_camera && !renderer->cache_path().empty())
+                prefetch.emplace(renderer->cache_path(), style, scale > 1 ? 2 : 1);
 
             TransitSelector transit_selector(style);
             TransitSelector::Filters applied_filters;

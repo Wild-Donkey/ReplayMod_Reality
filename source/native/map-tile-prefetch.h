@@ -107,14 +107,14 @@ inline std::vector<Layer> parse_layers(std::string_view style) {
     return result;
 }
 
-inline std::string tile_url(std::string url, const Tile& tile, bool tms) {
+inline std::string tile_url(std::string url, const Tile& tile, bool tms, int pixel_ratio) {
     const auto replace = [&](const char* token, const std::string& value) {
         for (size_t start = 0; (start = url.find(token, start)) != std::string::npos; start += value.size())
             url.replace(start, std::char_traits<char>::length(token), value);
     };
     constexpr std::string_view hex = "0123456789abcdef";
     replace("{prefix}", {hex[tile.x & 15], hex[tile.y & 15]});
-    replace("{ratio}", "");
+    replace("{ratio}", pixel_ratio == 2 ? "@2x" : "");
     replace("{z}", std::to_string(tile.z));
     replace("{x}", std::to_string(tile.x));
     replace("{y}", std::to_string(tms ? (1 << tile.z) - 1 - tile.y : tile.y));
@@ -157,7 +157,7 @@ inline std::string fits_budget(int zoom, size_t bytes) {
     return ambient + "-" + retained + "+" + size + "<=50000000";
 }
 
-inline void save_tile(const map_cache::Database& database, const std::string& key, const Tile& tile,
+inline void save_tile(const map_cache::Database& database, const std::string& key, const Tile& tile, int pixel_ratio,
                       const map_background_http::Response& response, const map_background_http::Cancelled& cancelled) {
     if (response.status != 200 || response.body.empty() || cancelled()) return;
     auto cache_control = response.header("cache-control");
@@ -175,7 +175,7 @@ inline void save_tile(const map_cache::Database& database, const std::string& ke
     const auto tile_values = std::to_string(tile.z) + "," + std::to_string(tile.x) + "," + std::to_string(tile.y);
     // A prefetch can use unused capacity, but never evicts an existing tile.
     database.exec("INSERT OR IGNORE INTO tiles (url_template,pixel_ratio,z,x,y,expires,modified,etag,data,compressed,accessed,must_revalidate) "
-        "SELECT " + key + ",1," + tile_values + "," + std::to_string(expires) + "," +
+        "SELECT " + key + "," + std::to_string(pixel_ratio) + "," + tile_values + "," + std::to_string(expires) + "," +
         (modified < 0 ? "NULL" : std::to_string(modified)) + "," + sql_string(response.header("etag")) + "," +
         sql_blob(response.body) + ",0," + std::to_string(now) + "," +
         (cache_control.find("must-revalidate") == cache_control.npos ? "0" : "1") +
@@ -184,9 +184,9 @@ inline void save_tile(const map_cache::Database& database, const std::string& ke
 
 class Worker {
 public:
-    Worker(std::filesystem::path cache, const std::string& style)
+    Worker(std::filesystem::path cache, const std::string& style, int pixel_ratio)
         : cache(std::move(cache)), sources(native_json::json_member(style, "sources")), layers(parse_layers(style)),
-          thread([this] { run(); }) {}
+          pixel_ratio(pixel_ratio), thread([this] { run(); }) {}
 
     ~Worker() {
         {
@@ -291,13 +291,13 @@ private:
                 const auto& tile = tiles[offset];
                 const auto key = sql_string(source.tile);
                 if (database.number("SELECT EXISTS(SELECT 1 FROM tiles WHERE url_template=" + key +
-                    " AND pixel_ratio=1 AND z=" + std::to_string(tile.z) + " AND x=" + std::to_string(tile.x) +
+                    " AND pixel_ratio=" + std::to_string(pixel_ratio) + " AND z=" + std::to_string(tile.z) + " AND x=" + std::to_string(tile.x) +
                     " AND y=" + std::to_string(tile.y) + ")")) continue;
                 if (!database.number("SELECT " + fits_budget(tile.z, 1))) continue;
-                const auto url = tile_url(source.tile, tile, source.tms);
+                const auto url = tile_url(source.tile, tile, source.tms, pixel_ratio);
                 if (url.empty()) continue;
                 ++requests;
-                if (const auto response = http.get(url, cancelled)) save_tile(database, key, tile, *response, cancelled);
+                if (const auto response = http.get(url, cancelled)) save_tile(database, key, tile, pixel_ratio, *response, cancelled);
             }
             if (!any) return;
         }
@@ -306,6 +306,7 @@ private:
     std::filesystem::path cache;
     std::string sources;
     std::vector<Layer> layers;
+    int pixel_ratio;
     std::map<std::string, Source> resolved;
     std::mutex mutex;
     std::condition_variable changed;

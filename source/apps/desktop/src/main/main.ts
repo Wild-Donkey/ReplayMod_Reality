@@ -574,7 +574,7 @@ const interactiveMaps = new Map<string, {close(): void; submit(camera: Interacti
   updateOverlay(layer: InteractiveMapOverlay, features: FeatureCollection<Geometry>): void;
   updateAnnotations(annotations: FeatureCollection<Geometry>): void; updateFootprints(coordinates: Float64Array | readonly (readonly (readonly [number, number])[])[]): void}>();
 ipcMain.handle("native-map:open", async (event, id: string, width: number, height: number, visibility: NativeBasemapVisibility,
-  annotations: FeatureCollection<Geometry>, preview = false) => {
+  annotations: FeatureCollection<Geometry>, preview = false, scale = 1) => {
   const sender = event.sender;
   const frame = event.senderFrame;
   const runtime = interactiveMapRuntime();
@@ -582,7 +582,8 @@ ipcMain.handle("native-map:open", async (event, id: string, width: number, heigh
   if (!frame || frame !== sender.mainFrame || !runtime) return false;
   const {libraries, executable, transport} = runtime;
   if (typeof id !== "string" || !/^replay-map-[\w:_-]{1,64}$/.test(id) ||
-      ![width, height].every(size => Number.isInteger(size) && size >= 1 && size <= 4096)) {
+      ![width, height].every(size => Number.isInteger(size) && size >= 1 && size <= 4096) ||
+      !Number.isFinite(scale) || scale < 1 || scale > 4 || Math.round(Math.max(width, height) * scale) > 4096) {
     throw new Error("无效的原生地图画布参数");
   }
   const key = `${sender.id}:${id}`;
@@ -656,7 +657,7 @@ ipcMain.handle("native-map:open", async (event, id: string, width: number, heigh
       : preview ? {version: 8 as const, sources: {}, layers: []} : offlineNativeBasemapStyle;
     const withAnnotations = styleWithAnnotations(basemap, annotationVisualGeometry(annotations));
     const style = preview ? withAnnotations : styleWithNativeViewportOverlays(withAnnotations);
-    texture = openInteractiveMapTexture({executable, libraries, transport, width, height, scale: 1, preview,
+    texture = openInteractiveMapTexture({executable, libraries, transport, width, height, scale, preview,
       style: JSON.stringify(style), cachePath: nativeMapCachePath, target: frame, displayPid: sender.getOSProcessId(), canvasId: id,
       onError: error => {
         console.warn("Native map display failed", error);

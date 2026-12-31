@@ -14,8 +14,10 @@ const {PNG} = require('pngjs');
 // reach the actual frame while the server is holding back the green tile.
 const executable = path.resolve(__dirname, '../../native/build/interactive-map-mac');
 const size = 64;
-const frameBytes = size * size * 4;
-const center = (size * (size / 2) + size / 2) * 4;
+const scale = process.argv.includes('--retina') ? 2 : 1;
+const physicalSize = size * scale;
+const frameBytes = physicalSize * physicalSize * 4;
+const center = (physicalSize * (physicalSize / 2) + physicalSize / 2) * 4;
 const tile = (red, green, blue) => {
   const image = new PNG({width: 256, height: 256});
   image.data.fill(Buffer.of(red, green, blue, 255));
@@ -47,7 +49,7 @@ const server = createServer((request, response) => {
     response.once('close', () => pending.delete(response));
   }
 });
-const template = () => `http://127.0.0.1:${server.address().port}/{z}/{x}/{y}.png`;
+const template = () => `http://127.0.0.1:${server.address().port}/{z}/{x}/{y}{ratio}.png`;
 const fixtureStyle = () => ({
   version: 8,
   sources: {fixture: {type: 'raster', tileSize: 512, url: `http://127.0.0.1:${server.address().port}/tilejson.json`}},
@@ -56,7 +58,7 @@ const fixtureStyle = () => ({
 });
 
 async function withMap(cachePath, check) {
-  const child = spawn(executable, ['--interactive-map', String(size), String(size), '1'], {
+  const child = spawn(executable, ['--interactive-map', String(size), String(size), String(scale)], {
     stdio: ['pipe', 'pipe', 'inherit', 'pipe'],
     env: {...process.env, REPLAYMOD_NATIVE_MAP_CACHE: cachePath},
     timeout: 15000,
@@ -168,8 +170,8 @@ async function run() {
     console.log('Native map reused cached parent tiles in memory and on disk, then replaced them with the exact tiles.');
 
     requestedPaths.length = 0;
-    const ring = ['/4/7/6.png', '/4/8/6.png', '/4/9/6.png', '/4/7/7.png',
-      '/4/9/7.png', '/4/7/8.png', '/4/8/8.png', '/4/9/8.png'];
+    const ring = ['/4/7/6', '/4/8/6', '/4/9/6', '/4/7/7', '/4/9/7', '/4/7/8', '/4/8/8', '/4/9/8']
+      .map(tilePath => tilePath + (scale === 2 ? '@2x.png' : '.png'));
     await withMap(cache, async (move, waitForPixel) => {
       move(5, 2);
       await waitForPixel(5, Buffer.of(0, 0, 255));
