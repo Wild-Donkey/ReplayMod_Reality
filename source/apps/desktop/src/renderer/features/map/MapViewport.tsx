@@ -140,6 +140,7 @@ interface MapViewportProps {
   onPointSelect: (timestamp: number) => void;
   onPointerLocation: (location: TerrainProfilePoint | null) => void;
   pointDataset: PointDataset | null;
+  viewportDataset?: PointDataset | null;
   flightRoutes: readonly (readonly [number, number])[][];
   flightRouteSegments: readonly FlightRouteSegment[];
   /** 已确认航班涉及的机场坐标（数据层已按机场去重），小比例尺下绘制端点光点。 */
@@ -160,6 +161,7 @@ export function MapViewport({
   onPointSelect,
   onPointerLocation,
   pointDataset,
+  viewportDataset = pointDataset,
   flightRoutes,
   flightRouteSegments,
   flightAirports,
@@ -167,7 +169,8 @@ export function MapViewport({
 }: MapViewportProps) {
   const astronomyActive = astronomy !== null;
   const [lightPollutionExposure, setLightPollutionExposure] = useState(defaultLightPollutionExposure);
-  const restoreCameraRef = useRef(Boolean(readCached("map-camera", null)));
+  const viewportDatasetRef = useRef<PointDataset | null>(null);
+  const restoredCameraRef = useRef(false);
   const [terrainAppearance,setTerrainAppearance] = useState<TerrainAppearance | null>(null);
   const [nativeTerrainRamps, setNativeTerrainRamps] = useState<NativeTerrainLegendData | null>(null);
   const [elevationUnavailable, setElevationUnavailable] = useState(false);
@@ -231,7 +234,11 @@ export function MapViewport({
     let baseStyleReady = false;
     let roadOverlay: RoadOverlay | null = null;
     let buildingOverlay: BuildingHeightOverlay | null = null;
-    const camera = readCached<{center: [number, number]; zoom: number; bearing: number; pitch: number} | null>("map-camera", null);
+    const storedCamera = readCached<{center: [number, number]; zoom: number; bearing: number; pitch: number} | null>("map-camera", null);
+    const camera = storedCamera && Array.isArray(storedCamera.center) && storedCamera.center.length===2 &&
+      [...storedCamera.center,storedCamera.zoom,storedCamera.bearing,storedCamera.pitch].every(Number.isFinite) &&
+      Math.abs(storedCamera.center[1]) <= 90 ? storedCamera : null;
+    restoredCameraRef.current = camera !== null;
     setElevationUnavailable(false);
     let map: maplibregl.Map;
     try {
@@ -254,7 +261,16 @@ export function MapViewport({
       onMapViewStateChange?.({longitude:center.lng,latitude:center.lat,zoom:map.getZoom(),bearing:map.getBearing(),pitch:map.getPitch()});
     };
     publishCamera();
-    map.on("move", publishCamera);
+    const saveCamera = () => {
+      if (!baseStyleReady) return;
+      const center = map.getCenter();
+      writeCached("map-camera", { center: [center.lng, center.lat], zoom: map.getZoom(), bearing: map.getBearing(), pitch: map.getPitch() });
+    };
+    const cameraChanged = () => {
+      publishCamera();
+      saveCamera();
+    };
+    map.on("move", cameraChanged);
     const hdr = nativeBasemap ? undefined : presentHDR(map.getCanvas());
     if (hdr) map.on("render", hdr.render);
     const basemap = map;
@@ -262,7 +278,12 @@ export function MapViewport({
     // Configure the visible layers before the first tile/glyph requests, rather
     // than waiting for a fully rendered provider style we immediately replace.
     basemap.once("style.load", () => {
+      // Apply the workspace camera after MapLibre's own style-load camera setup,
+      // before the native viewport samples its first view.
+      if (camera) map.jumpTo(camera);
       baseStyleReady = true;
+      if (camera) saveCamera();
+      publishCamera();
       mapRef.current = map;
       if (nativeBasemap) {
         const canvas = nativeCanvas.current;
@@ -294,11 +315,6 @@ export function MapViewport({
     basemap.on("error", event => {
       if ("sourceId" in event && (event.sourceId === "elevation-glass" || event.sourceId === "ocean-elevation-glass")) setElevationUnavailable(true);
     });
-    const saveCamera = () => {
-      const center = map.getCenter();
-      writeCached("map-camera", { center: [center.lng, center.lat], zoom: map.getZoom(), bearing: map.getBearing(), pitch: map.getPitch() });
-    };
-    map.on("moveend", saveCamera);
     // MapLibre defaults: trackpad 1/100, wheel 1/450, touch scale 1.
     map.scrollZoom.setZoomRate(2 / 100);
     map.scrollZoom.setWheelZoomRate(2 / 450);
@@ -332,7 +348,7 @@ export function MapViewport({
       elevationController.abort();
       channels.destroy();
       if (hdr) map.off("render", hdr.render);
-      map.off("move", publishCamera);
+      map.off("move", cameraChanged);
       hdr?.dispose();
       footprintDensityRef.current = null;
       if(buildingOverlayRef.current===buildingOverlay)buildingOverlayRef.current=null;
@@ -875,16 +891,19 @@ export function MapViewport({
       },
     });
 
-    if (restoreCameraRef.current) {
-      restoreCameraRef.current = false;
-      return () => {
-        lodChannels.destroy();
-      };
-    }
+    return () => { lodChannels.destroy(); };
+  }, [pointDataset, renderedFootprint, status, scene, nativeBasemap, nativeFootprint, excludedFootprintIntervals]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || status !== "ready" || !viewportDataset || viewportDatasetRef.current === viewportDataset) return;
+    const restore = !viewportDatasetRef.current && restoredCameraRef.current;
+    viewportDatasetRef.current = viewportDataset;
+    if (restore) return;
     map.fitBounds(
       [
-        [pointDataset.bounds[0], pointDataset.bounds[1]],
-        [pointDataset.bounds[2], pointDataset.bounds[3]],
+        [viewportDataset.bounds[0], viewportDataset.bounds[1]],
+        [viewportDataset.bounds[2], viewportDataset.bounds[3]],
       ],
       {
         padding: {
@@ -897,10 +916,7 @@ export function MapViewport({
         maxZoom: 13,
       },
     );
-    return () => {
-      lodChannels.destroy();
-    };
-  }, [pointDataset, renderedFootprint, status, scene, nativeBasemap, nativeFootprint, excludedFootprintIntervals]);
+  }, [viewportDataset,status]);
 
   useEffect(() => {
     const mapReady = mapRef.current;

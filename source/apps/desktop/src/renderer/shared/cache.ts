@@ -4,7 +4,10 @@ import { TRANSIT_TILE_ORIGIN } from "../../shared/transitTiles";
 import { loadMapBytes } from "./mapResource";
 
 const state: Record<string, unknown> = { ...window.replaymod?.workspaceState };
+const viewportKeys = new Set(["map-camera","timeline-view","timeline-media-view","currentTime"]);
 let timer: ReturnType<typeof setTimeout> | undefined;
+let viewportTimer: ReturnType<typeof setTimeout> | undefined;
+let viewportUpdates: Record<string,unknown> = {};
 let failure = "";
 let saveRevision = 0;
 export const cacheError = () => failure;
@@ -20,12 +23,41 @@ const flush = async () => {
     if (revision === saveRevision) failure = String(error);
   }
 };
-window.addEventListener("beforeunload", flush);
+function takeViewportUpdates() {
+  clearTimeout(viewportTimer);
+  viewportTimer = undefined;
+  const updates = viewportUpdates;
+  viewportUpdates = {};
+  return updates;
+}
+const flushViewport = async () => {
+  const updates = takeViewportUpdates();
+  try { failure = await window.replaymod?.saveViewportState?.(updates) ?? ""; }
+  catch (error) { failure = String(error); }
+};
+window.addEventListener("beforeunload", () => {
+  if (viewportTimer !== undefined) {
+    try { failure = window.replaymod?.flushViewportState?.(takeViewportUpdates()) ?? ""; }
+    catch (error) { failure = String(error); }
+  }
+  if (timer === undefined) return;
+  clearTimeout(timer);
+  timer = undefined;
+  try { failure = window.replaymod?.flushWorkspaceState?.(state) ?? ""; }
+  catch (error) { failure = String(error); }
+});
 export function readCached<T>(key: string, fallback: T): T {
   return Object.hasOwn(state, key) ? state[key] as T : fallback;
 }
 export function writeCached(key: string, value: unknown) {
   state[key] = value;
+  if (viewportKeys.has(key)) {
+    if (window.replaymod?.saveViewportState) {
+      viewportUpdates[key] = value;
+      viewportTimer ??= setTimeout(flushViewport, 350);
+      return;
+    }
+  }
   clearTimeout(timer);
   timer = setTimeout(flush, 500);
 }

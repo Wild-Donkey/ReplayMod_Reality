@@ -638,6 +638,7 @@ export function App() {
             onPointSelect={selectMapPoint}
             onPointerLocation={setPointerLocation}
             pointDataset={pointDataset}
+            viewportDataset={rawPointDataset}
             flightRoutes={flightRoutes}
             flightRouteSegments={flightRouteSegments}
             flightAirports={flightAirports}

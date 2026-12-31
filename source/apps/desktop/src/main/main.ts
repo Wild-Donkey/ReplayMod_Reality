@@ -537,6 +537,8 @@ function interactiveMapRuntime() {
 }
 
 let frontendReady = false;
+const viewportKeys = ["map-camera","timeline-view","timeline-media-view","currentTime"] as const;
+const viewportState = storage.state.readSync<Record<string,unknown>>("workspace-view") ?? {};
 app.on("second-instance", () => {
   const window = BrowserWindow.getAllWindows()[0];
   if (!window) {
@@ -552,7 +554,8 @@ ipcMain.on("storage:bootstrap", event => {
   const nativeWindows = !offscreen && process.platform === "win32";
   const softwareMapExport = !offscreen && Boolean(nativeMapRuntime());
   const amfMapExport = !offscreen && Boolean(nativeMapRuntime(true));
-  event.returnValue = {state: offscreen ? {} : userArchive.workspace, directory: storage.paths.cache,
+  event.returnValue = {state: offscreen ? {} : {...userArchive.workspace,...viewportState}, directory: storage.paths.cache,
+    viewportCache: !offscreen,
     settings: userArchive.settings,
     gpuExportAvailable: !offscreen && gpuExportAvailable(),
     nativeMainMapRequired: nativeWindows || !offscreen && process.platform === "darwin",
@@ -781,12 +784,30 @@ ipcMain.on("settings:save", (event, value: unknown) => {
     event.returnValue = null;
   } catch { event.returnValue = "配置保存失败，请检查配置格式及应用数据目录权限。"; }
 });
-ipcMain.handle("workspace:save", (_event, state: Record<string, unknown>) => {
+function saveWorkspace(state: Record<string, unknown>) {
   try {
     if (!state || typeof state !== "object" || Array.isArray(state)) throw new Error("缓存状态无效");
     updateUserArchive(current=>({...current,workspace:state}));
     return null;
   } catch (error) { return String(error); }
+}
+ipcMain.handle("workspace:save", (_event, state: Record<string, unknown>) => saveWorkspace(state));
+ipcMain.on("workspace:flush", (event, state: Record<string, unknown>) => {
+  event.returnValue = saveWorkspace(state);
+});
+function saveViewport(update: Record<string,unknown>) {
+  try {
+    if (!update || Buffer.byteLength(JSON.stringify(update))>8192) throw new Error("视角缓存无效");
+    const next = {...viewportState};
+    for (const key of viewportKeys) if (Object.hasOwn(update,key)) next[key]=update[key];
+    storage.state.writeSync("workspace-view",next);
+    Object.assign(viewportState,next);
+    return null;
+  } catch (error) { return String(error); }
+}
+ipcMain.handle("workspace:save-view", (_event, update: Record<string,unknown>) => saveViewport(update));
+ipcMain.on("workspace:flush-view", (event, update: Record<string,unknown>) => {
+  event.returnValue = saveViewport(update);
 });
 ipcMain.handle("cache:open", () => shell.openPath(storage.paths.cache));
 ipcMain.handle("cache:usage", async () => {

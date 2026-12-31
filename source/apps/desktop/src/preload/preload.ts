@@ -247,6 +247,9 @@ export interface DesktopBridge {
   readonly workspaceState: Record<string, unknown>;
   readonly cacheDirectory: string;
   saveWorkspaceState(state: Record<string, unknown>): Promise<string | null>;
+  flushWorkspaceState(state: Record<string, unknown>): string | null;
+  saveViewportState?(state: Record<string, unknown>): Promise<string | null>;
+  flushViewportState?(state: Record<string, unknown>): string | null;
   openCacheDirectory(): Promise<string>;
   getCacheUsage(): Promise<{ bytes: number; entries: number }>;
   listBuildingCache(source: string): Promise<string[]>;
@@ -381,6 +384,11 @@ const bridge: DesktopBridge = Object.freeze({
   workspaceState: bootstrap.state,
   cacheDirectory: bootstrap.directory,
   saveWorkspaceState: (state: Record<string, unknown>) => ipcRenderer.invoke("workspace:save", state),
+  flushWorkspaceState: (state: Record<string, unknown>) => ipcRenderer.sendSync("workspace:flush", state),
+  ...(bootstrap.viewportCache ? {
+    saveViewportState: (state: Record<string,unknown>) => ipcRenderer.invoke("workspace:save-view",state),
+    flushViewportState: (state: Record<string,unknown>) => ipcRenderer.sendSync("workspace:flush-view",state),
+  } : {}),
   openCacheDirectory: () => ipcRenderer.invoke("cache:open"),
   getCacheUsage: () => ipcRenderer.invoke("cache:usage"),
   listBuildingCache: (source: string) => ipcRenderer.invoke("cache:buildings-list", source),
