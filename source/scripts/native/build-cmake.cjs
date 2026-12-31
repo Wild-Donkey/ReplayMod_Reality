@@ -35,7 +35,14 @@ function buildNativeTarget(target, output, {force = false, isolated = false, def
   };
 
   console.log(`Building ${target}...`);
-  if (!existsSync(path.join(build, useMake ? 'Makefile' : 'build.ninja'))) run(['-S', native, '-B', build, ...settings]);
+  const buildFile = path.join(build, useMake ? 'Makefile' : 'build.ninja');
+  const cacheFile = path.join(build, 'CMakeCache.txt');
+  // Make also needs this generated file when reusing a cached build directory.
+  const dependencyTimestamp = path.join(build, 'CMakeFiles', `${target}.dir`, 'compiler_depend.ts');
+  if (!existsSync(buildFile) || !existsSync(cacheFile) ||
+      (useMake && !existsSync(dependencyTimestamp))) {
+    run(['-S', native, '-B', build, ...settings]);
+  }
   run(['--build', build, '--target', target,
     ...(useMake ? ['--parallel', String(availableParallelism())] : []),
     ...(force ? ['--clean-first'] : []),
