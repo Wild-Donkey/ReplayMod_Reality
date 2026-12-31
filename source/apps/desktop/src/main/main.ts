@@ -572,7 +572,7 @@ const interactiveMaps = new Map<string, {close(): void; submit(camera: Interacti
   meterTerrain(): void;
   setHdrHeadroom(headroom: number): void;
   updateOverlay(layer: InteractiveMapOverlay, features: FeatureCollection<Geometry>): void;
-  updateAnnotations(annotations: FeatureCollection<Geometry>): void; updateFootprints(coordinates: Float64Array | readonly (readonly (readonly [number, number])[])[], coarse: boolean): void}>();
+  updateAnnotations(annotations: FeatureCollection<Geometry>): void; updateFootprints(coordinates: Float64Array | readonly (readonly (readonly [number, number])[])[]): void}>();
 ipcMain.handle("native-map:open", async (event, id: string, width: number, height: number, visibility: NativeBasemapVisibility,
   annotations: FeatureCollection<Geometry>, preview = false) => {
   const sender = event.sender;
@@ -627,7 +627,7 @@ ipcMain.handle("native-map:open", async (event, id: string, width: number, heigh
     selectTransit() { if (apiKey) texture?.selectTransit(); },
     meterTerrain() { if (apiKey && basemapVisibility.elevation) texture?.meterTerrain(); },
     setHdrHeadroom(headroom: number) { texture?.setHdrHeadroom(headroom); },
-    updateFootprints(coordinates: Float64Array | readonly (readonly (readonly [number, number])[])[], coarse: boolean) {
+    updateFootprints(coordinates: Float64Array | readonly (readonly (readonly [number, number])[])[]) {
       if (!texture) return;
       if (!(coordinates instanceof Float64Array)) {
         texture.updateFootprints(JSON.stringify({type: "MultiLineString", coordinates}));
@@ -635,7 +635,7 @@ ipcMain.handle("native-map:open", async (event, id: string, width: number, heigh
       }
       const positions = [];
       for (let index = 0; index < coordinates.length; index += 2) positions.push([coordinates[index], coordinates[index + 1]]);
-      texture.updateFootprints(JSON.stringify({type: "Feature", properties: {coarse}, geometry: {type: "MultiPoint", coordinates: positions}}));
+      texture.updateFootprints(JSON.stringify({type: "MultiPoint", coordinates: positions}));
     },
     close() {
       sender.removeListener("destroyed", session.close);
@@ -655,7 +655,7 @@ ipcMain.handle("native-map:open", async (event, id: string, width: number, heigh
     const basemap = base ? (preview ? base.style : styleWithNativeTransit(base.style, apiKey, visibility.transit !== false))
       : preview ? {version: 8 as const, sources: {}, layers: []} : offlineNativeBasemapStyle;
     const withAnnotations = styleWithAnnotations(basemap, annotationVisualGeometry(annotations));
-    const style = preview ? withAnnotations : styleWithNativeViewportOverlays(withAnnotations, transport === "rgba-pipe");
+    const style = preview ? withAnnotations : styleWithNativeViewportOverlays(withAnnotations);
     texture = openInteractiveMapTexture({executable, libraries, transport, width, height, scale: 1, preview,
       style: JSON.stringify(style), cachePath: nativeMapCachePath, target: frame, displayPid: sender.getOSProcessId(), canvasId: id,
       onError: error => {
@@ -706,15 +706,15 @@ ipcMain.on("native-map:annotations", (event, id: string, annotations: FeatureCol
   }
 });
 ipcMain.on("native-map:overlay", (event, id: string, layer: InteractiveMapOverlay, features: FeatureCollection<Geometry>) => {
-  if ((layer === "cursor" || layer === "flights" || layer === "airports") &&
+  if ((layer === "flights" || layer === "airports") &&
       features?.type === "FeatureCollection" && Array.isArray(features.features)) {
     interactiveMaps.get(`${event.sender.id}:${id}`)?.updateOverlay(layer, features);
   }
 });
-ipcMain.on("native-map:footprints", (event, id: string, coordinates: Float64Array | readonly (readonly (readonly [number, number])[])[], coarse = true) => {
+ipcMain.on("native-map:footprints", (event, id: string, coordinates: Float64Array | readonly (readonly (readonly [number, number])[])[]) => {
   if ((coordinates instanceof Float64Array && coordinates.length <= 160000 && coordinates.length % 2 === 0) ||
       (Array.isArray(coordinates) && coordinates.every(Array.isArray) && coordinates.reduce((sum, path) => sum + path.length, 0) <= 80000)) {
-    interactiveMaps.get(`${event.sender.id}:${id}`)?.updateFootprints(coordinates, coarse !== false);
+    interactiveMaps.get(`${event.sender.id}:${id}`)?.updateFootprints(coordinates);
   }
 });
 ipcMain.on("native-map:close", (event, id: string) => interactiveMaps.get(`${event.sender.id}:${id}`)?.close());

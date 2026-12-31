@@ -12,12 +12,9 @@ inline std::string read_style(std::istream& input) {
     return style;
 }
 
-enum class FootprintPresentation { density, style_layer };
-
 class Commands {
 public:
-    Commands(InteractiveMapRenderer& renderer, FootprintPresentation presentation)
-        : renderer(renderer), presentation(presentation) {}
+    explicit Commands(InteractiveMapRenderer& renderer) : renderer(renderer) {}
 
     void refresh_display() { refresh_output = true; }
 
@@ -26,13 +23,10 @@ public:
         if (line.rfind("annotations ", 0) == 0) {
             annotations = feature_data(line, 12);
         } else if (line.rfind("footprints ", 0) == 0) {
-            auto data = feature_data(line, 11);
-            if (presentation == FootprintPresentation::style_layer)
-                overlays.insert_or_assign("replaymod-footprints", std::move(data));
-            else footprints = std::move(data);
+            footprints = feature_data(line, 11);
         } else if (line.rfind("stations ", 0) == 0) {
             stations = feature_data(line, 9);
-        } else if (line.rfind("cursor ", 0) == 0 || line.rfind("flights ", 0) == 0 || line.rfind("airports ", 0) == 0) {
+        } else if (line.rfind("flights ", 0) == 0 || line.rfind("airports ", 0) == 0) {
             const auto separator = line.find(' ');
             overlays.insert_or_assign("replaymod-" + line.substr(0, separator), feature_data(line, separator + 1));
         } else if (line == "transit-visibility 0" || line == "transit-visibility 1") {
@@ -79,7 +73,6 @@ private:
     }
 
     InteractiveMapRenderer& renderer;
-    FootprintPresentation presentation;
     std::optional<std::string> annotations, footprints, stations;
     std::map<std::string, std::string> overlays;
     std::optional<bool> transit_visible;

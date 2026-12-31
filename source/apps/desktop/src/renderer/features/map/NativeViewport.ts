@@ -1,7 +1,6 @@
 import {LngLat, type Map as GLMap} from "maplibre-gl";
 import type {ReplayScene} from "../../render-engine/ReplayScene";
 import {legacyMapAnnotationGeometry} from "../../render-engine/AnnotationGeometry";
-import {synchronizedPoint} from "../../render-engine/SynchronizedPoint";
 import type {Feature, Geometry} from "geojson";
 import type {PhotoPoints} from "../../render-engine/PhotoPoints";
 import {nativeFootprintGeometry} from "../../render-engine/FootprintDensityPass";
@@ -13,8 +12,6 @@ import {captureViewport, reprojectViewport} from "./ViewportReprojection";
 
 const emptyAnnotations = {type: "FeatureCollection" as const, features: []};
 const emptyCoordinates = new Float64Array();
-const useCoarseFootprint = (footprint: ReplayScene["current"]["footprint"]) =>
-  Boolean(footprint?.coarse || footprint?.mode === "line" && !footprint.nativePaths);
 const photoGeometry = new WeakMap<PhotoPoints, Feature<Geometry>>();
 
 function featureGeometry({visibility, annotationGeometry, photos}: ReplayScene["current"]) {
@@ -55,17 +52,6 @@ export function attachNativeViewport(map: GLMap, canvas: HTMLCanvasElement, scen
     if (!presented) return;
     canvas.style.transform = reprojectViewport(map.transform, presented);
     if (hdrCanvas) hdrCanvas.style.transform = canvas.style.transform;
-  };
-  let lastCursor: readonly [number, number] | null = null;
-  const syncCursor = () => {
-    const id = session.openedId;
-    if (!id) return;
-    const point = synchronizedPoint(scene.current, scene.clock.current);
-    if (point?.[0] === lastCursor?.[0] && point?.[1] === lastCursor?.[1]) return;
-    lastCursor = point ? [point[0], point[1]] : null;
-    bridge.updateNativeMapOverlay(id, "cursor", lastCursor ? {type: "FeatureCollection", features: [{
-      type: "Feature", properties: {}, geometry: {type: "Point", coordinates: [...lastCursor]},
-    }]} : emptyAnnotations);
   };
   let viewportTimer: ReturnType<typeof setTimeout> | undefined;
   const refreshViewport = () => {
@@ -140,27 +126,23 @@ export function attachNativeViewport(map: GLMap, canvas: HTMLCanvasElement, scen
       refreshViewport();
       if (initial.visibility.transit !== visibility.transit) bridge.setNativeMapTransitVisible(id, visibility.transit);
       const coordinates = visibility.trajectory ? nativeFootprintGeometry(footprint) : undefined;
-      if (coordinates) bridge.updateNativeMapFootprints(id, coordinates, useCoarseFootprint(footprint));
+      if (coordinates) bridge.updateNativeMapFootprints(id, coordinates);
       move();
-      syncCursor();
     },
     onScene(id, before, snapshot) {
       const {visibility} = snapshot;
-      syncCursor();
       if (before.visibility.transit !== visibility.transit) bridge.setNativeMapTransitVisible(id, visibility.transit);
       if (visibility.transit && !before.visibility.transit || visibility.elevation && !before.visibility.elevation) refreshViewport();
       const shown = visibility.trajectory ? nativeFootprintGeometry(snapshot.footprint) : undefined;
       const prior = before.visibility.trajectory ? nativeFootprintGeometry(before.footprint) : undefined;
-      const coarse = useCoarseFootprint(snapshot.footprint);
-      if (shown !== prior || shown && coarse !== useCoarseFootprint(before.footprint)) {
-        bridge.updateNativeMapFootprints(id, shown ?? emptyCoordinates, coarse);
+      if (shown !== prior) {
+        bridge.updateNativeMapFootprints(id, shown ?? emptyCoordinates);
       }
     },
   });
   const start = () => {
     const {clientWidth: width, clientHeight: height} = map.getContainer();
     if (!width || !height) return;
-    lastCursor = null;
     lastPaint = undefined;
     onTerrain(null);
     delete canvas.dataset.nativeFrame;
@@ -177,10 +159,8 @@ export function attachNativeViewport(map: GLMap, canvas: HTMLCanvasElement, scen
   map.on("move", move);
   map.on("moveend", moveEnd);
   map.on("resize", scheduleResize);
-  const unsubscribeClock = scene.clock.subscribe(syncCursor);
   start();
   return () => {
-    unsubscribeClock();
     clearTimeout(resize);
     clearTimeout(viewportTimer);
     delete canvas.dataset.nativeCameraTarget;

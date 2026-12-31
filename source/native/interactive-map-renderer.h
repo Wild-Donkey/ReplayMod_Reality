@@ -117,12 +117,14 @@ private:
             uint64_t footprint_revision = 0;
             std::optional<footprint::Geometry> footprint_geometry;
             std::shared_ptr<const footprint::Geometry::Projected> projected_footprints;
-            bool project_footprints = false;
+            std::optional<Camera> projected_camera;
             const auto publish = [&](NativeMapRenderer::Frame texture, Camera camera, const Request& request,
                                      const mln_frame_projection* projection = nullptr, bool full = true) {
-                if (std::exchange(project_footprints, false))
+                if (!projected_camera || !same_camera(*projected_camera, camera)) {
                     projected_footprints = footprint_geometry && projection
                         ? footprint_geometry->project(*renderer, camera, *projection, width, height, footprint_revision) : nullptr;
+                    projected_camera = camera;
+                }
                 auto frame = std::make_shared<PresentedFrame>(PresentedFrame{renderer, std::move(texture),
                     ++sequence, request.revision, full, camera, request.camera, projected_footprints, terrain_meter.appearance()});
                 std::lock_guard lock(mutex);
@@ -175,7 +177,7 @@ private:
                 if (footprints) {
                     footprint_geometry.emplace(*footprints);
                     ++footprint_revision;
-                    project_footprints = true;
+                    projected_camera.reset();
                 }
                 if (stations) renderer->set_features("urban-transit-station-points", *stations);
                 for (const auto& [source, features] : overlays) renderer->set_features(source, features);
@@ -218,7 +220,6 @@ private:
                     if (camera_changed) {
                         renderer->set_camera(request.camera);
                         rendered_camera = request.camera;
-                        project_footprints = true;
                     }
                     auto frame = renderer->render_available(std::exchange(viewport_redraw, false) || new_request);
                     if (!frame) {

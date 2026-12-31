@@ -223,7 +223,7 @@ export interface DesktopBridge {
   selectNativeMapTransit(id: string): void;
   meterNativeMapTerrain(id: string): void;
   setNativeMapHDRHeadroom(id: string, headroom: number): void;
-  updateNativeMapFootprints(id: string, coordinates: Float64Array | readonly (readonly (readonly [number, number])[])[], coarse?: boolean): void;
+  updateNativeMapFootprints(id: string, coordinates: Float64Array | readonly (readonly (readonly [number, number])[])[]): void;
   openNativeHud(id: string, trajectory?: NativeTrailInput): Promise<boolean>;
   updateNativeHud(id: string, frame: PreviewHudFrame | null): void;
   closeNativeHud(id: string): void;
@@ -340,7 +340,7 @@ const bridge: DesktopBridge = Object.freeze({
   selectNativeMapTransit: (id: string) => ipcRenderer.send("native-map:select-transit", id),
   meterNativeMapTerrain: (id: string) => ipcRenderer.send("native-map:meter-terrain", id),
   setNativeMapHDRHeadroom: (id: string, headroom: number) => ipcRenderer.send("native-map:hdr-headroom", id, headroom),
-  updateNativeMapFootprints: (id: string, coordinates: Float64Array | readonly (readonly (readonly [number, number])[])[], coarse?: boolean) => ipcRenderer.send("native-map:footprints", id, coordinates, coarse),
+  updateNativeMapFootprints: (id: string, coordinates: Float64Array | readonly (readonly (readonly [number, number])[])[]) => ipcRenderer.send("native-map:footprints", id, coordinates),
   openNativeHud: (id: string, trajectory?: NativeTrailInput) => ipcRenderer.invoke("native-hud:open", id, trajectory),
   updateNativeHud: (id: string, frame: PreviewHudFrame | null) => ipcRenderer.send("native-hud:frame", id, frame),
   closeNativeHud: (id: string) => ipcRenderer.send("native-hud:close", id),

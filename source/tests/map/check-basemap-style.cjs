@@ -36,7 +36,7 @@ assert.equal(offline.layers[0].type, 'background');
 assert.equal(offline.sources['replaymod-annotations'].type, 'geojson');
 assert.equal(Object.keys(offline.sources).length, 1);
 const viewport = native.exports.styleWithNativeViewportOverlays(offline);
-for (const id of ['replaymod-cursor', 'replaymod-flights', 'replaymod-airports']) {
+for (const id of ['replaymod-flights', 'replaymod-airports']) {
   assert.equal(viewport.sources[id].type, 'geojson');
   assert(viewport.layers.some(layer => layer.source === id));
 }

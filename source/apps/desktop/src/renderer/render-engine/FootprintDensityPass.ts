@@ -36,7 +36,6 @@ export interface FootprintDensityData {
   readonly coordinates: ArrayLike<number>;
   readonly paths: FootprintPaths;
   readonly mode: FootprintDensityMode;
-  readonly coarse?: boolean;
   readonly nativePaths?: FootprintPaths;
 }
 

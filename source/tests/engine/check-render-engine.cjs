@@ -173,6 +173,8 @@ const load = name => loadModule(path.join(engineDir, name) + '.ts');
   assert.equal(mapLayers.length,1);
   assert.equal(mapLayers[0].id,'map/synchronized-point');
   assert.equal(mapLayers[0].props.data[0][0],116);
+  scene.setNativeMapFeatures(true);
+  assert.equal(createDeckLayerRegistry().build(scene.current,scene.clock.current)[0]?.id,'map/synchronized-point');
   scene.setVisibility({...scene.current.visibility,trajectory:false});
   assert.equal(synchronizedPoint(scene.current,scene.clock.current)[0],116);
   scene.setVisibility({...scene.current.visibility,annotations:false});

@@ -10,23 +10,15 @@ import {entranceBasemapSource, ENTRANCE_ZOOM, TRANSIT_ENTRANCE_SOURCE, transitEn
 import {CURRENT_TRANSIT_SOURCE, currentTransitLineLayers, currentTransitOperational, currentTransitStationFilter} from "./currentTransitStyle";
 
 export interface NativeBasemapVisibility {roads: boolean; buildings: boolean; elevation: boolean; transit?: boolean}
-export type InteractiveMapOverlay = "cursor" | "flights" | "airports";
+export type InteractiveMapOverlay = "flights" | "airports";
 export const AIRPORT_MIN_ZOOM = 10;
 
-export function styleWithNativeViewportOverlays(style: StyleSpecification, maplibreFootprints = false): StyleSpecification {
-  const cursor = "replaymod-cursor";
+export function styleWithNativeViewportOverlays(style: StyleSpecification): StyleSpecification {
   const flights = "replaymod-flights";
   const airports = "replaymod-airports";
   const empty = {type: "geojson" as const, data: {type: "FeatureCollection" as const, features: []}};
-  const footprints = "replaymod-footprints";
-  const footprintLayers: LayerSpecification[] = maplibreFootprints ? [
-    {id: footprints, type: "line", source: footprints, paint: {"line-color": "#42dcff", "line-width": 2}},
-    {id: `${footprints}-points`, type: "circle", source: footprints, paint: {"circle-color": "#42dcff", "circle-radius": 2}},
-  ] : [];
-  return {...style, sources: {...style.sources, [cursor]: empty, [flights]: empty, [airports]: empty,
-    ...(maplibreFootprints ? {[footprints]: empty} : {})}, layers: [
+  return {...style, sources: {...style.sources, [flights]: empty, [airports]: empty}, layers: [
     ...style.layers,
-    ...footprintLayers,
     {id: flights, type: "line", source: flights, filter: ["==", ["geometry-type"], "LineString"],
       layout: {"line-cap": "round", "line-join": "round"}, paint: {"line-color": "#22ebff",
         "line-width": ["interpolate", ["linear"], ["zoom"], 5, .625, 14, 2.4]}},
@@ -43,8 +35,6 @@ export function styleWithNativeViewportOverlays(style: StyleSpecification, mapli
       layout: {"text-field": ["get", "name"], "text-font": ["Segoe UI Semibold"], "text-size": 12,
         "text-anchor": "top", "text-offset": [0, 1], "text-allow-overlap": true},
       paint: {"text-color": "#e9f4ff", "text-halo-color": "#08111c", "text-halo-width": 1}},
-    {id: cursor, type: "circle", source: cursor, paint: {"circle-radius": 5, "circle-color": "#ff958c",
-      "circle-stroke-color": "#fff", "circle-stroke-width": 2}},
   ]};
 }
 

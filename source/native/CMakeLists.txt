@@ -45,13 +45,19 @@ if(REPLAYMOD_NATIVE_TARGET STREQUAL "replaymod-core")
     target_link_options(replaymod-core PRIVATE -pthread)
   endif()
 elseif(APPLE AND REPLAYMOD_NATIVE_TARGET STREQUAL "interactive-map-mac")
-  add_executable(interactive-map-mac interactive-map-mac.cpp)
-  target_compile_options(interactive-map-mac PRIVATE -O2)
+  enable_language(OBJCXX)
+  set(CMAKE_OBJCXX_STANDARD 17)
+  set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+  add_executable(interactive-map-mac interactive-map-mac.cpp footprint-density-mac.mm)
+  target_compile_options(interactive-map-mac PRIVATE -O2 $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
   target_include_directories(interactive-map-mac PRIVATE "${REPLAYMOD_MAP_FRAMEWORK}/Headers")
   find_library(IOSURFACE_FRAMEWORK IOSurface REQUIRED)
+  find_library(METAL_FRAMEWORK Metal REQUIRED)
+  find_library(FOUNDATION_FRAMEWORK Foundation REQUIRED)
   find_library(SQLITE3_LIBRARY sqlite3 REQUIRED)
   find_library(CURL_LIBRARY curl REQUIRED)
-  target_link_libraries(interactive-map-mac PRIVATE "${REPLAYMOD_MAP_FRAMEWORK}" "${IOSURFACE_FRAMEWORK}" "${SQLITE3_LIBRARY}" "${CURL_LIBRARY}")
+  target_link_libraries(interactive-map-mac PRIVATE "${REPLAYMOD_MAP_FRAMEWORK}" "${IOSURFACE_FRAMEWORK}"
+    "${METAL_FRAMEWORK}" "${FOUNDATION_FRAMEWORK}" "${SQLITE3_LIBRARY}" "${CURL_LIBRARY}")
   set_target_properties(interactive-map-mac PROPERTIES
     BUILD_RPATH "@executable_path"
     BUILD_WITH_INSTALL_RPATH TRUE

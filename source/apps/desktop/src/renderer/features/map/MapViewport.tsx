@@ -203,9 +203,9 @@ export function MapViewport({
     return () => scene.setPhotos(null);
   }, [scene, status, pointDataset, hdrActive, nativeBasemap]);
   const [footprint, setFootprint] = useState<FootprintDensityData | null>(null);
+  useEffect(() => () => scene.setFootprint(null), [scene]);
   useEffect(() => {
     scene.setFootprint(status === "ready" && pointDataset && (!hdrActive || nativeBasemap) ? footprint : null);
-    return () => scene.setFootprint(null);
   }, [scene, status, pointDataset, hdrActive, nativeBasemap, footprint]);
 
   useEffect(()=>{
@@ -801,9 +801,8 @@ export function MapViewport({
       footprintLodRef.current = lod;
       const mode = lod === "line" ? "line" : "points";
       const displayCoordinates = coordinates ?? renderedFootprint.coordinates;
-      const coarse = lod === "coarse";
-      const nextFootprint = {mode, coarse, coordinates: displayCoordinates, paths: routePaths, nativePaths} as const;
-      setFootprint(previous => previous?.mode === mode && previous.coarse === coarse && previous.coordinates === displayCoordinates && previous.paths === routePaths
+      const nextFootprint = {mode, coordinates: displayCoordinates, paths: routePaths, nativePaths} as const;
+      setFootprint(previous => previous?.mode === mode && previous.coordinates === displayCoordinates && previous.paths === routePaths
         && previous.nativePaths === nativePaths ? previous : nextFootprint);
 
       if (nativeBasemap) return;

@@ -306,6 +306,7 @@ Com<ID3DBlob> shader(const char* source, const char* profile, const char* entry 
 }
 
 #include "hdr10-overlay-win.h"
+#include "footprint-density.h"
 #ifdef REPLAYMOD_NATIVE_MAP
 #include "footprint-density-win.h"
 #endif
@@ -313,7 +314,7 @@ Com<ID3DBlob> shader(const char* source, const char* profile, const char* entry 
 class MapDisplayPass {
 public:
   explicit MapDisplayPass(ID3D11Device1* device) : gpu(device) {
-    const auto code = shader(R"(
+    const std::string source_code = std::string(footprint::composite_shader) + R"(
             Texture2D<float4> source : register(t0);
             Texture2D<float> footprints : register(t1);
             RWTexture2D<float4> destination : register(u0);
@@ -327,10 +328,6 @@ public:
                 destination.GetDimensions(width, height);
                 if (id.x >= width || id.y >= height) return;
                 float count = exposureScale > 0 ? footprints.Load(int3(id.xy, 0)) : 0;
-                float exposed = min(count, 1) + max(0, count - 1) * exposureScale;
-                float intensity = (2. / 3.141592653589793) * atan(exposed / 3.077684);
-                float highlight = smoothstep(.72, 1., intensity);
-                float3 mint = lerp(float3(70, 225, 135) / 255., 1., highlight);
                 float4 pixel = source.Load(int3(id.xy, 0));
                 if (minimapOpacity > 0) {
                     float radius = length((float2(id.xy) + .5) / float2(width, height) * 2 - 1);
@@ -341,7 +338,7 @@ public:
                         : lerp(.35, 0., saturate((radius - .96) / .04));
                     pixel *= alpha * minimapOpacity;
                 }
-                pixel = pixel * (1 - intensity) + float4(mint, 1) * intensity;
+                pixel = footprint_composite(pixel, count, exposureScale);
                 if (headroom <= 1) {
                     destination[id.xy] = pixel;
                     return;
@@ -350,7 +347,8 @@ public:
                 float3 rgb_linear = float3(linearize(rgb.r), linearize(rgb.g), linearize(rgb.b));
                 float peak = max(max(rgb_linear.r, rgb_linear.g), rgb_linear.b);
                 destination[id.xy] = float4(rgb_linear * (1 + (headroom - 1) * peak * peak) * pixel.a, pixel.a);
-            })", "cs_5_0");
+            })";
+    const auto code = shader(source_code.c_str(), "cs_5_0");
     ID3D11ComputeShader* raw_shader = nullptr;
     check(gpu->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &raw_shader), "Create native map display shader");
     compute.reset(raw_shader);
@@ -2162,7 +2160,7 @@ void interactive_map(UINT width, UINT height, double scale, DWORD display_pid, b
   const Handle display(OpenProcess(PROCESS_DUP_HANDLE, FALSE, display_pid));
   if (!display) throw std::runtime_error("Could not open map display process");
   InteractiveMapRenderer renderer(width, height, scale, interactive_map_protocol::read_style(std::cin), reuse_camera);
-  interactive_map_protocol::Commands commands(renderer, interactive_map_protocol::FootprintPresentation::density);
+  interactive_map_protocol::Commands commands(renderer);
   std::string line;
   struct Lease {
     std::shared_ptr<const InteractiveMapRenderer::PresentedFrame> frame;

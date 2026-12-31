@@ -1,4 +1,5 @@
 #include "interactive-map-protocol.h"
+#include "footprint-density-mac.h"
 #include <IOSurface/IOSurface.h>
 #include <cerrno>
 #include <unistd.h>
@@ -17,44 +18,56 @@ private:
     IOSurfaceRef surface;
 };
 
-void run(uint32_t width, uint32_t height, double scale, bool preview) {
-    if (!width || !height || width > 4096 || height > 4096 || scale != 1)
+void read_rgba(IOSurfaceRef surface, uint32_t width, uint32_t height, std::vector<char>& rgba) {
+    const SurfaceReadLock lock(surface);
+    const auto* pixels = static_cast<const char*>(IOSurfaceGetBaseAddress(surface));
+    const auto stride = IOSurfaceGetBytesPerRow(surface);
+    const size_t row_bytes = width * 4;
+    if (!pixels || IOSurfaceGetWidth(surface) != width || IOSurfaceGetHeight(surface) != height ||
+        stride < row_bytes || IOSurfaceGetBytesPerElement(surface) != 4)
+        throw std::runtime_error("Unexpected map IOSurface layout");
+    for (uint32_t row = 0; row < height; ++row) {
+        const auto* bgra = pixels + row * stride;
+        auto* target = rgba.data() + row * row_bytes;
+        for (size_t x = 0; x < row_bytes; x += 4) {
+            target[x] = bgra[x + 2];
+            target[x + 1] = bgra[x + 1];
+            target[x + 2] = bgra[x];
+            target[x + 3] = bgra[x + 3];
+        }
+    }
+}
+
+void run(uint32_t logical_width, uint32_t logical_height, double scale, bool preview) {
+    uint32_t width = 0, height = 0;
+    if (!std::isfinite(scale) || scale < 1 || scale > 4 ||
+        mln_logical_extent_physical_size({logical_width, logical_height, scale}, &width, &height, nullptr) != MLN_STATUS_OK ||
+        !width || !height || width > 4096 || height > 4096)
         throw std::runtime_error("Invalid macOS map dimensions");
-    InteractiveMapRenderer renderer(width, height, scale, interactive_map_protocol::read_style(std::cin), preview);
-    interactive_map_protocol::Commands commands(renderer, interactive_map_protocol::FootprintPresentation::style_layer);
+    InteractiveMapRenderer renderer(logical_width, logical_height, scale, interactive_map_protocol::read_style(std::cin), preview);
+    interactive_map_protocol::Commands commands(renderer);
+    std::optional<footprint::MetalDensity> density;
     std::string line;
     uint64_t delivered = 0;
+    uint64_t delivered_map_frame = 0;
     std::vector<char> rgba(static_cast<size_t>(width) * height * 4);
     while (std::getline(std::cin, line)) {
       if (const auto failure = renderer.failure()) std::rethrow_exception(failure);
       if (line == "poll") {
         auto [frame, completed] = renderer.snapshot();
-        if (!frame || delivered == frame->sequence) {
+        if (!frame || (delivered_map_frame == frame->sequence && (!density || !density->settling()))) {
             std::cout << "{\"frame\":null,\"completed\":" << completed << "}" << std::endl;
             continue;
         }
-        auto surface = static_cast<IOSurfaceRef>(frame->frame.surface());
-        {
-            const SurfaceReadLock lock(surface);
-            const auto* pixels = static_cast<const char*>(IOSurfaceGetBaseAddress(surface));
-            const auto stride = IOSurfaceGetBytesPerRow(surface);
-            const size_t row_bytes = width * 4;
-            if (!pixels || IOSurfaceGetWidth(surface) != width || IOSurfaceGetHeight(surface) != height ||
-                stride < row_bytes || IOSurfaceGetBytesPerElement(surface) != 4)
-                throw std::runtime_error("Unexpected map IOSurface layout");
-            for (uint32_t row = 0; row < height; ++row) {
-                const auto* bgra = pixels + row * stride;
-                auto* target = rgba.data() + row * row_bytes;
-                for (size_t x = 0; x < row_bytes; x += 4) {
-                    target[x] = bgra[x + 2];
-                    target[x + 1] = bgra[x + 1];
-                    target[x + 2] = bgra[x];
-                    target[x + 3] = bgra[x + 3];
-                }
-            }
+        if (frame->footprints) {
+            if (!density) density.emplace(width, height, logical_width, logical_height);
+            density->render(frame->frame, frame->footprints, frame->camera.zoom, rgba.data());
+        } else {
+            if (density) density->clear();
+            read_rgba(static_cast<IOSurfaceRef>(frame->frame.surface()), width, height, rgba);
         }
-        delivered = frame->sequence;
-        std::cout << "{\"frame\":" << delivered << ",\"width\":" << width << ",\"height\":" << height
+        delivered_map_frame = frame->sequence;
+        std::cout << "{\"frame\":" << ++delivered << ",\"width\":" << width << ",\"height\":" << height
                   << ",\"format\":28,\"completed\":" << completed;
         interactive_map_protocol::write_frame_metadata(std::cout, *frame);
         std::cout << '}' << std::endl;
