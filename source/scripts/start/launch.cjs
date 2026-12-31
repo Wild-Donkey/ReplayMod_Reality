@@ -35,11 +35,13 @@ function signalGroup(pid, signal) {
 async function run(command, args, {stopFile, log, ...options} = {}) {
   if (stopping) return;
   // Keep Ctrl+C in the launcher. Forge's own SIGINT handler exits immediately.
+  const streamOutput = windows || log !== undefined;
   const child = spawn(command, args, {
-    cwd: root, env: process.env, stdio: windows ? ['ignore', 'pipe', 'pipe'] : 'inherit',
+    cwd: root, env: process.env,
+    stdio: streamOutput ? [windows ? 'ignore' : 'inherit', 'pipe', 'pipe'] : 'inherit',
     detached: !windows, windowsHide: true, ...options,
   });
-  if (windows) {
+  if (streamOutput) {
     for (const [stream, output] of [[child.stdout, process.stdout], [child.stderr, process.stderr]]) {
       stream.pipe(output, {end: false});
       if (log !== undefined) stream.on('data', chunk => {
@@ -183,7 +185,7 @@ async function main() {
     log = fs.openSync(logPath, 'a', 0o600);
     fs.writeSync(log, `\n[${new Date().toISOString()}] Starting ReplayMod Reality\n`);
     await run(process.execPath, [forgeCli, 'start', ...process.argv.slice(2)], {
-      stopFile, log, ...(!windows && {stdio: ['inherit', log, log]}),
+      stopFile, log,
       env: {...process.env, REPLAYMOD_STOP_FILE: stopFile},
     });
   } catch (error) {
