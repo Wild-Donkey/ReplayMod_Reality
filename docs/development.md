@@ -120,7 +120,7 @@ Windows x64 已使用测试窗口的实际句柄运行打包的 DXGI 和触控�
 
 `export-texture-map-win.exe --export-hdr10-job <任务文件> <新成片.mp4> <ffmpeg.exe>` 可将地图、轨迹、罗盘和仪表合成到 PQ / BT.2020 原片，并输出 HEVC Main 10 和 AAC。任务文件沿用 `--export-job` 的结构。独立命令也可直接从保存项目导出：`node source/scripts/native/export-saved-project.cjs --hdr10 <成片.mp4> [秒数]`。保存项目的原片必须是 PQ / BT.2020。桌面导出设置尚未提供 HDR10 选项。
 
-`package` 生成可直接运行的应用目录。`make` 在 `source/out/make/zip/win32/x64/` 生成便携 ZIP，解压后运行 `ReplayModReality.exe`。Windows 构建需在 PATH 上提供 MinGW-w64 的 `gcc.exe`、`g++.exe` 和系统自带的 `tar.exe`。Windows x64 打包前使用 `uv.exe` 运行 `setup:speech`。开发启动日志位于 `%APPDATA%\ReplayMod Reality\desktop-start.log`。
+`package` 生成可直接运行的应用目录。`make` 在 `output/make/zip/win32/x64/` 生成便携 ZIP，解压后运行 `ReplayModReality.exe`。Windows 构建需在 PATH 上提供 MinGW-w64 的 `gcc.exe`、`g++.exe` 和系统自带的 `tar.exe`。Windows x64 打包前使用 `uv.exe` 运行 `setup:speech`。开发启动日志位于 `%APPDATA%\ReplayMod Reality\desktop-start.log`。
 
 在 `source` 目录运行 `npm run check:shutdown -- window` 可复验 Windows 开发启动。先正常关闭已有的开发窗口。检查使用 `REPLAYMOD_WINDOWS_TEST_PROFILE` 将 Electron 配置、会话、崩溃转储和磁盘缓存集中到仓库的 `.tools/windows-test/`，并将 `APPDATA`、`LOCALAPPDATA`、`TEMP` 和 `TMP` 指向其中的子目录。它验证 Vite 页面渲染和 C++ CSV 导入，再关窗并确认启动器及受跟踪的进程退出。Windows CI 也运行这项检查。
 
@@ -149,7 +149,7 @@ npm --prefix source run make
 - `check:export:layout`：独立 Electron 窗口检查生产 CSS 下 720p／1080p／4K 导出画布尺寸与清理，需要图形会话。
 - `check:export:encoder`：实际编码并解码透明 VP9，检查帧数、帧率、Alpha、分段、取消与文件保护；需要支持 `libvpx-vp9` 的 FFmpeg 和 FFprobe，不启动 Electron。
 - `check:picking:gpu`：独立 Electron 窗口验证 18 万点拾取、DPR 1/2/3、可见标注与曲线、背景交接、图层隐藏恢复和离屏尺寸；需要可正常启动 Electron 与 WebGL2 的图形会话，无法由普通类型检查代替。
-- `package`：构建当前平台应用，产物位于根目录 `out/`。
+- `package`：构建当前平台应用，产物位于根目录 `output/`。
 - `make`：通过 Forge 生成当前平台配置的分发产物。打包不等于已经配置签名、公证或跨平台构建环境。
 
 Windows x64 在 AMD Radeon 890M 上以默认 ANGLE D3D11 后端通过了 DPR 1、2、3 的完整拾取用例。修复前，Deck 在着色器辅助函数内读取 `gl_InstanceID` 时，拾取缓冲返回空结果。改为在调用处读取实例编号，继续使用 Deck 的颜色编码和排除规则。用例同时验证地图轨迹、标注、时间轴曲线以及 WebGL 上下文丢失后的回退和恢复。

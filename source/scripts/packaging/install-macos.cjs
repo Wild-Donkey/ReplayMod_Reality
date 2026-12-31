@@ -17,7 +17,7 @@ async function main() {
   catch { await run('npm', ['ci']); }
   await run(process.execPath, [path.join(__dirname, 'package.cjs')]);
   const name = 'ReplayMod Reality.app';
-  const source = path.join(root, '../out', `ReplayMod Reality-darwin-${process.arch}`, name);
+  const source = path.join(root, '../output', `ReplayMod Reality-darwin-${process.arch}`, name);
   const applications = path.join(os.homedir(), 'Applications');
   await fs.mkdir(applications, { recursive: true });
   const staging = await fs.mkdtemp(path.join(applications, '.replaymod-install-'));

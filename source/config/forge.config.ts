@@ -93,6 +93,7 @@ class PortableZipMaker extends MakerZIP {
 }
 
 const config: ForgeConfig = {
+  outDir: "../output",
   hooks: {
     preStart: async () => {
       const rebuild = process.env.REPLAYMOD_REBUILD_NATIVE === "1";

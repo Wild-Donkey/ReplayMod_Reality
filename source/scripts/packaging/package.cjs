@@ -12,8 +12,8 @@ if (process.platform === 'darwin') {
     run('/usr/bin/ditto', ['-x', '-k', zip, directory]);
 }
 
-require('@electron-forge/core').api.package({ dir: process.cwd(), outDir: path.resolve(process.cwd(), "../out") }).then(() => {
-  console.log('Package completed: ../out/');
+require('@electron-forge/core').api.package({ dir: process.cwd() }).then(packages => {
+  for (const { packagedPath } of packages) console.log('Package completed:', packagedPath);
 }, error => {
   console.error(error);
   process.exitCode = 1;

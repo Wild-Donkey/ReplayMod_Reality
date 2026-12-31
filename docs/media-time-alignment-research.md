@@ -87,19 +87,19 @@ GPS_epoch = nominal_video_epoch + video_seconds + offset_seconds
   -SampleTime -SampleDuration -Quaternion1 -Quaternion2 -Quaternion3 -Quaternion4 \
   -AccelerometerX -AccelerometerY -AccelerometerZ -GPSLatitude -GPSLongitude -GPSDateTime \
   RawData/video/DJI_20261101164401_0356_D.MP4 \
-  > outputs/research/time-alignment/telemetry.json
+  > output/research/time-alignment/telemetry.json
 
 python3 source/scripts/tools/research-dji-gps-alignment.py \
-  --telemetry outputs/research/time-alignment/telemetry.json \
+  --telemetry output/research/time-alignment/telemetry.json \
   --gps RawData/footprint/2026.01.01-2026.12.31.csv \
   --nominal-start 2026-11-01T16:44:02+08:00 \
-  --observations outputs/research/time-alignment/observations.json \
-  --out outputs/research/time-alignment/result.json
+  --observations output/research/time-alignment/observations.json \
+  --out output/research/time-alignment/result.json
 ```
 
 证据帧以精确 seek 或原始帧号导出。注意 `fps=1/N` 的缩略图通常选择时间格内的帧，不能把第一张图直接标为 0 秒。本次时钟观察使用精确定位，第 28.5 秒 seek 对应 25 fps 的第 28.52 秒帧。
 
-本机 `outputs/research/time-alignment/` 保存遥测、画面读数、证据图片、完整扫描结果和 `validation.json`，不进入 Git。脚本一致性验证通过：把名义起点提前 120 秒，姿态、速度和时钟三种偏移结果均增加 120 秒；同时验证数字字符串解析及角度跨 360° 的处理。这些检查验证实现与符号，不证明实际定位精度。
+本机 `output/research/time-alignment/` 保存遥测、画面读数、证据图片、完整扫描结果和 `validation.json`，不进入 Git。脚本一致性验证通过：把名义起点提前 120 秒，姿态、速度和时钟三种偏移结果均增加 120 秒；同时验证数字字符串解析及角度跨 360° 的处理。这些检查验证实现与符号，不证明实际定位精度。
 
 ## 参考资料
 

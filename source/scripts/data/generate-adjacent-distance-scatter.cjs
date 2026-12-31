@@ -1,8 +1,9 @@
 const fs = require('fs');
 const path = require('path');
 
-const input = path.resolve(process.argv[2] || '../RawData/footprint/2026.01.01-2026.12.31.csv');
-const output = path.resolve(process.argv[3] || 'adjacent-distance-time.html');
+const root = path.resolve(__dirname, '../../..');
+const input = path.resolve(process.argv[2] || path.join(root, 'RawData/footprint/2026.01.01-2026.12.31.csv'));
+const output = path.resolve(process.argv[3] || path.join(root, 'output/adjacent-distance-time.html'));
 
 const lines = fs.readFileSync(input, 'utf8').replace(/^\uFEFF/, '').trim().split(/\r?\n/);
 const header = lines[0].split(',').map((value) => value.trim());
