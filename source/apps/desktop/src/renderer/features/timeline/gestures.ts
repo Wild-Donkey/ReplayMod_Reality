@@ -23,3 +23,16 @@ export function timelineWheelRange(
   start = Math.max(bounds[0], Math.min(bounds[1] - nextSpan, start));
   return [start, start + nextSpan];
 }
+
+export function fitTimelineRange(bounds: TimeBounds, selection: TimeBounds | null, offset: number): TimeBounds {
+  if (!selection) return bounds;
+  const start = Math.max(bounds[0], selection[0] - offset);
+  const end = Math.min(bounds[1], selection[1] - offset);
+  return end > start ? [start, end] : bounds;
+}
+
+export function centerTimelineRange(view: TimeBounds, timestamp: number): TimeBounds {
+  // Leave blank space beyond the first/last sample to preserve the scale.
+  const half = (view[1] - view[0]) / 2;
+  return [timestamp - half, timestamp + half];
+}

@@ -6,7 +6,15 @@ const gestureExports = {};
 vm.runInNewContext(ts.transpileModule(fs.readFileSync('apps/desktop/src/renderer/features/timeline/gestures.ts', 'utf8'), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 }).outputText, { exports: gestureExports });
-const { timelineWheelRange } = gestureExports;
+const { timelineWheelRange, fitTimelineRange, centerTimelineRange } = gestureExports;
+const bounds = [0, 10000];
+assert.deepEqual(Array.from(fitTimelineRange(bounds, [1500, 2500], 0)), [1500, 2500]);
+assert.deepEqual(Array.from(fitTimelineRange(bounds, [1500, 2500], 500)), [1000, 2000]);
+assert.deepEqual(Array.from(fitTimelineRange(bounds, [500, 2500], 1000)), [0, 1500]);
+assert.equal(fitTimelineRange(bounds, [500, 500], 0), bounds);
+assert.equal(fitTimelineRange(bounds, null, 0), bounds);
+assert.deepEqual(Array.from(centerTimelineRange([100, 1100], 5000)), [4500, 5500]);
+assert.deepEqual(Array.from(centerTimelineRange(bounds, 0)), [-5000, 5000]);
 const gesture = (deltaX, deltaY, ctrlKey = false, deltaMode = 0) => ({ deltaX, deltaY, ctrlKey, deltaMode });
 const pan = timelineWheelRange([1000, 2000], [0, 10000], gesture(100, 1), 1000, 100, .5);
 assert.equal(pan[0], 1100); assert.equal(pan[1], 2100);

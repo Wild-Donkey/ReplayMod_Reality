@@ -1,3 +1,4 @@
+import { useCachedState } from "../../shared/cache";
 import { isEditableTarget } from "../../shared/keyboard";
 import type { ReplayScene } from "../../render-engine/ReplayScene";
 import { useReplayVisual } from "../../render-engine/useReplayVisual";
@@ -5,7 +6,7 @@ import { densityBinColor, type DensityBins, type TimelineDensity } from "../../r
 import { useHDRState } from "../../shared/displayHDR";
 import { presentHDR } from "../../shared/hdr";
 import { createPortal } from "react-dom";
-import { timelineWheelRange } from "./gestures";
+import { fitTimelineRange, timelineWheelRange } from "./gestures";
 import type { PixelDensity, TimelineMetricsSettings } from "./metrics";
 import { useTimelineMetricClient } from "./TimelineMetricClient";
 import { MetricChart } from "./MetricChart";
@@ -246,11 +247,13 @@ function DensityStrip({ bins, kind }: {bins: DensityBins; kind: keyof TimelineDe
 }
 
 interface TimelineCanvasProps {
+  boundsForSeek: TimeBounds | null;
   scene: ReplayScene;
   dataset: PointDataset | null;
   viewRange: TimeBounds | null;
   currentTime: number | null;
   onCurrentTimeChange: (timestamp: number) => void;
+  onCenterMap: (timestamp: number) => void;
   onHoverTimeChange?: (timestamp: number | null) => void;
   selectionRange: TimeBounds | null;
   metrics: TimelineMetricsSettings;
@@ -258,11 +261,13 @@ interface TimelineCanvasProps {
 }
 
 function TimelineCanvas({
+  boundsForSeek,
   scene,
   dataset,
   viewRange,
   currentTime,
   onCurrentTimeChange,
+  onCenterMap,
   onHoverTimeChange,
   selectionRange,
   metrics,
@@ -428,16 +433,17 @@ function TimelineCanvas({
       Math.max((event.clientX - bounds.left) / bounds.width, 0),
       1,
     );
-    onCurrentTimeChange(
-      viewRange[0] + (viewRange[1] - viewRange[0]) * ratio,
-    );
+    const time = viewRange[0] + (viewRange[1] - viewRange[0]) * ratio;
+    onCurrentTimeChange(boundsForSeek ? Math.max(boundsForSeek[0], Math.min(boundsForSeek[1], time)) : time);
   };
 
   return (
     <div
       ref={containerRef}
       className="timeline-canvas-shell"
-
+      onDoubleClick={() => {
+        if (currentTime !== null) onCenterMap(currentTime);
+      }}
       onPointerDown={(event) => {
         event.currentTarget.setPointerCapture(event.pointerId);
         updateCurrentTime(event);
@@ -497,18 +503,15 @@ interface TimelineProps {
   trajectoryView: TimeBounds | null;
   setTrajectoryView: Dispatch<SetStateAction<TimeBounds | null>>;
   mediaRange?: TimeBounds | null;
+  mediaViewKey?: string;
+  trajectoryBounds?: TimeBounds;
   mediaOffsetMs?: number;
   currentTime: number | null;
   onCurrentTimeChange: (timestamp: number) => void;
+  onCenterMap: (timestamp: number) => void;
   onHoverTimeChange?: (timestamp: number | null) => void;
-  focusRequest: TimelineFocusRequest | null;
   selectionRange: TimeBounds | null;
   metrics: TimelineMetricsSettings;
-}
-
-export interface TimelineFocusRequest {
-  readonly timestamp: number;
-  readonly sequence: number;
 }
 
 export function Timeline({
@@ -520,14 +523,17 @@ export function Timeline({
   trajectoryView,
   setTrajectoryView,
   mediaRange = null,
+  mediaViewKey,
+  trajectoryBounds,
   mediaOffsetMs = 0,
   currentTime,
   onCurrentTimeChange,
+  onCenterMap,
   onHoverTimeChange,
-  focusRequest,
   selectionRange,
   metrics,
 }: TimelineProps) {
+
   const engineMetric = useReplayVisual(scene, "timeline");
   const engineDensity = useReplayVisual(scene, "timeline-density");
   const timelineRef = useRef<HTMLElement>(null);
@@ -536,38 +542,23 @@ export function Timeline({
   const panVelocityRef = useRef(0);
   const panFrameRef = useRef<number | null>(null);
   const lastPanFrameTimeRef = useRef<number | null>(null);
-  const [mediaView, setMediaView] = useState<TimeBounds | null>(mediaRange);
+  const [storedMediaView,setStoredMediaView] = useCachedState<{key?:string; range:TimeBounds | null} | null>("timeline-media-view",null);
+  const mediaView = storedMediaView?.key===mediaViewKey ? storedMediaView?.range : null;
   const unshiftedView = mediaRange ? mediaView ?? mediaRange : trajectoryView;
   // Pan and zoom in the clip's stored time domain, then display the draft time.
   const viewRange = useMemo<TimeBounds | null>(() => unshiftedView && mediaOffsetMs !== 0
     ? [unshiftedView[0] + mediaOffsetMs, unshiftedView[1] + mediaOffsetMs] : unshiftedView, [unshiftedView, mediaOffsetMs]);
-  const setViewRange = mediaRange ? setMediaView : setTrajectoryView;
+  const setViewRange: Dispatch<SetStateAction<TimeBounds | null>> = mediaRange
+    ? next => setStoredMediaView(previous=>({key:mediaViewKey,range:typeof next==="function"
+      ? next(previous?.key===mediaViewKey ? previous?.range ?? mediaRange : mediaRange) : next}))
+    : setTrajectoryView;
   const bounds = mediaRange ?? dataset?.timeBounds ?? null;
-  useEffect(() => { setMediaView(mediaRange); }, [mediaRange]);
-
   useEffect(() => {
-    if (!dataset) return;
-    setTrajectoryView(previous => previous && previous[0] >= dataset.timeBounds[0] && previous[1] <= dataset.timeBounds[1]
-      ? previous : dataset.timeBounds);
-  }, [dataset, setTrajectoryView]);
-
-  useEffect(() => {
-    if (!dataset || !focusRequest) {
-      return;
-    }
-
-    setTrajectoryView((currentRange) => {
-      const span = currentRange
-        ? currentRange[1] - currentRange[0]
-        : dataset.timeBounds[1] - dataset.timeBounds[0];
-
-      return clampRange(
-        focusRequest.timestamp - span / 2,
-        span,
-        dataset.timeBounds,
-      );
-    });
-  }, [dataset, focusRequest, setTrajectoryView]);
+    if (!trajectoryBounds) return;
+    setTrajectoryView(previous => previous && previous.every(Number.isFinite) &&
+      previous[1]>previous[0] && previous[1]>trajectoryBounds[0] && previous[0]<trajectoryBounds[1]
+      ? previous : trajectoryBounds);
+  }, [trajectoryBounds, setTrajectoryView]);
 
   useEffect(() => {
     const stopPanAnimation = () => {
@@ -764,7 +755,7 @@ export function Timeline({
           <button
             type="button"
             disabled={!bounds}
-            onClick={() => setViewRange(bounds)}
+            onClick={() => setViewRange(bounds && fitTimelineRange(bounds, selectionRange, mediaOffsetMs))}
           >
             适配
           </button>
@@ -773,11 +764,13 @@ export function Timeline({
       <div className="timeline-body">
         <div ref={axisContainer} className="timeline-y-axis" style={{ position: "relative", marginTop: 18, marginBottom: 5, minWidth: 0 }} />
         <TimelineCanvas
+          boundsForSeek={mediaRange ? null : bounds}
           scene={scene}
           dataset={dataset}
           viewRange={viewRange}
           currentTime={currentTime}
           onCurrentTimeChange={onCurrentTimeChange}
+          onCenterMap={onCenterMap}
           onHoverTimeChange={onHoverTimeChange}
           selectionRange={selectionRange}
           metrics={metrics}

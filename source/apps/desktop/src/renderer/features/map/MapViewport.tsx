@@ -17,7 +17,8 @@ import type { FeatureCollection, Geometry } from "geojson";
 import {AIRPORT_MIN_ZOOM, annotationLayers} from "../../../shared/nativeMapStyle";
 import type {NativeTerrainLegendData} from "../../../shared/interactiveFrame";
 import { visibleAnnotations } from "../annotations/annotations";
-import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import { useTimelineMetricClient } from "../timeline/TimelineMetricClient";
+import { type Ref, useImperativeHandle, FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import maplibregl from "maplibre-gl";
 import { installMapScrollInput } from "./mapScrollInput";
 import {findNearestMapPoint, POINT_HIT_RADIUS} from "./nearestMapPoint";
@@ -106,6 +107,18 @@ const toMultiPoint = (flatCoordinates: ArrayLike<number>) => {
   };
 };
 
+function pickTrajectoryPoint(map: maplibregl.Map, point: {x: number; y: number}, scene: ReplayScene, dataset: PointDataset) {
+  const bounds = map.getCanvas().getBoundingClientRect();
+  const x = bounds.left + point.x, y = bounds.top + point.y;
+  const picked = scene.picking.pick({viewId: "map", target: "trajectory", x, y, radius: POINT_HIT_RADIUS});
+  if (picked?.timestamp != null && picked.coordinate) {
+    return {x, y, timestamp: picked.timestamp, coordinate: picked.coordinate, index: picked.trajectoryIndex};
+  }
+  const nearest = findNearestMapPoint(map, point, dataset);
+  if (!nearest) return null;
+  return {x, y, ...nearest, index: scene.current.trajectory?.sample(nearest.timestamp)?.index ?? null};
+}
+
 const pickMapAnnotationId = (map: maplibregl.Map, point: {x: number; y: number}, scene: ReplayScene, routesOnly = false): string | null => {
   if (!scene.current.visibility.annotations) return null;
   const bounds = map.getCanvas().getBoundingClientRect();
@@ -137,7 +150,8 @@ interface MapViewportProps {
   mapLanguage: MapLanguage;
   buildingCacheLimitMB: number;
   onClearKey: () => void;
-  onPointSelect: (timestamp: number) => void;
+  controls: Ref<{centerAtTime: (time: number) => void}>;
+  onPointSelect: (timestamp: number, center: boolean) => void;
   onPointerLocation: (location: TerrainProfilePoint | null) => void;
   pointDataset: PointDataset | null;
   viewportDataset?: PointDataset | null;
@@ -158,6 +172,7 @@ export function MapViewport({
   mapLanguage,
   buildingCacheLimitMB,
   onClearKey,
+  controls,
   onPointSelect,
   onPointerLocation,
   pointDataset,
@@ -176,6 +191,19 @@ export function MapViewport({
   const [elevationUnavailable, setElevationUnavailable] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
+  useImperativeHandle(controls, () => ({
+    centerAtTime(time) {
+      const position = scene.current.trajectory?.sample(time)?.position;
+      if (position && position.every(Number.isFinite)) {
+        mapRef.current?.jumpTo({center: [position[0], position[1]]});
+      }
+    },
+  }), [scene]);
+  const metrics = useTimelineMetricClient(pointDataset);
+  const [pointTip, setPointTip] = useState<{
+    x: number; y: number; timestamp: number; altitude?: number; speed?: number;
+    longitude: number; latitude: number;
+  } | null>(null);
   const footprintDensityRef = useRef<FootprintDensity | null>(null);
   const footprintLodRef = useRef<FootprintLod>("points");
   const buildingOverlayRef=useRef<BuildingHeightOverlay|null>(null);
@@ -606,6 +634,13 @@ export function MapViewport({
     const map=mapRef.current;
     if(!map || status!=="ready")return;
     map.getCanvas().style.cursor=astronomyActive || drawMode!=="select"?"crosshair":"";
+    const selectTrajectory = (event: maplibregl.MapMouseEvent, center: boolean) => {
+      if (!pointDataset || !scene.current.visibility.trajectory) return false;
+      const hit = pickTrajectoryPoint(map, event.point, scene, pointDataset);
+      if (!hit) return false;
+      onPointSelect(hit.timestamp, center);
+      return true;
+    };
     const click=(e:maplibregl.MapMouseEvent)=>{
       if (astronomyActive) {
         const { lng, lat } = e.lngLat.wrap();
@@ -613,12 +648,14 @@ export function MapViewport({
         return;
       }
       if(drawMode!=="select"){onDrawCoordinate([((e.lngLat.lng+180)%360+360)%360-180,e.lngLat.lat]);return;}
-      onAnnotationSelect(pickMapAnnotationId(map, e.point, scene));
+      const id = pickMapAnnotationId(map, e.point, scene);
+      if (id || !selectTrajectory(e, false)) onAnnotationSelect(id);
     };
     const doubleClick=(e:maplibregl.MapMouseEvent)=>{
-      if(astronomyActive || drawMode!=="select" || !scene.current.visibility.annotations)return;
-      const id = pickMapAnnotationId(map, e.point, scene, true);
+      if(astronomyActive || drawMode!=="select")return;
+      const id = scene.current.visibility.annotations && pickMapAnnotationId(map, e.point, scene, true);
       if (id) onAnnotationFocus(id);
+      else selectTrajectory(e, true);
     };
     const key=(e:KeyboardEvent)=>{
       if(astronomyActive || isEditableTarget(e.target))return;
@@ -627,7 +664,7 @@ export function MapViewport({
     };
     map.on("click",click);map.on("dblclick",doubleClick);window.addEventListener("keydown",key);
     return()=>{map.off("click",click);map.off("dblclick",doubleClick);window.removeEventListener("keydown",key);};
-  },[astronomyActive,onObservationSelect,drawMode,status,onDrawCoordinate,onAnnotationSelect,onAnnotationFocus,onFinishRoute,onCancelDrawing,scene]);
+  },[pointDataset,onPointSelect,astronomyActive,onObservationSelect,drawMode,status,onDrawCoordinate,onAnnotationSelect,onAnnotationFocus,onFinishRoute,onCancelDrawing,scene]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -1257,67 +1294,49 @@ export function MapViewport({
       return;
     }
 
-    const handleClick = (event: maplibregl.MapMouseEvent) => {
-      if(drawMode!=="select" || !scene.current.visibility.trajectory)return;
-      if (pickMapAnnotationId(map, event.point, scene)) return;
-      const bounds = map.getCanvas().getBoundingClientRect();
-      const picked = scene.picking.pick({viewId: "map", target: "trajectory", x: bounds.left + event.point.x, y: bounds.top + event.point.y, radius: POINT_HIT_RADIUS});
-      // Preserve the verified fallback until real-GPU parity is established.
-      const timestamp = picked?.timestamp ?? findNearestMapPoint(map, event.point, pointDataset)?.timestamp ?? null;
-
-      if (timestamp !== null) {
-        onPointSelect(timestamp);
-      }
-    };
-
-    let hoverFrame: number | null = null;
-    let hoverPoint: {x: number; y: number} | null = null;
-    let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
+    const speedKey = Symbol();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let revision = 0;
     const clearHover = () => {
-      hoverPoint = null;
-      clearTimeout(fallbackTimer);
-      fallbackTimer = undefined;
-      if (hoverFrame !== null) cancelAnimationFrame(hoverFrame);
-      hoverFrame = null;
+      revision++;
+      clearTimeout(timer);
+      setPointTip(null);
       if (scene.current.cursor?.source === "map") scene.setCursor(null);
     };
     const handleHover = (event: maplibregl.MapMouseEvent) => {
-      if (drawMode !== "select" || !scene.current.visibility.trajectory || map.isMoving()) { clearHover(); return; }
-      hoverPoint = event.point;
-      if (hoverFrame !== null) return;
-      hoverFrame = requestAnimationFrame(() => {
-        hoverFrame = null;
-        if (!hoverPoint || !scene.current.visibility.trajectory) { clearHover(); return; }
-        const bounds = map.getCanvas().getBoundingClientRect();
-        const picked = scene.picking.pick({viewId: "map", target: "trajectory", x: bounds.left + hoverPoint.x, y: bounds.top + hoverPoint.y, radius: POINT_HIT_RADIUS});
-        if (picked?.timestamp != null && picked.coordinate) {
-          clearTimeout(fallbackTimer);
-          fallbackTimer = undefined;
-          scene.setCursor({source: "map", timestamp: picked.timestamp, trajectoryIndex: picked.trajectoryIndex, coordinate: [picked.coordinate[0], picked.coordinate[1]]});
-        } else if (fallbackTimer === undefined) {
-          // A failed GPU readback still permits hover. Coalesce CPU scans of large datasets.
-          fallbackTimer = setTimeout(() => {
-            fallbackTimer = undefined;
-            if (!hoverPoint || map.isMoving() || !scene.current.visibility.trajectory) { clearHover(); return; }
-            const nearest = findNearestMapPoint(map, hoverPoint, pointDataset);
-            if (nearest) scene.setCursor({source: "map", ...nearest, trajectoryIndex: null});
-            else clearHover();
-          }, 50);
+      clearHover();
+      if (drawMode !== "select" || !scene.current.visibility.trajectory || map.isMoving()) return;
+      const request = revision;
+      const point = event.point;
+      timer = setTimeout(() => {
+        if (map.isMoving() || !scene.current.visibility.trajectory) return;
+        const hit = pickTrajectoryPoint(map, point, scene, pointDataset);
+        if (!hit) return;
+        const {x, y, timestamp, index, coordinate: [longitude, latitude]} = hit;
+        const altitude = index == null ? undefined : scene.current.trajectory?.altitudes[index];
+        if (scene.clock.current.time === null) {
+          scene.setCursor({source: "map", timestamp, coordinate: [longitude, latitude], trajectoryIndex: index});
         }
-      });
+        const tip = {x, y, timestamp, longitude, latitude, altitude};
+        setPointTip(tip);
+        void metrics?.request(speedKey, {operation: "speed", start: timestamp, end: timestamp, count: 0})
+          .then(values => {
+            if (request === revision && values) setPointTip({...tip, speed: values[0]});
+          }).catch(error => console.error("Map speed query failed", error));
+      }, 500);
     };
-    map.on("click", handleClick);
     map.on("mousemove", handleHover);
     map.on("mouseout", clearHover);
     map.on("movestart", clearHover);
+    map.on("mousedown", clearHover);
     return () => {
       clearHover();
-      map.off("click", handleClick);
       map.off("mousemove", handleHover);
       map.off("mouseout", clearHover);
       map.off("movestart", clearHover);
+      map.off("mousedown", clearHover);
     };
-  }, [onPointSelect, pointDataset, status, drawMode, scene, astronomyActive]);
+  }, [metrics, pointDataset, status, drawMode, scene, astronomyActive]);
 
   useEffect(() => {
     const pressedKeys = new Set<"w" | "a" | "s" | "d">();
@@ -1434,6 +1453,17 @@ export function MapViewport({
 
   return (
     <section className="viewport map-viewport">
+      {pointTip && createPortal(<div role="tooltip" style={{
+        position: "fixed", pointerEvents: "none", zIndex: 10000,
+        left: Math.max(8, Math.min(window.innerWidth - 255, pointTip.x + 14)),
+        top: Math.max(8, Math.min(window.innerHeight - 92, pointTip.y + 14)),
+        padding: "7px 10px", background: "#18202af5", color: "#edf4ff", border: "1px solid #566575",
+        borderRadius: 4, fontSize: 12, lineHeight: "20px", fontVariantNumeric: "tabular-nums",
+      }}>
+        <div>{new Date(pointTip.timestamp).toLocaleString("zh-CN", {hour12: false})}</div>
+        <div>速度 {Number.isFinite(pointTip.speed) ? pointTip.speed?.toFixed(1) + " km/h" : "—"} · 海拔 {Number.isFinite(pointTip.altitude) ? pointTip.altitude?.toFixed(1) + " m" : "—"}</div>
+        <div>经度 {pointTip.longitude.toFixed(5)} · 纬度 {pointTip.latitude.toFixed(5)}</div>
+      </div>, document.body)}
       {nativeBasemap && <>
         <canvas ref={nativeCanvas} className="map-container native-map-canvas" aria-hidden="true" />
         <canvas className="map-container native-map-hdr" data-native-hdr-output data-native-map-presentation hidden aria-hidden="true" />

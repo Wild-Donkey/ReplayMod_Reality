@@ -30,10 +30,8 @@ import {
 } from "../features/astronomy/astronomy";
 import { FlightPanel } from "../features/flights/FlightPanel";
 import { defaultAstronomyLayerVisibility, defaultLayerVisibility, renderLayerLabels, type LayerVisibility, type RenderLayerId } from "../render-engine/LayerVisibility";
-import {
-  Timeline,
-  type TimelineFocusRequest,
-} from "../features/timeline/Timeline";
+import { centerTimelineRange } from "../features/timeline/gestures";
+import { Timeline } from "../features/timeline/Timeline";
 import { ReplayScene } from "../render-engine/ReplayScene";
 import { ReplayPlayback } from "../render-engine/ReplayPlayback";
 import { compileAnnotationGeometry } from "../render-engine/AnnotationGeometry";
@@ -91,7 +89,7 @@ export function App() {
     replayScene.setMapViewState(viewState);
   }, [replayScene]);
   const syncReplayTimelineHover = useCallback((timestamp: number | null) => {
-    replayScene.setCursorTime("timeline", timestamp);
+    if (replayScene.clock.current.time === null) replayScene.setCursorTime("timeline", timestamp);
   }, [replayScene]);
   const [mapLegendContainer, setMapLegendContainer] = useState<HTMLDivElement | null>(null);
   const [timelineMetrics] = useCachedState<TimelineMetricsSettings>("timeline-metrics", defaultTimelineMetrics);
@@ -173,7 +171,6 @@ export function App() {
   const selectAnnotation = (id:string|null) => {
     setAnnotationSelectedId(id);
     setCurrentTime(null);
-    setTimelineFocusRequest(null);
     if(!id)replayScene.setCursor(null);
   };
   const focusAnnotation = (id:string) => setAnnotationFocus({id,sequence:Date.now()});
@@ -321,6 +318,7 @@ export function App() {
   }, [astronomyActive, replayScene]);
   const setCurrentTime = useCallback((time: number | null) => {
     playbackRef.current?.pause();
+    replayScene.setCursor(null);
     replayScene.clock.setTime(time);
   }, [replayScene]);
   useEffect(() => {
@@ -346,9 +344,8 @@ export function App() {
   }, [mediaRange, replayScene, setCurrentTime]);
   const [exportRange, setExportRange] = useCachedState<TimeBounds | null>("exportRange", null);
   const [trajectoryView, setTrajectoryView] = useCachedState<TimeBounds | null>("timeline-view", null);
-  const [timelineFocusRequest, setTimelineFocusRequest] =
-    useState<TimelineFocusRequest | null>(null);
-  const timelineFocusSequenceRef = useRef(0);
+  const mapControls = useRef<{centerAtTime: (time: number) => void} | null>(null);
+
   const [isLoadingData, setIsLoadingData] = useState(false);
   const [dataError, setDataError] = useState("");
   gpsInputRef.current={raw:rawPointDataset,path:mediaSource?.sourcePath??null};
@@ -457,16 +454,13 @@ export function App() {
     return () => window.removeEventListener("keydown", handleRangeShortcut);
   }, [canSetExportRange, setExportBoundary]);
 
-  const selectMapPoint = useCallback((timestamp: number) => {
+  const selectMapPoint = useCallback((timestamp: number, center: boolean) => {
     setAnnotationSelectedId(null);
-    replayScene.setCursor(null);
-    timelineFocusSequenceRef.current += 1;
     setCurrentTime(timestamp);
-    setTimelineFocusRequest({
-      timestamp,
-      sequence: timelineFocusSequenceRef.current,
-    });
-  }, []);
+    if (center && pointDataset) {
+      setTrajectoryView(view => centerTimelineRange(view ?? pointDataset.timeBounds, timestamp));
+    }
+  }, [pointDataset, setCurrentTime, setTrajectoryView]);
 
   useEffect(() => {
     let isActive = true;
@@ -486,7 +480,6 @@ export function App() {
         setPointDataset(dataset);
         setCurrentTime(readCached("currentTime", dataset.timeBounds[0]));
         setExportRange(readCached("exportRange", dataset.timeBounds));
-        setTimelineFocusRequest(null);
       })
       .catch((error: unknown) => {
         if (isActive) {
@@ -532,7 +525,6 @@ export function App() {
         if (!mediaRange) setCurrentTime(dataset.timeBounds[0]);
         setTrajectoryView(dataset.timeBounds);
         setExportRange(dataset.timeBounds);
-        setTimelineFocusRequest(null);
       }
     } catch (error) {
       setDataError(
@@ -635,6 +627,7 @@ export function App() {
             mapLanguage={mapLanguage}
             buildingCacheLimitMB={buildingCacheLimitMB}
             onClearKey={clearMaptilerKey}
+            controls={mapControls}
             onPointSelect={selectMapPoint}
             onPointerLocation={setPointerLocation}
             pointDataset={pointDataset}
@@ -906,6 +899,8 @@ export function App() {
                 trajectoryView={trajectoryView}
                 setTrajectoryView={setTrajectoryView}
                 mediaRange={mediaRange}
+                mediaViewKey={mediaSource?.sourcePath}
+                trajectoryBounds={rawPointDataset?.timeBounds}
                 mediaOffsetMs={mediaOffsetMs}
                 currentTime={overlayPreviewTime}
                 onCurrentTimeChange={timestamp => setCurrentTime(timestamp - mediaOffsetMs)}
@@ -913,7 +908,7 @@ export function App() {
                 onTogglePlayback={togglePlayback}
                 onStepFrame={direction => playbackRef.current?.step(direction)}
                 onHoverTimeChange={syncReplayTimelineHover}
-                focusRequest={timelineFocusRequest}
+                onCenterMap={time => mapControls.current?.centerAtTime(time)}
                 selectionRange={exportRange}
                 metrics={timelineMetrics}
               />}
