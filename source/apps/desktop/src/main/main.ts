@@ -648,7 +648,7 @@ ipcMain.handle("native-map:open", async (event, id: string, width: number, heigh
   interactiveMaps.set(key, session);
   try {
     const provider = apiKey ? await loadProviderMapStyle(mapResources, apiKey, userArchive.settings.mapLanguage,
-      app.getPreferredSystemLanguages()[0] ?? app.getLocale(), controller.signal) : undefined;
+      app.getPreferredSystemLanguages()[0] ?? app.getLocale(), controller.signal, !preview) : undefined;
     if (controller.signal.aborted) return false;
     const base = provider ? nativeViewportBasemapStyle(provider, basemapVisibility, apiKey, preview) : undefined;
     layersByGroup = base?.layersByGroup;

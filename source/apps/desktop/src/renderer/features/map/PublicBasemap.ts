@@ -1,7 +1,7 @@
 import type {Map as GLMap} from "maplibre-gl";
 import type {MapLanguage} from "../../../shared/settings";
 import {restoreWaterLayers} from "./water";
-import {stylePublicBasemap} from "../../../shared/basemapStyle";
+import {pointOfInterestLabels, stylePublicBasemap} from "../../../shared/basemapStyle";
 import {addUrbanTransitLayers} from "./transitStyle";
 import {applyMapLanguage} from "../../../shared/mapLanguage";
 import {RoadOverlay} from "./RoadOverlay";
@@ -20,6 +20,7 @@ export function createPublicBasemap(map: GLMap, key: string, signal: AbortSignal
   roads?: boolean;
   buildings?: boolean;
   transit?: boolean;
+  poiLabels?: boolean;
   maxTileCacheZoomLevels?: number;
   persistBuildingMemory?: boolean;
   onAppearance?: (appearance: TerrainAppearance | null) => void;
@@ -42,6 +43,8 @@ export function createPublicBasemap(map: GLMap, key: string, signal: AbortSignal
   const buildings = options.buildings === false ? null : new BuildingHeightOverlay(map, style, options.buildingCacheLimitMB,
     options.maxTileCacheZoomLevels, options.persistBuildingMemory);
   if (options.transit !== false) addUrbanTransitLayers(map, key);
+  const poi = options.poiLabels ? pointOfInterestLabels(style) : undefined;
+  if (poi) map.addLayer(poi, style.layers.find(layer => layer.type === "symbol")?.id);
   applyMapLanguage(map,options.language);
   let terrain: RawTerrain | null = null;
   const ready = options.elevation === false ? Promise.resolve() : addElevationGlass(map,key,signal,options.onAppearance,raw=>{

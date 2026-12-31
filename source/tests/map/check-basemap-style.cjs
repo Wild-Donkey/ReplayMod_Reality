@@ -54,6 +54,17 @@ assert.equal(translate('auto','en-US'),translate('en','zh-CN'));
 assert(translate('en','zh-CN').includes('name:en'));
 assert.equal(translate('local','en-US'),JSON.stringify(['get','name']));
 assert.equal(label.layout['text-field'][1],'name');
+const poiStyle = {...provider, glyphs:'https://example.com/{fontstack}/{range}.pbf',
+  layers:[...layers.slice(0, -1), {...label, layout:{...label.layout, 'text-font':['Noto Sans Bold']}}]};
+const poi = mod.exports.pointOfInterestLabels(poiStyle);
+assert.equal(poi.source, 'planet');
+assert.equal(poi['source-layer'], 'poi');
+assert.equal(poi.minzoom, 15);
+assert.deepEqual(poi.layout['text-font'], ['Noto Sans Bold']);
+assert.equal(poi.layout['text-allow-overlap'], undefined);
+assert.equal(mod.exports.pointOfInterestLabels({...poiStyle, sources:{}}), undefined);
+const localizedPoi = localization.exports.mapStyleWithLanguage({...poiStyle, layers:[poi]}, 'zh', 'en').layers[0];
+assert.equal(JSON.stringify(localizedPoi.layout['text-field']), '["coalesce",["get","name:zh"],["get","name"]]');
 const enabled=nativeBasemapStyle(provider,{roads:true,buildings:true,elevation:true},'fixture');
 assert.equal(enabled.layers.find(layer=>layer.id==='Road motorway').layout.visibility,'none');
 assert.equal(enabled.layers.find(layer=>layer.id==='road-composite-1').paint['line-opacity'],ROAD_OPACITY_SCALE);

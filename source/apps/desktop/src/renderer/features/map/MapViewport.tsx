@@ -276,7 +276,7 @@ export function MapViewport({
       }
       if (!apiKey) { setStatus("ready"); return; }
       const publicMap = createPublicBasemap(basemap,apiKey,elevationController.signal,{
-        language:mapLanguage,buildingCacheLimitMB:buildingCacheLimitRef.current,
+        language:mapLanguage,buildingCacheLimitMB:buildingCacheLimitRef.current,poiLabels:true,
         onAppearance:setTerrainAppearance,onUnavailable:()=>setElevationUnavailable(true),
         onRaw:raw=>{
           if (!raw || elevationController.signal.aborted) return;

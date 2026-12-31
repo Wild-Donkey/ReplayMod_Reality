@@ -1,6 +1,27 @@
-import type { ExpressionSpecification, LayerSpecification, Map } from "maplibre-gl";
+import type { ExpressionSpecification, LayerSpecification, Map, StyleSpecification, SymbolLayerSpecification } from "maplibre-gl";
 
 export const publicBasemapStyle = (key: string) => `https://api.maptiler.com/maps/dataviz-dark/style.json?key=${encodeURIComponent(key)}`;
+
+export function pointOfInterestLabels(style: StyleSpecification): SymbolLayerSpecification | undefined {
+  const planet = style.layers.find(layer => "source-layer" in layer && layer["source-layer"] === "transportation");
+  if (!style.glyphs || !planet || !("source" in planet) || style.sources[planet.source]?.type !== "vector") return;
+  const label = style.layers.find(layer => layer.type === "symbol" && layer.source === planet.source &&
+    layer["source-layer"] === "place");
+  return {
+    id: "replaymod-poi-labels", type: "symbol", source: planet.source, "source-layer": "poi", minzoom: 15,
+    filter: ["all", ["==", ["geometry-type"], "Point"], ["has", "name"],
+      ["!=", ["get", "subclass"], "subway_entrance"]],
+    layout: {
+      "text-field": ["get", "name"],
+      "text-font": label?.type === "symbol" ? label.layout?.["text-font"] : undefined,
+      "text-size": ["interpolate", ["linear"], ["zoom"], 15, 10, 18, 12],
+      "text-padding": 5,
+      "text-max-width": 12,
+      "symbol-sort-key": ["coalesce", ["get", "rank"], 100],
+    },
+    paint: {"text-color": "#a6a6a6", "text-halo-color": "#171717", "text-halo-width": 1},
+  };
+}
 
 // Public cartography is achromatic. Colour is reserved for user-owned data.
 export const BUILDING_HEIGHT_SCALE = 10;

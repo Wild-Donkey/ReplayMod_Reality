@@ -1,7 +1,7 @@
 import { annotationVisualGeometry } from "../renderer/render-engine/AnnotationGeometry";
 import { mapStyleWithLanguage } from "../shared/mapLanguage";
 import { nativeBasemapStyle, styleWithAnnotations } from "../shared/nativeMapStyle";
-import { publicBasemapStyle } from "../shared/basemapStyle";
+import { pointOfInterestLabels, publicBasemapStyle } from "../shared/basemapStyle";
 import type { NativeMapResources } from "./nativeMapResources";
 import type { StyleSpecification } from "maplibre-gl";
 
@@ -11,9 +11,16 @@ export async function loadProviderMapStyle(
   language: Parameters<typeof mapStyleWithLanguage>[1],
   locale: string,
   signal: AbortSignal,
+  poiLabels = false,
 ): Promise<StyleSpecification> {
   const payload = await resources.load(publicBasemapStyle(key), signal);
-  return mapStyleWithLanguage(JSON.parse(new TextDecoder().decode(payload)), language, locale);
+  const style: StyleSpecification = JSON.parse(new TextDecoder().decode(payload));
+  const poi = poiLabels ? pointOfInterestLabels(style) : undefined;
+  if (poi) {
+    const firstLabel = style.layers.findIndex(layer => layer.type === "symbol");
+    style.layers.splice(firstLabel < 0 ? style.layers.length : firstLabel, 0, poi);
+  }
+  return mapStyleWithLanguage(style, language, locale);
 }
 
 export async function loadNativeExportMapStyle(
